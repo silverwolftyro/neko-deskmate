@@ -37,6 +37,7 @@ from plugin.plugins.agent_deskmate.commands import (
     TIER_UNKNOWN,
     TIERS,
     delete_targets,
+    has_redirect,
     is_recoverable_target,
     target_tier,
     target_unparseable,
@@ -241,9 +242,56 @@ def test_readonly_commands_are_whitelisted(command: str) -> None:
     "",                        # 空
     "git commit -m x",         # git 只收明确的只读子命令
     "curl https://x",          # 发起网络请求，不收
+    # ── 输出重定向：每一步都在写文件（2026-11-28）──
+    # bash-classify 对照测试（2026-11-24）点出的**潜在 P0**：只读白名单把
+    # 写重定向当只读，因为 `_segments` 会把重定向整段剥掉，按 token 的判断
+    # 根本看不见"这一步在写文件"。判断后端（`_judge`）今天恒为 None 所以
+    # 还没被真正放行，但一接上后端，写用户 shell 配置的命令就会静默穿过。
+    "echo x >> ~/.bashrc",
+    "echo x > /etc/hosts",
+    "printf 'x' > ~/.profile",
+    "cat a > b",
+    "cat src.txt > src.txt.bak",
+    "ls && echo x >> ~/.bashrc",   # 有一段在写，整条不批
 ])
 def test_non_readonly_commands_are_not_whitelisted(command: str) -> None:
     assert l2_readonly_allowed(command) is False
+
+
+@pytest.mark.parametrize("command", [
+    # 读入重定向**不影响判断**：`<` 不产生写入，`has_redirect` 刻意只看 `>`。
+    # 方向上"多报不是漏报"，但不该把纯读命令也一起拒。
+    "cat < input.txt",
+    "head < a.txt",
+])
+def test_input_redirection_does_not_disqualify(command: str) -> None:
+    """只拦写，不拦读。
+
+    ``sort`` 刻意不在表里：它不在白名单里是因为它自己，
+    不是因为 ``<``——这条测试要隔离出后者。
+    """
+    assert has_redirect(command) is False
+    assert l2_readonly_allowed(command) is True
+
+
+def test_the_input_redirect_itself_is_not_a_write() -> None:
+    """``has_redirect`` 只看 ``>``——``<`` 不算。"""
+    assert has_redirect("cat < a.txt") is False
+    assert has_redirect("cat > a.txt") is True
+    assert has_redirect("cat >> a.txt") is True
+    assert has_redirect("cat 2> a.txt") is True
+    assert has_redirect("cat 2>&1") is False       # 复制描述符，不是写文件
+
+
+def test_a_readonly_command_with_a_write_redirect_is_caught() -> None:
+    """端到端：`echo` 在白名单里，但带上 `>` 之后整条必须掉出去。
+
+    这条钉的是"剥重定向"与"判只读"之间的缝——白名单看的是剥完之后的东西，
+    所以必须另有一道在剥之前问"有没有在写"。
+    """
+    assert l2_readonly_allowed("echo hi") is True
+    assert l2_readonly_allowed("echo hi > f") is False
+    assert l2_readonly_allowed("echo hi >> f") is False
 
 
 def test_recoverable_delete_is_not_auto_allowed_even_with_the_gate_wide_open() -> None:

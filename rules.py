@@ -32,11 +32,11 @@ from typing import Any
 from pydantic import Field
 
 from .commands import (
+    _DELETE_PARAM,
     DELETE_PAIRS,
     DELETE_TOKENS,
     PRINT_ONLY_COMMANDS,
     TIER_SCOPE_UNKNOWN,
-    _DELETE_PARAM,
     _expand_literals,
     _literal_assignments,
     _segment_deletes_by_parameter,
@@ -45,6 +45,7 @@ from .commands import (
     delete_command_bodies,
     delete_segment_texts,
     delete_tier_for_command,
+    has_redirect,
     severity_for_tier,
     simple_commands,
 )
@@ -102,7 +103,18 @@ def l2_readonly_allowed(command: str) -> bool:
     **每一段都必须在**：`ls && rm -rf x` 里有一段不在，整条就不批。
     有一段看不懂（归一化之后没有命令主体）同样不批——白名单是"认得且安全"，
     不是"没认出所以放过"。
+
+    **有输出重定向的一律不批**（2026-11-28，bash-classify 对照测试点出的
+    潜在 P0）。``_segments`` 会把重定向整段剥掉，所以下面那段按 token 的
+    判断**看不见"这一步在写文件"**——``echo x >> ~/.bashrc`` 因此被判成
+    只读。判断后端（``_judge``）今天恒为 None，所以这条还没被真正放行；
+    但它是地雷：一接上后端，写用户 shell 配置的命令就会静默穿过。
+
+    已知边界（方向上"多报不是漏报"）：``sort < a.txt`` 这种纯读入照旧批，
+    因为 ``has_redirect`` 只看 ``>``。
     """
+    if has_redirect(command):
+        return False
     segments = simple_commands(command)
     if not segments:
         return False
