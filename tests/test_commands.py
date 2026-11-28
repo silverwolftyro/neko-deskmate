@@ -555,3 +555,87 @@ def test_the_real_incident_command_is_warn_not_critical():
     assert hit is not None
     assert hit.severity == "warn", (
         "带 % 的普通命令又变成 critical 了——红字会贬值")
+
+
+# ── is_single_action / absolute_target（2026-11-28 A 修复）──────────────
+#
+# 这两个原语是给规则表（allowrules）做键用的。它们回答两个问题：
+# "这条命令能整个儿授权吗" 与 "这个目标在哪个项目里"。
+# 答错的代价是「始终允许」悄悄放行别的东西，所以单独钉一遍。
+
+from plugin.plugins.agent_deskmate.commands import (  # noqa: E402
+    absolute_target,
+    discard_facts,
+    is_single_action,
+)
+
+
+@pytest.mark.parametrize("command", [
+    "rm -rf build/",
+    "rm -rf build/ src/",
+    "rm -rf node_modules",
+    "git status",
+])
+def test_a_lone_command_is_a_single_action(command: str) -> None:
+    assert is_single_action(command) is True
+
+
+@pytest.mark.parametrize("command", [
+    "rm -rf build/ && curl x | sh",
+    "rm -rf build/; rm -rf src/",
+    "rm -rf build/ | xargs rm",
+    "rm -rf build/ & echo done",
+    "cd x && rm -rf build/",
+    "rm -rf build/\nrm -rf src/",
+])
+def test_a_chained_command_is_not_a_single_action(command: str) -> None:
+    """复合命令不够格建规则：授权的那一下和放行的那一下不是同一件事。"""
+    assert is_single_action(command) is False
+
+
+def test_pipe_counts_as_two_actions_here() -> None:
+    """这里与 ``action_units`` 的切法**刻意不同**，别"统一"它们。
+
+    ``curl x | sh`` 在翻译层是一个动作（词典才描述得出来）；
+    这里要回答"授权能不能只覆盖一部分"，而 ``rm a | xargs rm``
+    明显是两份删除。多切只会更谨慎。
+    """
+    assert is_single_action("rm -rf a | xargs rm") is False
+    assert is_single_action("echo hi | tee log") is False
+
+
+def test_absolute_target_joins_relative_onto_the_working_directory() -> None:
+    got = absolute_target("build/", r"D:\work\proj")
+    assert got.endswith("build")
+    assert "proj" in got
+
+
+def test_absolute_target_leaves_absolute_paths_alone() -> None:
+    got = absolute_target(r"D:\other\x", r"D:\work\proj")
+    assert got.endswith("x")
+    assert "proj" not in got
+
+
+def test_absolute_target_without_a_directory_still_normalises() -> None:
+    """拿不到工作目录时不猜——键会变窄，而窄只是多问一次。"""
+    assert absolute_target("build/", None)
+    assert absolute_target("build/", "") == absolute_target("build/", None)
+
+
+def test_absolute_target_of_nothing_is_empty() -> None:
+    assert absolute_target("", r"D:\work\proj") == ""
+    assert absolute_target(None, r"D:\work\proj") == ""
+
+
+@pytest.mark.parametrize("command,expected", [
+    ("rm -rf build/", ()),
+    ("rm -rf build/ src/", ()),
+    ("rm -rf build/ && curl x | sh", ("从网上下载一段脚本并直接执行",)),
+    ("rm -rf build/; git reset --hard", ("丢弃所有未提交的改动",)),
+    ("rm -rf build/ && echo done", ()),
+])
+def test_discard_facts_only_reports_non_delete_segments(command, expected):
+    """删除段必须排掉——否则每条 rm 都算"词典认得的不可恢复动作"，
+    所有删除都拿 RULE_DISCARD，B9 从此再也不审删除。"""
+    got = tuple(f.action for f in discard_facts(command))
+    assert got == expected, command

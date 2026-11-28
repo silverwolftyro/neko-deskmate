@@ -446,6 +446,37 @@ def translate_segments(command: str, *,
     return [fact for _, _, fact in pairs]
 
 
+def discard_facts(command: str) -> tuple[CommandFacts, ...]:
+    """**非删除段**里词典认得的不可恢复动作。给 ``approval._classify`` 合并段用。
+
+    2026-11-28 A 修复。``_classify`` 的删除分支原来算完档位就 return，
+    于是 ``rm -rf build/ && curl x | sh`` 的类别只由删除段决定，第二段的
+    词典事实从未参与——卡片说"可恢复"，而整条会从网上下载脚本并执行。
+    这就是深审 A 条的根因之一：**键窄于判定，就等于授权宽于授权。**
+
+    **按翻译层的切法分段，不按闸门的**（``action_units`` 保留 `|`）：
+    ``curl x | sh`` 在闸门那儿是两段，两段各自都匹配不上
+    ``curl_pipe_shell`` 那条规则；在翻译层那儿是一个动作，才描述得出来。
+    这不是"两套判据"——切法服务于各自要回答的问题，
+    而"什么叫删除"仍然只有 ``_segment_has_delete`` 一个答案。
+
+    **删除段必须排掉**：``_rm_facts`` 对三个变体一律标
+    ``irreversible=True``（删了确实找不回来，那是事实），而 ``_classify``
+    按目标档位决定类别（那是结论）。不排掉的话每条 rm 都会被这里判成
+    "词典认得的不可恢复动作"，所有删除命令都拿到 ``RULE_DISCARD``，
+    B9 从此再也不审删除——而那正好是 B9 唯一该管的那一类。
+    """
+    out: list[CommandFacts] = []
+    for unit in action_units(command):
+        pairs = [(raw, normalise_token(raw)) for raw in _raw_tokens(unit)]
+        if _segment_has_delete(pairs):
+            continue
+        facts = translate(unit)
+        if facts.known:
+            out.append(facts)
+    return tuple(out)
+
+
 def action_phrase(fact: CommandFacts) -> str:
     """一条事实的动作短语（含目标，如「删除目录及其全部内容 a」）。"""
     action = fact.action
@@ -812,14 +843,45 @@ _SHELL_KEYWORDS = frozenset({
 })
 
 # 删了重建得回来的目录：装出来的依赖 / 构建产物 / 字节码缓存。
-# 判据是"路径里出现这些名字"，不是"等于"——`D:\pkg\node_modules\a` 也算。
 # 名字取得**保守**：写宽了会把真实路径误判成可恢复，那是降档，最危险的方向。
+#
+# 2026-11-28 C 修复：判据从"路径里出现这些名字"（子串）改成
+# **路径分量恰好等于**。子串那版的后果：
+#
+#     rm -rf build/../../..            「build」命中 → notice
+#     rm -rf ~/Documents/rebuild-notes 「build」命中 → notice
+#     rm -rf .../dist-backup           「dist」命中 → notice
+#
+# 第一条**绕过了 0.6.4 的 `../` 逃逸修复**——而同一个文件里的
+# ``_is_temp_path`` 是明确拒绝带 `..` 的路径的。两边对"逃逸"给出不同答案，
+# 正是本项目要消灭的那类事。
+#
+# 分量判定天然保住原来想要的宽松：`D:\pkg\node_modules\a` 仍算
+# （`node_modules` 是一个完整分量），只是 `rebuild-notes` 不算了。
 _RECOVERABLE_MARKERS = (
     "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache",
     ".mypy_cache", ".ruff_cache", ".tox", ".cache", ".npm", ".nuget",
     ".gradle", ".m2", ".parcel-cache", ".next", ".nuxt", "dist", "build",
     "target",
 )
+
+#: 路径分隔符。Windows 与 POSIX 两种都认——目标是从命令原文里抠出来的，
+#: 用户在哪种 shell 里敲的我们就看到哪种。
+_PATH_SPLIT_RE = re.compile(r"[\\/]+")
+
+
+def _path_components(path: str) -> list[str]:
+    """路径按分隔符切分量：小写、去空、去掉 ``.``。**不折叠 ``..``。**
+
+    为什么不折叠：折叠会把逃逸意图抹掉。``build/../../..`` 折叠之后是盘根，
+    那时候正确的答案是"这不是可恢复的"，不是"折完看起来像个缓存目录"。
+    分量判定在折叠**之前**看原文，所以逃逸的路径根本到不了"可恢复"这一格。
+    """
+    text = str(path or "").strip().lower()
+    if not text:
+        return []
+    return [part for part in _PATH_SPLIT_RE.split(text)
+            if part and part != "."]
 # 目标集合算不出来的形态：命令替换、环境变量、通配符。
 # `rm -rf $(cat list)` / `rm -rf *` / `rm -rf $HOME` 的破坏面都大于
 # 任何单一路径，所以一律按最坏的档处理（B2 表：含通配符或无法解析的目标）。
@@ -1448,9 +1510,29 @@ def _looks_like_path(token: str) -> bool:
 
 
 def is_recoverable_target(target: str) -> bool:
-    """删了重建得回来的目录（依赖 / 构建产物 / 缓存）。"""
-    lowered = str(target or "").lower().replace("/", "\\")
-    return any(marker in lowered for marker in _RECOVERABLE_MARKERS)
+    """删了重建得回来的目录（依赖 / 构建产物 / 缓存）。
+
+    2026-11-28 C 修复：按**路径分量**判，原来按子串判。
+
+    子串那版把三个都判成可恢复（notice）：
+
+        build/../../..              「build」是子串 → 但它逃逸到了盘根
+        ~/Documents/rebuild-notes   「build」是子串 → 但这是用户的笔记目录
+        .../dist-backup             「dist」是子串  → 但这是备份目录
+
+    第一条尤其糟：它**绕过了 0.6.4 的 `../` 逃逸修复**，而同一个文件里的
+    ``_is_temp_path`` 明确拒绝带 `..` 的路径。两处对"逃逸"给出不同答案。
+
+    **含 `..` 的一律不认**：`..` 自己是一个分量，它不等于任何标记。
+    代价是 `build/../dist`（其实就等于 `dist`）也拿不到降档，落 warn。
+    那是多报不是漏报，方向正确——而且写成这样的人大概正是不想让人看清它删什么。
+    """
+    parts = _path_components(target)
+    if not parts:
+        return False
+    if ".." in parts:
+        return False
+    return any(part in _RECOVERABLE_MARKERS for part in parts)
 
 
 def _is_home_or_root(target: str) -> bool:
@@ -1559,6 +1641,51 @@ def path_is_under(path: str, root: str) -> bool:
     现在只有这一份判据。要改 containment，改这里，两边一起变。
     """
     return _under(path, root)
+
+
+def is_single_action(command: str) -> bool:
+    """这条命令是**单独一个**简单命令吗——没有第二段用 `;` `|` `&` 换行接上来。
+
+    给规则表用（2026-11-28，A 修复）。"以后别再问了"这种授权只能挂在
+    **一个**动作上：``rm -rf build/ && curl x | sh`` 是两个动作，
+    用户点「始终允许」时看到的、想允许的是前半截，可命中规则时放行的是
+    整条。所以复合命令一律不够格建规则——不是因为它更危险，是因为
+    **用户授权的那一下和规则放行的那一下不是同一件事**。
+
+    走 ``_segments`` 而不是自己写一套切分：那是所有判定唯一共同的上游
+    （``delete_targets`` / ``simple_commands`` 都从这儿过）。自己再写一份
+    切分规则，就是本项目明令禁止的"两套判据"——两边切得不一样的时候，
+    窄的那边会漏。
+
+    **`|` 在这里算分隔**（与 ``action_units`` 的翻译层切法刻意不同）：
+    那边保留 `|` 是因为 `curl x | sh` 是一个动作，词典要能描述它；
+    这边要回答的是"授权能不能只覆盖一部分"，而 `rm a | xargs rm`
+    明显是两份删除。多切只会更谨慎，方向正确。
+    """
+    return len(_segments(command)) <= 1
+
+
+def absolute_target(target: str, working_directory: str | None) -> str:
+    """目标 → **可比较的绝对形式**。给规则表做键用。
+
+    为什么需要它：键里原来只有 ``build/`` 这么一个裸名字，于是
+    "始终允许"是**跨项目生效**的——在 A 项目点过一次，
+    B 项目里同名的 ``rm -rf build/`` 也不再问。用户点的时候，
+    他心里那个 "build/" 是"A 项目的那个构建产物目录"，不是"任何叫 build 的目录"。
+
+    拿不到工作目录时按原样归一化（不猜）——那时键会变窄，
+    而窄只是多问一次，不是悄悄放行。
+
+    复用 ``_norm`` 那一套解算（统一分隔符 + 小写 + 折叠），不另写一份：
+    键的解算和档位的解算必须是同一件事，否则同一条命令会
+    "档位说在工作区内、键说不在"，那种不一致比窄更难查。
+    """
+    text = str(target or "").strip()
+    if not text:
+        return ""
+    if _is_absolute(text) or not working_directory:
+        return _norm(text)
+    return _norm(os.path.join(str(working_directory), text))
 
 
 def scope_is_specific(scope: str) -> bool:
