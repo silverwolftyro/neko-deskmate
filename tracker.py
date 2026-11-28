@@ -21,6 +21,7 @@ tick 只负责**评估**是否超时，不自行产生播报；发射仍是边�
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Container, Iterable
 
@@ -753,6 +754,19 @@ _HANDLERS = {
 }
 
 
+#: 能进语音台的 agent 名 / 类别名。**白名单，不是黑名单**。
+#:
+#: 2026-11-28 注入面窄修。这两个值都是从转译文件里读出来的，只过了
+#: "非空 / 不太长 / 无控制字符"三重校验——没有字符集约束。它们会原样进
+#: ``_spoken_line`` 的台词，而台词进 ``read_instruction`` 的指令区，
+#: 那一轮**已确认带工具权限**。所以这里再加一道：工具名与 agent 名
+#: 本来就是 ``[A-Za-z0-9_.\- ]`` 这一档，出现别的直接弃用这一项。
+#:
+#: 白名单而不是黑名单的理由：黑名单只能列已知的坏字符，
+#: 而这一档的价值恰在于"只放行认得出来的那种"。
+_SPEAKABLE_NAME_RE = re.compile(r"[A-Za-z0-9_.\- ]+")
+
+
 def _spoken_line(agent: str, steps: int, ranked: list[tuple[str, int]]) -> str:
     """给 Yui 念的那一句。**短、能念、没有路径、没有 UUID**。
 
@@ -770,9 +784,20 @@ def _spoken_line(agent: str, steps: int, ranked: list[tuple[str, int]]) -> str:
 
     ``ranked`` 是 ``(kind, count)`` 按次数倒序的**快照**——调用方拼完 detail
     就会清空 ``round_kinds``，所以这里不能再去读那个 dict。
+
+    **两个入参都要过字符集白名单**（2026-11-28，注入面窄修）。
+    ``agent`` 与 ``kind`` 都是从转译文件里读出来的，只做过"非空 / 不太长 /
+    无控制字符"三重校验——**没有字符集白名单**。它们会原样进这句台词，
+    而台词会进 ``read_instruction`` 的指令区，那一轮带工具权限。
+    上游漏一个，这里不能再漏：不合格就弃用这一项（``top`` 留空、
+    ``agent`` 退回"它"），不猜、不截断——截断会把攻击载荷切剩一半，
+    反而看不出它想干什么。
     """
+    who = agent if _SPEAKABLE_NAME_RE.fullmatch(agent or "") else ""
     top = ranked[0][0] if ranked else ""
-    text = f"{agent} 这一轮跑完了，共 {steps} 步"
+    if top and not _SPEAKABLE_NAME_RE.fullmatch(top):
+        top = ""
+    text = f"{who or '它'} 这一轮跑完了，共 {steps} 步"
     if top:
         text += f"，主要是 {top}"
     return text + "。"

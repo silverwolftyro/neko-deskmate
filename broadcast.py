@@ -812,6 +812,19 @@ def broadcast_notice(push: Callable[..., dict], notice: Notice, *, source: str,
 #: 混用同一种引号会让"哪里是台词"重新变模糊。
 _SCRIPT_QUOTE = ("『", "』")
 
+#: 台词里**绝不允许出现**的字符。就是这对引号自己。
+#:
+#: 2026-11-28 修（注入面根治）。引号隔离是这套手法**唯一**的边界：
+#: 一个 ``』`` 就能提前闭合它，后面那截就从"台词"变成"指示的一部分"。
+#: 而 ``respond`` 那一轮**已确认带工具权限**（``prompt_ephemeral`` 的工具循环走
+#: ``_astream_visible_with_tools``，见 `06-随手笔记/发言通道注入面-2026-11-27.md`
+#: 的 2026-11-28 补记）——所以这不是"她偶尔跑偏"，是能让她起任务、弹审批卡。
+#:
+#: 为什么是**拒绝**而不是转义：转义要造一套"模型认不认"的约定，
+#: 而这里是安全边界，约定即漏洞。宁可这一句不念（文字照旧留底，
+#: 用户少听一句），不可把一句我们控制不了的话递过去。
+_FORBIDDEN_IN_SCRIPT = frozenset(_SCRIPT_QUOTE)
+
 #: 开头垫的语气词。宿主前端 ``interruptCurrentAssistantSpeech`` 的老问题：
 #: 音频前几个字会没声。台词开头放个垫子，让被吞的那个字落在垫子上而不是
 #: 落在内容上——**这是糊补不是修**，注释里写清楚，将来看见别当成设计。
@@ -828,8 +841,22 @@ def read_instruction(text: str, *, lead: str = _LEAD_FILLER) -> str:
 
     单独一个函数是为了能单测：prompt 三要素（念 / 禁令 / 引号隔离）
     哪一条丢了，测试就该红——而丢了的症状是"她偶尔跑偏"，不红。
+
+    **台词里出现 ``『`` 或 ``』`` 就整条拒绝**（2026-11-28，注入面根治）。
+    引号隔离是这套手法唯一的边界，而它正对着一段从转译文件里读出来、
+    只做过"非空 / 不太长 / 无控制字符"三重校验的文本——**没有字符集白名单**。
+    一个 ``』`` 闭合引号，剩下约 63 字落在指令区；而那一轮带工具权限，
+    所以她能被诱导去调工具。
+
+    拒绝的形状是**抛 ValueError**，不是返回一个降级串：调用方必须显式决定
+    "这一句不念、只留文字"，不能有个默认值让它顺顺当当发出去。
     """
     body = (lead + text) if lead else text
+    for bad in _FORBIDDEN_IN_SCRIPT:
+        if bad in body:
+            raise ValueError(
+                f"台词里出现了 {bad!r}——它会提前闭合引号隔离，"
+                f"这一句不能念（文字留底照旧）")
     return _READ_INSTRUCTION.format(
         script=_SCRIPT_QUOTE[0] + body + _SCRIPT_QUOTE[1])
 
@@ -871,8 +898,23 @@ def speak(push: Callable[..., dict], text: str, *, source: str, logger: Any,
         return "skipped", kept
 
     # ① 先发"念"。顺序照侦查笔记结论 5 实证过的形状，不无故调换。
+    #
+    # **台词不合格就降级，不炸**（2026-11-28 注入面根治）：
+    # ``read_instruction`` 在台词里看见 ``『`` / ``』`` 时抛 ValueError——
+    # 那会提前闭合引号隔离，而后半截就成了指示的一部分，而这一轮带工具权限。
+    # 降级成"只留文字"：用户少听一句，但精确文字照旧在聊天里。
+    try:
+        instruction = read_instruction(text, lead=lead)
+    except ValueError as exc:
+        logger.warning("未念 [{}] 台词不合格，只出文字：{}", tag, exc)
+        kept = push_text(
+            push, record, source=source, priority=priority, logger=logger,
+            tag=tag, ai_behavior="blind",
+        )
+        return "rejected", kept
+
     spoken = push_text(
-        push, read_instruction(text, lead=lead), source=source,
+        push, instruction, source=source,
         priority=priority, logger=logger, tag=tag + ":read",
         ai_behavior="respond",
         # **空 visibility**：chat 里只出现她的回复。
