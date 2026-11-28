@@ -366,7 +366,7 @@ def _hedged(hit: RuleHit) -> bool:
     return hit.severity == SEVERITY_CRITICAL and hit.attribution != ATTRIBUTION_KNOWN
 
 
-def render_text(hit: RuleHit) -> str:
+def render_text(hit: RuleHit, *, with_detail: bool = True) -> str:
     """一行（严重时两行）给人看的文本。
 
     四种模版，见 ``_subject`` / ``_hedged``：
@@ -378,10 +378,16 @@ def render_text(hit: RuleHit) -> str:
 
     第 4 种是 critical 的默认。刻意**不写免责声明腔**（"无法确定发起者，请自行核实"）——
     那是把举证责任推给用户；写成陈述句加线索，用户自己就能在 3 秒内补上最后一跳。
+
+    ``with_detail=False`` 丢掉 ``：`` 后面那截——**那是命令原文**，给 respond
+    那一轮用（2026-11-28）。理由见 ``Broadcaster.broadcast`` 里那段注释：
+    summary 里的命令是从转译文件读出来的，只过了"非空 / 不太长 / 无控制字符"
+    三重校验，而 respond 那一轮已确认带工具权限。用户眼睛那半边照旧带原文
+    （``visibility=["chat"]`` 那条推送不受这个开关影响）。
     """
     label = SEVERITY_LABEL.get(hit.severity, SEVERITY_LABEL[SEVERITY_INFO])
     phrase, detail = _split_summary(hit.summary)
-    body = f"{phrase}：{detail}" if detail else phrase
+    body = f"{phrase}：{detail}" if (detail and with_detail) else phrase
 
     if _hedged(hit):
         line = f"{label}{body}，发起者未知"
@@ -503,16 +509,62 @@ class Broadcaster:
 
         text = render_text(hit)
         command_length = getattr(hit, "command_length", None)
-        outcome = push_text(
-            self._push, text,
-            source=self._source,
-            priority=priority_for(hit.severity),
-            logger=self._logger,
-            tag=hit.severity,
-            log_commands=self._log_commands,
-            command_length=command_length,
-            ai_behavior=self.resolve_ai_behavior(),
-        )
+        behavior = self.resolve_ai_behavior()
+        if behavior != "respond":
+            outcome = push_text(
+                self._push, text,
+                source=self._source,
+                priority=priority_for(hit.severity),
+                logger=self._logger,
+                tag=hit.severity,
+                log_commands=self._log_commands,
+                command_length=command_length,
+                ai_behavior=behavior,
+            )
+        else:
+            # **respond 时发两条，形状照 ``speak()``**（2026-11-28）。
+            #
+            # 0.6.34 只堵了 ``speak()`` 那条路（``read_instruction`` 的引号消毒），
+            # 漏了这条：规则命中这条路把 ``render_text(hit)`` 整个推成 respond，
+            # 而 summary 里带着 80 字命令原文。那 80 字是从转译文件读出来的，
+            # 只过了"非空 / 不太长 / 无控制字符"三重校验——**没有字符集白名单**。
+            # 而 respond 那一轮已确认带工具权限（``prompt_ephemeral`` 的工具循环
+            # 走 ``_astream_visible_with_tools``），所以那段字是带着一整张工具表
+            # 被读进去的。
+            #
+            # 这里没有 ``『』`` 可破，所以引号消毒那招用不上；能做的是
+            # **干脆不把命令原文给模型**：她说"claude-code 删了东西"就够了，
+            # 具体删什么是用户眼睛的事——而 2026-11-26 真机早就教过我们
+            # 路径不该进她嘴里（用户原话：「特别是直接读路径，那个更不应该」）。
+            #
+            # 用户那半边**不降级**：blind 那条照旧带原文上屏。
+            # 单发一条、把两边都改成无命令版本是更省事的做法，但那等于
+            # 让"开猫娘复述"这个选项顺手吞掉用户最需要看的那行。
+            spoken = push_text(
+                self._push, render_text(hit, with_detail=False),
+                source=self._source,
+                priority=priority_for(hit.severity),
+                logger=self._logger,
+                tag=hit.severity + ":read",
+                log_commands=self._log_commands,
+                command_length=command_length,
+                ai_behavior="respond",
+                # **空 visibility**：chat 里只出现她的回复。原文由下面那条上屏。
+                visibility=[],
+            )
+            kept = push_text(
+                self._push, text,
+                source=self._source,
+                priority=priority_for(hit.severity),
+                logger=self._logger,
+                tag=hit.severity,
+                log_commands=self._log_commands,
+                command_length=command_length,
+                ai_behavior="blind",
+            )
+            # 任一半没送出去都算没播成——她说了但用户没看见原文，
+            # 和用户看见了原文但她没说，两种都是残的。
+            outcome = spoken if spoken != "sent" else kept
         if outcome == "sent":
             self.sent += 1
             # 聊天窗里给人看的是原文；落盘的一律过 for_log（脱敏 + 可选截断）
