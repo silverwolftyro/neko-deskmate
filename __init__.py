@@ -455,6 +455,43 @@ def _tracker_section(config: dict[str, Any]) -> dict[str, Any]:
     return section if isinstance(section, dict) else {}
 
 
+def _debug_section(config: dict[str, Any] | None) -> dict[str, Any]:
+    """``[agent_deskmate.debug]`` 子表。**全是开发期用的东西，默认全关。**
+
+    2026-11-28 新建（深审 I 条）。第一个键是 ``view_probe``。
+    单独一段而不是塞进 ``progress``：这些开关的用户不是最终用户，
+    混在一起会让人以为它们和语音/面板一样该随手调。
+    """
+    if not isinstance(config, dict):
+        return {}
+    section = config.get("debug")
+    return section if isinstance(section, dict) else {}
+
+
+#: 项目名给模型的两个档。见 ``agentquery._scrub``。
+WORKSPACE_MODE_DIRNAME = "dirname"    # 末级目录名（默认）
+WORKSPACE_MODE_LABEL = "label"        # 「项目 A」——一个字节真实路径都不给
+
+
+def _workspace_mode_of(config: dict[str, Any] | None) -> str:
+    """``[agent_deskmate.progress].workspace_mode`` → 给模型的那一档。
+
+    **默认 ``dirname``**：用户在问"我在弄哪个项目"，没有目录名 Yui 答不了，
+    这个工具就退化成"有几个会话在跑"。所以默认给末级目录名，
+    并且这件事写在 README 与设置页里——**披露要让人知道，不是偷偷给**。
+
+    ``label`` 给不想让任何目录名出机器的人：只说「项目 A」「项目 B」。
+
+    坏值退回默认：这一档是披露宽严，猜错一个更严的方向没有意义
+    （猜松了才是泄），所以坏值按最常用的那一档走，不按最严的。
+    """
+    raw = _tracker_section(config or {}).get("workspace_mode")
+    text = str(raw or "").strip().lower()
+    if text == WORKSPACE_MODE_LABEL:
+        return WORKSPACE_MODE_LABEL
+    return WORKSPACE_MODE_DIRNAME
+
+
 def _tracker_config(section: dict[str, Any]) -> TrackerConfig:
     """配置子表 → TrackerConfig。缺键取默认，坏值退回默认（不让观测循环崩）。
 
@@ -960,6 +997,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # 那个——中途换角色就会更新到别人身上。所以创建时记下来，
         # 之后每次 get_view 都带它（2026-11-28 I 条）。
         self._waiting_lanlan: str | None = None
+        # 视图探针的开发开关缓存。None = 还没读过（第一次用的时候读一次）。
+        # **刻意不做热刷新**：这个开关几年才动一次，而它只在真机验证那几分钟
+        # 里开着；为了它每轮 dump 一次配置不值得。改完重载即可。
+        self._probe_on: bool | None = None
         self._hint_logged = False
         # 5b：模型建议客户端 + 跑它的线程池。advisor 为 None 表示零 key 默认态。
         self._advisor: ModelAdvisor | None = None
@@ -2319,6 +2360,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
         answer = summarize(
             sessions=sessions, approvals=approvals,
             notices=list(self._recent_notices), now=time.time(),
+            # 「项目名怎么给模型」。默认给末级目录名——用户在问"我在弄
+            # 哪个项目"，没这个名字她答不了。想更严就设成 label
+            # （只说「项目 A」）。见 ``agentquery._scrub`` 与 README。
+            workspace_mode=_workspace_mode_of(self._last_config),
         )
         # 一条活动都没有时，**明确说"没有"**——让 Yui 能直接答"没有"，
         # 而不是拿着一份空摘要编。这是用户点名的验收项：误报和漏报
@@ -2347,6 +2392,25 @@ class AgentDeskmatePlugin(NekoPluginBase):
     # ``approval_decide`` 一个装饰器都没有。表现是「view_probe 没注册」
     # 加「审批按钮莫名其妙还能用」。**往装饰器堆旁边插代码，先看一眼
     # 装饰器归属哪个 def。**
+    #
+    # ⚠️ **2026-11-28 加了开发开关**（深审 I 条）：SDK 里每插件每角色
+    # **只有一个活动视图**，谁调探针都会顶掉「在等你」面板，而
+    # ``_waiting_view_id`` 还指着旧 id——面板看着不动，或者更糟，
+    # 之后某次 update 落到探针那张上。默认关掉之后没人能误触它。
+    # **验完记得关回去**：开着的时候它一直在抢那个唯一视图位。
+
+    def _probe_enabled(self) -> bool:
+        """视图探针的开发开关。``[agent_deskmate.debug].view_probe``，默认关。
+
+        为什么不删这个入口：它是 0.6.26 四按钮唯一的真机验证入口
+        （``ctx.create_view`` 首次接入那轮全靠它）。删了就没法验。
+        但**默认必须关**——SDK 里每插件每角色只有一个活动视图，
+        开着的时候任何人调它都会顶掉「在等你」面板。
+        """
+        if self._probe_on is None:
+            self._probe_on = _to_bool(
+                _debug_section(self._last_config).get("view_probe"), False)
+        return self._probe_on
 
     @ui.action(id=ENTRY_VIEW_PROBE, label=tr(
         "entry.view_probe.name", default="AgentHUD 视图探针"))
@@ -2362,7 +2426,17 @@ class AgentDeskmatePlugin(NekoPluginBase):
         ),
     )
     async def view_probe(self, _ctx: dict | None = None):
-        """弹探针视图。**每调一次换一个新 view_id**（宿主语义：替换旧实例）。"""
+        """弹探针视图。**每调一次换一个新 view_id**（宿主语义：替换旧实例）。
+
+        **开发开关关着时直接拒绝**：它抢的是每插件每角色唯一的活动视图位，
+        误触一次就把「在等你」面板顶掉了。见 ``_probe_enabled``。
+        """
+        if not self._probe_enabled():
+            return Err(SdkError(
+                "视图探针没开。它是开发期验证 ctx.create_view 用的，"
+                "开着会占掉 AgentHUD 里唯一的活动视图位（把「在等你」面板"
+                "顶掉）。要验就把 [agent_deskmate.debug].view_probe 设成 "
+                "true，**验完记得关回去**。"))
         probe_id = new_probe_id()
         try:
             view = await self.ctx.create_view(
@@ -2402,6 +2476,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
         ``update()``，而句柄必须从回调里拿（插件自己不记 view_id：
         视图不持久化，记了下次运行也对不上）。
         """
+        if not self._probe_enabled():
+            # 探针关着的时候，屏幕上不该有它的按钮；真有（宿主缓存了旧视图）
+            # 也让它落空，不要把「在等你」那张顶掉。
+            return Err(SdkError("视图探针没开（见 view_probe 的说明）"))
         view_id = _ctx.get("view_id") if isinstance(_ctx, dict) else None
         if not view_id:
             # 宿主没给 view_id：这是契约被破坏，不是"视图关了"。
@@ -2447,6 +2525,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
         也不会抢焦点。这条探针顺手验这件事——先 close 再 update 一行字，
         用户看不到那行字就说明语义和我们理解的一致。
         """
+        if not self._probe_enabled():
+            return Err(SdkError("视图探针没开（见 view_probe 的说明）"))
         view_id = _ctx.get("view_id") if isinstance(_ctx, dict) else None
         if not view_id:
             return Err(SdkError("宿主没给 view_id，关不掉这张卡"))

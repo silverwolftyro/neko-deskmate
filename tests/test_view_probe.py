@@ -45,6 +45,7 @@ from plugin.plugins.agent_deskmate.viewcard import (
     build_view_html,
     new_probe_id,
 )
+from plugin.sdk.plugin import Err, Ok
 
 
 class ListLogger:
@@ -118,10 +119,14 @@ class FakeCtx:
         raise AssertionError(f"get_view({view_id!r}) 找不到已创建的视图")
 
 
-def _plugin(ctx: FakeCtx, logger: ListLogger | None = None):
+def _plugin(ctx: FakeCtx, logger: ListLogger | None = None, probe_on: bool = True):
     plugin = object.__new__(AgentDeskmatePlugin)
     plugin.ctx = ctx
     plugin.logger = logger or ListLogger()
+    # 探针默认关（2026-11-28 I 条：它占 AgentHUD 唯一的活动视图位）。
+    # 测试要真弹视图，所以这里显式开；关着那条另有专测。
+    plugin._probe_on = probe_on
+    plugin._last_config = {"debug": {"view_probe": probe_on}}
     return plugin
 
 
@@ -382,3 +387,63 @@ def test_the_approval_result_html_is_still_the_positional_one() -> None:
 def test_probe_and_approval_builders_are_different_objects() -> None:
     assert build_probe_result_html is not approval_result_html
     assert plugin_module.build_result_html is approval_result_html
+
+
+# ── 开发开关：默认关，关着就拒（2026-11-28，深审 I 条）────────────────
+#
+# SDK 里**每插件每角色只有一个活动视图**。谁调探针都会顶掉「在等你」面板，
+# 而 ``_waiting_view_id`` 还指着旧 id——面板看着不动，或者更糟：
+# 之后某次 update 落到探针那张上。所以默认必须关。
+#
+# **为什么不删这个入口**：它是 0.6.26 四按钮唯一的真机验证入口
+# （``ctx.create_view`` 首次接入那轮全靠它）。删了就没法验。
+# 报告给的两个选项里选「挪到开发开关后面」，真机要验时打开、验完关回去。
+
+def test_the_probe_is_off_by_default() -> None:
+    """默认关——不删入口，但谁也别想误触它。"""
+    ctx = FakeCtx()
+    plugin = _plugin(ctx, probe_on=False)
+    out = asyncio.run(plugin.view_probe({}))
+    assert isinstance(out, Err)
+    assert ctx.created == [], "关着的时候不该建任何视图"
+
+
+def test_a_closed_probe_refuses_the_button_callbacks_too() -> None:
+    """关着时屏幕上不该有它的按钮；真有（宿主缓存了旧视图）也让它落空。
+
+    不落空的后果：回调把「在等你」那张顶掉，而用户只是点了个旧探针按钮。
+    """
+    ctx = FakeCtx()
+    plugin = _plugin(ctx, probe_on=False)
+    for coro in (plugin.view_probe_decide("p1", "allow", {"view_id": "v1"}),
+                 plugin.view_probe_close("p1", {"view_id": "v1"})):
+        entry = asyncio.run(coro)
+        assert isinstance(entry, Err), entry
+    assert ctx.created == []
+
+
+def test_turning_it_on_still_works() -> None:
+    """开着时一切照旧——这条保证开关没有把功能一起关死。"""
+    ctx = FakeCtx()
+    plugin = _plugin(ctx, probe_on=True)
+    out = asyncio.run(plugin.view_probe({}))
+    assert isinstance(out, Ok)
+    assert len(ctx.created) == 1
+
+
+def test_the_switch_comes_from_the_debug_section() -> None:
+    """开关在 ``[agent_deskmate.debug].view_probe``，不在 progress 里。
+
+    单独一段：这些开关的用户不是最终用户，混进 progress 会让人以为
+    它们和语音/面板一样该随手调。
+    """
+    plugin = object.__new__(AgentDeskmatePlugin)
+    plugin._probe_on = None
+    plugin._last_config = {"progress": {"view_probe": True}}
+    assert plugin._probe_enabled() is False, "progress 里的同名键不算数"
+    plugin._probe_on = None
+    plugin._last_config = {"debug": {"view_probe": True}}
+    assert plugin._probe_enabled() is True
+    plugin._probe_on = None
+    plugin._last_config = {}
+    assert plugin._probe_enabled() is False

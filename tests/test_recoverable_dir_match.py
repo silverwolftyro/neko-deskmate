@@ -232,3 +232,69 @@ def test_an_escaping_delete_gets_no_allow_rule() -> None:
     assert _tier(target) == TIER_EXTREME
     assert rule_key(f"rm -rf {target}", action_class="irreversible",
                     working_directory=CWD) is None
+
+
+# ── 7. 深路径与家目录缓存：C 条那三点不许把合法的降档弄丢 ────────────
+#
+# 2026-11-28 用户定调 C 条的范围：「不用整个前置。报告原话是『在工作区内，
+# 或属于已知家目录缓存才降档』，~/.npm、~/.cache 走显式白名单照样是低档。
+# 真正要改的只有三点：先归一化、带 .. 的不认、按路径分量精确匹配，别用子串。
+# 这样 build/../.. 和 rebuild-notes 堵上了，红字也不会涨。」
+#
+# 这一节钉的是**那三点的另一面**：判据改窄了，不能顺手把
+# ``D:\pkg\node_modules\a`` 这种合法深路径一起弄丢——那是误报，
+# 而误报会训练用户无脑点确认，最后闸门真的失效。
+
+#: 标记在中间某一级的深路径。子串那版靠"路径里出现这些名字"蒙对了，
+#: 改成分量判定之后它必须**仍然**对。
+DEEP_RECOVERABLE = [
+    "D:\\pkg\\node_modules\\a",
+    "D:/p/node_modules",                  # 正斜杠写法
+    "D:\\proj\\build\\",                  # 尾反斜杠
+    "D:\\proj\\dist\\app\\bundle",        # 标记不在最后一级
+    "D:\\pkg\\.venv\\lib\\site-packages",
+]
+
+#: 家目录缓存。它们在家目录底下，而 ``_is_home_or_root`` 对 ``~\`` 开头
+#: 一律给 EXTREME——现在落在 recoverable 档，是因为分量匹配排在 home/root
+#: **之前**。这个顺序是刻意的，也正是"红字不会涨"那句话成立的原因。
+HOME_CACHES = ["~/.npm", "~/.cache", "~/.m2", "~/.gradle", "~/.nuget"]
+
+
+@pytest.mark.parametrize("target", DEEP_RECOVERABLE)
+def test_a_marker_in_the_middle_of_a_deep_path_still_counts(target: str) -> None:
+    assert is_recoverable_target(target) is True, target
+    assert _tier(target) == TIER_RECOVERABLE, target
+
+
+@pytest.mark.parametrize("target", HOME_CACHES)
+def test_home_directory_caches_stay_low_tier(target: str) -> None:
+    assert is_recoverable_target(target) is True, target
+    assert _tier(target) == TIER_RECOVERABLE, target
+
+
+def test_the_three_points_hold_together() -> None:
+    """C 条那三点一次说完：归一化 / 不认 .. / 分量精确匹配。
+
+    这条是给下一轮的说明书——谁想改 ``is_recoverable_target``，
+    先让这条还绿着。
+    """
+    # ① 先归一化：写法不影响答案
+    for spelling in ("./build", "build/", "build/.", "D://proj//build",
+                     "D:\\PROJ\\BUILD"):
+        assert is_recoverable_target(spelling) is True, spelling
+    # ② 带 .. 的一律不认
+    for escape in ("build/../..", "../../..", "build/../dist", "../x"):
+        assert is_recoverable_target(escape) is False, escape
+    # ③ 分量精确匹配：含标记但不是整个分量的不算
+    for lookalike in ("rebuild-notes", "mybuild", "targets", "dist-backup",
+                      "src/TempStorage"):
+        assert is_recoverable_target(lookalike) is False, lookalike
+
+
+def test_the_three_symptoms_from_the_report_are_all_fixed() -> None:
+    """深审 C 条原文点名的三条，端到端复现。"""
+    assert _tier("build/../../..") == TIER_EXTREME
+    assert _tier("~/Documents/rebuild-notes") == TIER_EXTREME
+    assert _tier(".../dist-backup") == TIER_NORMAL
+

@@ -298,6 +298,24 @@
                 "zh-CN": "只要还有没决定的审批，右侧「喵能力任务」里就常驻一行「N 个审批在等你 · 最久的已等 X 分钟」，按分钟更新；没有待决定的就自己收起。只读、没有按钮——批还是不批回聊天窗点原来的卡片。不需要 API key。"
               },
               "default": true
+            },
+            "workspace_mode": {
+              "type": "string",
+              "enum": [
+                "dirname",
+                "label"
+              ],
+              "title": "How the project name reaches the model",
+              "description": "When you ask Yui what your coding agents are doing, the answer names the project so she can say which one you are in. 'dirname' sends the last path component (agent_deskmate); 'label' sends only 'project A' / 'project B' and no real directory name at all. Either way the home-directory prefix is replaced with ~ first, and the full path never goes to the model.",
+              "x-title-i18n": {
+                "en": "How the project name reaches the model",
+                "zh-CN": "项目名怎么送给模型"
+              },
+              "x-description-i18n": {
+                "en": "When you ask Yui what your coding agents are doing, the answer names the project so she can say which one you are in. 'dirname' sends the last path component (agent_deskmate); 'label' sends only 'project A' / 'project B' and no real directory name at all. Either way the home-directory prefix is replaced with ~ first, and the full path never goes to the model.",
+                "zh-CN": "你问「我的 CC 在干嘛」时，回答里要带项目名，不然她只能说「有几个会话在跑」。dirname（默认）送**末级目录名**，例如 agent_deskmate；label 只说「项目 A」「项目 B」，一个字节的真实目录名都不送。两种档都会先把家目录换成 ~，完整路径始终不送给模型。"
+              },
+              "default": "dirname"
             }
           }
         },
@@ -659,6 +677,35 @@
                 "en": "Leave empty to reuse the model section.",
                 "zh-CN": "留空则复用模型那一节的设置。"
               }
+            }
+          }
+        },
+        "debug": {
+          "type": "object",
+          "title": "Developer switches",
+          "description": "Development-time switches. All off by default; none of them are for everyday use.",
+          "x-title-i18n": {
+            "en": "Developer switches",
+            "zh-CN": "开发期开关"
+          },
+          "x-description-i18n": {
+            "en": "Development-time switches. All off by default; none of them are for everyday use.",
+            "zh-CN": "开发期才用的东西，默认全关。日常使用不用碰这一节。"
+          },
+          "properties": {
+            "view_probe": {
+              "type": "boolean",
+              "title": "Enable the AgentHUD view probe",
+              "description": "Opens the view_probe entry, which pops a fake approval card in the AgentHUD plugin-content tab to verify ctx.create_view. Off by default: the SDK allows only ONE active view per plugin per character, so calling it kicks the standing 'waiting for you' panel out of that slot. Turn it on for real-machine verification and turn it back off afterwards.",
+              "x-title-i18n": {
+                "en": "Enable the AgentHUD view probe",
+                "zh-CN": "打开 AgentHUD 视图探针"
+              },
+              "x-description-i18n": {
+                "en": "Opens the view_probe entry, which pops a fake approval card in the AgentHUD plugin-content tab to verify ctx.create_view. Off by default: the SDK allows only ONE active view per plugin per character, so calling it kicks the standing 'waiting for you' panel out of that slot. Turn it on for real-machine verification and turn it back off afterwards.",
+                "zh-CN": "打开之后才能调 view_probe：它会在 AgentHUD 的插件内容页签里弹一张假审批卡，用来验证 ctx.create_view（视图能不能弹出、按钮回调拿不拿得到 args）。**默认关**——SDK 里每插件每角色只有一个活动视图，谁调它都会把「在等你」面板从那个位子上顶掉。要真机验证就打开，**验完记得关回去**。"
+              },
+              "default": false
             }
           }
         }

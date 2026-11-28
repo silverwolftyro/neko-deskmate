@@ -24,6 +24,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from plugin.plugins.agent_deskmate import AgentDeskmatePlugin
+from plugin.plugins.agent_deskmate.__init__ import _workspace_mode_of
 from plugin.plugins.agent_deskmate.agentquery import (
     TOOL_DESCRIPTION,
     TOOL_NAME,
@@ -52,9 +53,11 @@ def _approval(rid="r1", session="s1", summary="Bash: rm -rf build/",
             "working_directory": None}
 
 
-def _run(sessions=(), approvals=(), notices=(), home=HOME):
+def _run(sessions=(), approvals=(), notices=(), home=HOME,
+         workspace_mode="dirname"):
     return summarize(sessions=list(sessions), approvals=list(approvals),
-                     notices=list(notices), now=NOW, home=home)
+                     notices=list(notices), now=NOW, home=home,
+                     workspace_mode=workspace_mode)
 
 
 # ── 1. 工具的自我描述（防误调的主杠杆）──────────────────────────────
@@ -271,13 +274,16 @@ def test_the_summary_stays_short() -> None:
 
 # ── 5. 入口：读内存，不碰 jsonl ───────────────────────────────────────
 
-def _plugin(*, approval=None, tracker=None, notices=()):
+def _plugin(*, approval=None, tracker=None, notices=(), workspace_mode=""):
     from collections import deque
 
     plugin = object.__new__(AgentDeskmatePlugin)
     plugin._approval = approval
     plugin._tracker = tracker
     plugin._recent_notices = deque(notices, maxlen=5)
+    # 「项目名怎么给模型」那一档。空串 = 用配置默认（dirname）。
+    plugin._last_config = ({"progress": {"workspace_mode": workspace_mode}}
+                           if workspace_mode else {})
     return plugin
 
 
@@ -365,3 +371,83 @@ def test_a_single_long_section_cannot_starve_the_others() -> None:
     text = _run(sessions=_many_sessions(5))
     assert "会话有活动" in text
     assert "Bash 3 次" in text
+
+
+# ── 项目名披露：默认给末级目录名，更严的档只说「项目 A」───────────────
+#
+# 深审 K 条把这标成「可能」：家目录替换成 `~` 之后，**项目目录名照旧
+# 原样送给云端模型**。用户 2026-11-28 定调：默认保留——没有目录名，
+# Yui 根本说不出「你在弄哪个项目」，功能废一半；但要**写明会送**，
+# 并且给一个更严的开关。
+
+HOME = r"C:\Users\alpha"
+
+
+def _session_with_workspace(workspace, session="s1"):
+    return SimpleNamespace(
+        agent="claude-code", session=session, light="running",
+        last_event_at=NOW - 10, round_kinds={"Bash": 3}, workspace=workspace,
+    )
+
+
+def test_the_project_name_reaches_the_model_by_default() -> None:
+    """默认给末级目录名——用户问的就是"我在弄哪个项目"。"""
+    text = _run(sessions=[_session_with_workspace(
+        r"C:\Users\alpha\work\agent_deskmate")], home=HOME)
+    assert "agent_deskmate" in text
+
+
+def test_only_the_last_level_is_sent() -> None:
+    """只给最后一级。中间那几级（work / 用户名）对"哪个项目"没有信息量，
+    却把盘布局一起送出去——深审点的正是这个。"""
+    text = _run(sessions=[_session_with_workspace(
+        r"C:\Users\alpha\work\agent_deskmate")], home=HOME)
+    assert "work" not in text.replace("agent_deskmate", "")
+    assert HOME not in text
+
+
+def test_the_strict_mode_says_project_a_instead() -> None:
+    """label 档：一个字节的真实目录名都不给。"""
+    text = _run(sessions=[_session_with_workspace(
+        r"C:\Users\alpha\work\agent_deskmate")], home=HOME,
+        workspace_mode="label")
+    assert "agent_deskmate" not in text
+    assert "项目 A" in text
+
+
+def test_the_strict_mode_keeps_one_label_per_project() -> None:
+    """同一轮里同一个项目必须是同一个字母——模型要靠它归并。"""
+    text = _run(sessions=[
+        _session_with_workspace(r"C:\Users\alpha\work\aaa", session="s1"),
+        _session_with_workspace(r"C:\Users\alpha\work\bbb", session="s2"),
+        _session_with_workspace(r"C:\Users\alpha\work\aaa", session="s3"),
+    ], home=HOME, workspace_mode="label")
+    assert "项目 A" in text and "项目 B" in text
+    assert "项目 C" not in text
+    assert "aaa" not in text and "bbb" not in text
+
+
+def test_the_default_mode_is_dirname() -> None:
+    """默认档的名字钉在这儿——改它等于改披露面。"""
+    assert _workspace_mode_of(None) == "dirname"
+    assert _workspace_mode_of({}) == "dirname"
+    assert _workspace_mode_of({"progress": {}}) == "dirname"
+
+
+def test_a_broken_mode_falls_back_to_the_default() -> None:
+    """坏值退回默认档。**刻意不退到更严的那档**：猜松了才是泄，
+    而这一档是披露宽严，按最常用的走，让人自己在配置里看见它。"""
+    assert _workspace_mode_of({"progress": {"workspace_mode": "nonsense"}}) == "dirname"
+    assert _workspace_mode_of({"progress": {"workspace_mode": "LABEL"}}) == "label"
+
+
+def test_the_mode_is_read_from_the_progress_section() -> None:
+    assert _workspace_mode_of({"progress": {"workspace_mode": "label"}}) == "label"
+    # 不在 debug 段——那是开发期开关，不是披露宽严
+    assert _workspace_mode_of({"debug": {"workspace_mode": "label"}}) == "dirname"
+
+
+def test_no_workspace_means_no_project_name() -> None:
+    """拿不到工作目录就别提项目——不猜。"""
+    text = _run(sessions=[_session_with_workspace("")], home=HOME)
+    assert "· ·" not in text

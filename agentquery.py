@@ -44,6 +44,7 @@ v1 **不做** jsonl 冷数据路径。理由：上面的三样已经覆盖"在�
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 from .broadcast import redact
@@ -127,7 +128,8 @@ def _home() -> str:
         return ""
 
 
-def _scrub(text: str, home: str) -> str:
+def _scrub(text: str, home: str, *, workspace_mode: str = "dirname",
+            labels: dict[str, str] | None = None) -> str:
     """送给模型之前的最后一道处理。
 
     两步，都是必需的：
@@ -136,6 +138,17 @@ def _scrub(text: str, home: str) -> str:
        ``export TOKEN=xxx`` 这种就在里面。
     2. **家目录替换成 ``~``** —— 用户目录路径不该出现在送给模型的文本里，
        而且它又长又占字数，替换后摘要能多说一件事。
+
+    ``workspace_mode`` 管**家目录底下那一段**怎么给模型（2026-11-28，深审 K 条
+    里标「可能」的那半）：
+
+    - ``"dirname"``（默认）—— 保留**末级目录名**。用户在问"我在弄哪个项目"，
+      没有这个名字 Yui 根本答不了，功能废一半。所以默认给。
+    - ``"label"`` —— 只说「项目 A」「项目 B」，一个字节的真实路径都不给。
+      给不想让任何目录名出机器的人。
+
+    **为什么不是二选一的"给/不给"**：全不给的话这个工具退化成
+    "有几个会话在跑"，而那正是它要取代的那句废话。
     """
     safe = redact(text or "")
     if home:
@@ -146,7 +159,73 @@ def _scrub(text: str, home: str) -> str:
                         home.replace("/", "\\")}:
             if spelling:
                 safe = safe.replace(spelling, "~")
+    if workspace_mode == "label":
+        safe = _label_workspaces(safe, labels)
     return safe
+
+
+#: 「项目 A / 项目 B」的编号顺序。按第一次出现的次序发号，
+#: 这样同一轮摘要里同一个项目始终是同一个字母——模型要靠它把
+#: "这个项目出了什么事"归到一起去。
+_LABELS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+def _project_name(workspace: str, home: str) -> str:
+    """工作目录 → **末级目录名**。给模型的那一份。
+
+    ``D:\\workspace\\N.E.K.O\\agent_deskmate`` → ``agent_deskmate``。
+
+    **只给最后一级**：中间那些（``workspace`` / ``N.E.K.O``）对
+    "哪个项目"这个问题没有信息量，却把用户名和盘布局一起送出去。
+    深审 K 条点的正是这个：家目录换掉之后，项目目录名照旧原样出门。
+
+    拿不到工作目录就返回空串——调用方按"不提项目"处理，不猜。
+    """
+    text = str(workspace or "").strip().rstrip("\\/")
+    if not text:
+        return ""
+    # 先把家目录前缀去掉：剩下的最后一级就是项目名。
+    if home:
+        for spelling in {home, home.replace("\\", "/"),
+                         home.replace("/", "\\")}:
+            if spelling and text.lower().startswith(spelling.lower()):
+                text = text[len(spelling):].strip("\\/")
+                break
+    parts = [p for p in re.split(r"[\\/]+", text) if p]
+    return parts[-1] if parts else ""
+
+#: 家目录替换之后剩下的路径段。形如 ``~/work/proj`` / ``~/pkg/a/b``。
+_LABEL_PATH_RE = re.compile(r"~[\\/][^\s，。；、）)」』]+")
+
+
+def _label_workspaces(text: str,
+                      seen: dict[str, str] | None = None) -> str:
+    """把 ``~/…`` 形式的路径换成「项目 A」这类编号。
+
+    **只换 ``~`` 开头的**：那正是我们刚刚把家目录替换成的形态，
+    所以这一段必然是我们自己造出来的。原样的绝对路径（``D:/other/x``）
+    不换——它不是家目录下的东西，换了反而把"这个路径在工作区外"这个
+    更重要的事实盖掉。
+
+    ``seen`` 是**调用方共享的那本账**。整个摘要必须共用一本：
+    各段各建一本的话，每个会话都叫「项目 A」，而模型要靠这个字母把
+    "同一个项目出了什么事"归到一起去。默认值只是为了让单独调用它
+    （测试、别处复用）不至于炸。
+    """
+    if seen is None:
+        seen = {}
+
+    def _sub(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        name = seen.get(raw)
+        if name is None:
+            index = len(seen)
+            name = (f"项目 {_LABELS[index]}"
+                    if index < len(_LABELS) else f"项目 {index + 1}")
+            seen[raw] = name
+        return name
+
+    return _LABEL_PATH_RE.sub(_sub, text)
 
 
 def _elapsed(seconds: float) -> str:
@@ -160,15 +239,22 @@ def _elapsed(seconds: float) -> str:
 
 
 def summarize(*, sessions: list, approvals: list, notices: list,
-              now: float, home: str = "") -> str:
+              now: float, home: str = "",
+              workspace_mode: str = "dirname") -> str:
     """内存里的三样 → 一份几百字的摘要。**纯函数**，便于单测。
 
     ``sessions`` 是 ``ProgressTracker.sessions()``，
     ``approvals`` 是 ``ApprovalGateway.snapshot()``，
     ``notices`` 是最近的 ``Notice.headline``。
+
+    ``workspace_mode`` 见 ``_scrub``：``"dirname"``（默认）给末级目录名，
+    ``"label"`` 只说「项目 A」。用户在问"我在弄哪个项目"，默认得答得出来。
     """
     home = home or _home()
     lines: list[str] = []
+    # label 档的编号账本。**整个摘要共用一本**——各段各建一本的话，
+    # 每个会话都叫「项目 A」，模型没法把同一个项目的事归到一起去。
+    labels: dict[str, str] = {}
 
     pending = [row for row in approvals if row.get("state") == "pending"]
 
@@ -178,7 +264,8 @@ def summarize(*, sessions: list, approvals: list, notices: list,
     if pending:
         lines.append(f"⚠️ 有 {len(pending)} 个 Claude Code 的审批在等你：")
         for row in pending[:PENDING_MAX]:
-            text = _scrub(str(row.get("tool_summary") or ""), home)
+            text = _scrub(str(row.get("tool_summary") or ""), home,
+                         workspace_mode=workspace_mode, labels=labels)
             age = now - float(row.get("created_at") or now)
             lines.append(f"- {text}（已等 {_elapsed(age)}）")
 
@@ -207,6 +294,19 @@ def summarize(*, sessions: list, approvals: list, notices: list,
             # 披露级别和 AgentHUD 卡片一样（那儿也显示 8 位），不是新泄。
             short = str(getattr(state, "session", "") or "")[:8]
             who = f"{agent} · {short}" if short else agent
+            # **项目名**（2026-11-28）。用户在问"我在弄哪个项目"，
+            # 没有这个名字这个工具就退化成"有几个会话在跑"——而那正是它
+            # 要取代的那句废话。所以默认给末级目录名；
+            # 更严的模式见 ``_scrub`` 的 ``workspace_mode``。
+            #
+            # **label 档也要走**：只脱敏流水段是不够的——会话段自己就在
+            # 报目录名，用户设了更严的档却照样出去，那个开关就是假的。
+            project = _project_name(
+                str(getattr(state, "workspace", "") or ""), home)
+            if project:
+                if workspace_mode == "label":
+                    project = _label_workspaces(f"~/{project}", labels)
+                who += f" · {project}"
             bit = f"- {who}：{status}"
             if age > 0:
                 bit += f"，最近动静 {_elapsed(age)}前"
@@ -221,8 +321,9 @@ def summarize(*, sessions: list, approvals: list, notices: list,
         lines.append("")
         lines.append("最近发生：")
         for line in list(notices)[-NOTICES_MAX:]:
-            lines.append(
-                f"- {_clip_line(_scrub(str(line), home), LINE_MAX)}")
+            clean = _scrub(str(line), home,
+                           workspace_mode=workspace_mode, labels=labels)
+            lines.append(f"- {_clip_line(clean, LINE_MAX)}")
 
     text = "\n".join(lines)
     if len(text) > SUMMARY_MAX:
