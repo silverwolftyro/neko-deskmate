@@ -19,7 +19,7 @@ SQL / git 好几套语法，按动词列必定漏（规格 §16.1「覆盖 §5.2
 
 from __future__ import annotations
 
-import os
+import ntpath
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -507,8 +507,65 @@ def all_action_phrases(command: str,
 # 只有删除词表留在 rules.py。结果是"什么算删除"这件事有两个家，
 # 而 B3 的排序需要它——排序用不到就得自己抄一份，那就是 B2 明令禁止的
 # "两套判据"。所以搬到 leaf 模块，rules.py 改为 import。
-DELETE_TOKENS = frozenset({"rm", "rmdir", "del", "remove-item"})
+#
+# 2026-11-28 F 条补齐（上次 #4 没修）。原来只有四个词，于是这些**全都判
+# "不是删除"**——不弹卡、不播报、档位是 notice：
+#
+#     rd /s /q build        Windows 上最常见的递归删除
+#     erase x.txt           del 的旧名
+#     ri -Recurse build     PowerShell 的 Remove-Item 别名
+#     unlink /tmp/x         POSIX
+#     shred -u secret.txt   POSIX 安全擦除
+#     rimraf node_modules   npm
+#
+# **参数型删除不在这儿**（``find -delete`` / ``find -exec rm``）：
+# 那是参数判定不是命令名判定，见 ``_segment_deletes_by_parameter``。
+DELETE_TOKENS = frozenset({
+    "rm", "rmdir", "del", "erase", "rd", "ri", "remove-item",
+    "unlink", "shred", "rimraf",
+})
 DELETE_PAIRS = (("git", "clean"), ("drop", "table"))
+
+#: Windows 风格的开关：``/s`` / ``/q`` / ``/f``。**单字母才算**。
+#:
+#: 为什么需要它：``del /q x.txt`` 里 ``/q`` 原来被当成删除目标，
+#: 而 ``_is_absolute("/q")`` 为真（以 ``/`` 开头）→ ``_under`` 说不在
+#: 工作区内 → **整条顶 EXTREME/critical**。一次普通的 Windows 删文件
+#: 挂上永不递减的红条，正是 B2 说的"红字就这么贬值的"。
+#:
+#: 只认单字母：``/usr`` / ``/etc`` 这种 POSIX 路径三个字母，不受影响。
+_WINDOWS_SWITCH_RE = re.compile(r"^/[a-zA-Z]$")
+
+#: ``find`` 直接删除的参数。**find 本身不是删除命令**——
+#: ``find . -name x`` 是纯查询，把它整个算成删除会让每条 find 都弹卡。
+_DELETE_PARAM = "-delete"
+
+#: ``find`` 的"跑一条命令"参数。它们本身不删，后面跟的那条才删。
+_EXEC_PARAMS = frozenset({"-exec", "-execdir"})
+
+#: 内联代码解释器：``-c`` / ``-e`` 后面那一串是**另一门语言的代码**，
+#: 命令位判定看不见它（引号内是数据）。
+#:
+#: 与 ``_CODE_STRING_OWNERS`` 是两个不同的问题，所以两份名单：
+#: 那个说"这之后的 token 都是命令"（给命令位判定用，于是 ``bash -c "rm x"``
+#: 里的 rm 能被看见）；这个说"这一段我们看不懂"（给兜底档位用）。
+_CODE_INTERPRETERS = frozenset({
+    "python", "python2", "python3", "py", "pypy",
+    "node", "deno", "bun",
+    "perl", "ruby", "php", "lua", "tclsh", "rscript", "julia",
+})
+
+#: 内联代码里的**破坏性调用**。看不懂那门语言，但这几个名字的意思
+#: 在任何语言里都是"删掉它"。
+#:
+#: 刻意不放 ``os`` / ``pathlib`` 这种前缀：``os.path.join`` 天天出现，
+#: 列进去等于每条 python 都 warn。这里只收**动作**，不收命名空间。
+_INLINE_DESTRUCTIVE_RE = re.compile(
+    r"\b(?:rmtree|shutil\.rmtree|os\.remove|os\.unlink|os\.removedirs|"
+    r"os\.rmdir|removedirs|rm_rf|rm_r|rm\s+-[a-z]*[rf][a-z]*|"
+    r"rmSync|rmdirSync|unlinkSync|rimraf|shred|"
+    r"fs\.rm|fs\.rmdir|deno\.remove|removeSync)\b",
+    re.IGNORECASE)
 
 
 def is_delete_command(command: str) -> bool:
@@ -753,8 +810,23 @@ def _norm(path: str) -> str:
     ``if not _is_absolute(target): return TIER_NORMAL`` 把相对路径整个放过了，
     所以 ``rm -rf ../../..`` 一路被判成 normal/warn——
     **删到工作区外三级，比删 ``D:/other/x``（critical）判得还轻**。
+
+    **一律用 ``ntpath``，不认当前进程在哪个系统上**（2026-11-28 D 条）：
+    先 ``replace("/", "\\\\")`` 把两种分隔符统一成反斜杠，再调
+    ``os.path.normpath``——而 ``os.path`` 在 macOS / Linux 上是 **posixpath**，
+    它不把反斜杠当分隔符，``..`` 一个都折不起来。于是
+    ``/home/me/proj/../../x`` 折完之后还是 ``\\home\\me\\proj\\..\\..\\x``，
+    ``_under`` 拿它按字符串前缀一比，判成"在工作区内"——
+    **critical 掉到 warn，而 README 从没说过只支持 Windows**。
+
+    用 ``ntpath`` 而不是按平台分流（``PurePosixPath`` / ``PureWindowsPath``）：
+    这里要的是"反斜杠风格的那一套折叠规则"，而反斜杠风格正是我们刚统一出来的
+    中间形态。按平台分流会得出两套答案，那正是本项目明令禁止的"两套判据"。
     """
-    return os.path.normpath(str(path or "").replace("/", "\\")).replace("/", "\\").lower()
+    text = str(path or "").replace("/", "\\")
+    if not text:
+        return ""
+    return ntpath.normpath(text).replace("/", "\\").lower()
 
 
 def _under(path: str, root: str) -> bool:
@@ -770,7 +842,9 @@ def _under(path: str, root: str) -> bool:
     normal_root = _norm(root)
     if not normal_root:
         return False
-    candidate = path if _is_absolute(path) else os.path.join(str(root), str(path))
+    # ``ntpath.join`` 而不是 ``os.path.join``：理由同 ``_norm``——
+    # 判据不许随进程在哪个系统上跑而变（2026-11-28 D 条）。
+    candidate = path if _is_absolute(path) else ntpath.join(str(root), str(path))
     normal_path = _norm(candidate)
     return normal_path == normal_root or normal_path.startswith(normal_root + "\\")
 
@@ -1156,7 +1230,14 @@ def _normalise_pairs(segment: list[tuple[str, str]]) -> list[tuple[str, str]]:
             out = out[1:]
             # 包装词自己的开关：`sudo -u root`、`env -i`、`bash --norc`。
             # 引号同理：`sudo -u "a b" rm` 不能把 `b` 留成命令主体。
-            while out and (out[0][1].startswith("-") or is_assignment(out[0][1])):
+            #
+            # **Windows 开关也算**（``/c`` /``/s``，2026-11-28 F 条）：
+            # 只认 `-` 的话，``cmd /c rd /s /q build`` 的 ``/c`` 会留在
+            # 命令位，于是 ``rd`` 掉到第二位上、被当成删除目标，
+            # 而 ``/s`` ``/q`` 也照样进目标集合。
+            while out and (out[0][1].startswith("-")
+                           or _WINDOWS_SWITCH_RE.match(out[0][1])
+                           or is_assignment(out[0][1])):
                 consumed, out = out[0][0], out[1:]
                 while out and _quote_state(consumed):
                     consumed += " " + out[0][0]
@@ -1370,7 +1451,63 @@ def _segment_targets(segment: list[tuple[str, str]]) -> tuple[str, ...]:
             index += 1
         rest = rest[index + 1:] if index < len(rest) else []
     return tuple(raw.strip("'\"") for raw, norm in rest
-                 if not norm.startswith("-") and not is_assignment(norm))
+                 if not norm.startswith("-")
+                 and not _WINDOWS_SWITCH_RE.match(norm)
+                 and not is_assignment(norm))
+
+
+def _segment_deletes_by_parameter(tokens: list[str]) -> bool:
+    """这一段靠**参数**删除吗（``find … -delete`` / ``find … -exec rm``）。
+
+    2026-11-28 F 条。``find . -name '*.log' -delete`` 是删除，但
+    命令位上没有删除词——``find`` 自己只是个查询器。老结果是 notice。
+
+    **find 本身不算删除**：``find . -name x`` 是纯查询，把 find 整个列进
+    ``DELETE_TOKENS`` 会让每条 find 都弹卡。判据必须是参数。
+
+    ``-exec`` / ``-execdir`` 自己也不删，它们跑一条命令；看后面有没有
+    删除词（``-exec rm -rf {} +`` 里的 rm）。
+    """
+    for index, token in enumerate(tokens):
+        if token == _DELETE_PARAM:
+            return True
+        if token in _EXEC_PARAMS:
+            rest = tokens[index + 1:]
+            if any(basename(t) in DELETE_TOKENS for t in rest):
+                return True
+    return False
+
+
+def has_unreadable_code(command: str) -> bool:
+    """这条命令里有我们读不懂的**破坏性内联代码**吗。
+
+    2026-11-28 F 条。``python -c "shutil.rmtree('build')"`` 是删除，
+    但删除词在另一门语言的代码里，命令位判定看不见它（引号内是数据）。
+    老结果是 notice——和不删东西一个档。
+
+    **不为此写一个 Python 解析器。** 做法是：认得出解释器 + 代码里出现
+    破坏性调用名 → 抬档。解释器单独出现（``python -c "print(1)"``）不抬，
+    否则每条 python 都 warn，那正是本项目一直在治的告警疲劳。
+
+    已知边界：换个名字调用（``getattr(shutil, 'rmtree')``）绕得过。
+    那是字面量的固有限制，方向上是多报不是漏报的那一半我们拿到了。
+
+    **扫整条命令，不只扫解释器那一格**：``_segments`` 不认引号内的 ``;``，
+    于是 ``python -c "import shutil; shutil.rmtree('build')"`` 会被切成两段，
+    破坏性调用落在后半段、而解释器在前半段。分段扫就永远看不见它。
+
+    解释器本身按**命令位**找（``_command_position_tokens``），不按剥噪音后
+    的段首：``python -c "…"`` 剥完噪音之后段首是空的（解释器和 ``-c``
+    都当包装词吃掉了，引号串整个是它的参数），按段首判会一个都不命中。
+    """
+    text = str(command or "")
+    if not text.strip():
+        return False
+    if not any(basename(token) in _CODE_INTERPRETERS
+               for segment in _segments(text)
+               for token in _command_position_tokens(segment)):
+        return False
+    return bool(_INLINE_DESTRUCTIVE_RE.search(text))
 
 
 def _segment_has_delete(body: list[tuple[str, str]]) -> bool:
@@ -1387,6 +1524,10 @@ def _segment_has_delete(body: list[tuple[str, str]]) -> bool:
     与 ``rules.match_delete`` 逐字相同：那边按 stripped body 判相邻，
     这边若按命令位 token 判"都在"，``mysql -e "drop table users"``
     就会一个说删、一个说不删（``table`` 在引号里，命令位没有它）。
+
+    三条判据，各自管一类：**命令名**（``DELETE_TOKENS``）、
+    **成对子命令**（``DELETE_PAIRS``）、**参数**（
+    ``_segment_deletes_by_parameter``，2026-11-28 F 条补的第三条）。
     """
     if not body:
         return False
@@ -1395,8 +1536,10 @@ def _segment_has_delete(body: list[tuple[str, str]]) -> bool:
         for i in range(len(stripped) - 1):
             if stripped[i] == left and stripped[i + 1] == right:
                 return True
-    return any(basename(token) in DELETE_TOKENS
-               for token in _command_position_tokens(body))
+    tokens = _command_position_tokens(body)
+    if any(basename(token) in DELETE_TOKENS for token in tokens):
+        return True
+    return _segment_deletes_by_parameter(tokens)
 
 
 def delete_targets(command: str) -> tuple[str, ...]:
@@ -1685,7 +1828,7 @@ def absolute_target(target: str, working_directory: str | None) -> str:
         return ""
     if _is_absolute(text) or not working_directory:
         return _norm(text)
-    return _norm(os.path.join(str(working_directory), text))
+    return _norm(ntpath.join(str(working_directory), text))
 
 
 def scope_is_specific(scope: str) -> bool:

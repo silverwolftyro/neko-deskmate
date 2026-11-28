@@ -169,6 +169,7 @@ from .allowrules import (SCOPE_ALWAYS, SCOPE_SESSION, AllowRules,
                          rule_key)
 from .waiting_view import (
     TITLE,
+    WAITING_RETRY_SECONDS,
     WaitingState,
     WAITING_CSS,
     build_waiting_actions,
@@ -744,6 +745,24 @@ def _facts_for_hit(hit: RuleHit) -> str:
         return f"（本地事实取不到：{type(exc).__name__}）"
 
 
+def _lanlan_of(ctx: dict[str, None] | None) -> str | None:
+    """从宿主注入的 ``_ctx`` 里取当前角色名。取不到就 None。
+
+    宿主给**每个**入口都注入 ``_ctx``（``entry_runtime._HOST_INJECTED_ARG``），
+    ``lanlan_name`` 是其中一个字段。timer 入口原来写 ``**_`` 把它整个吞了，
+    于是「在等你」面板建的时候不知道自己是绑在谁身上的——见
+    ``_sync_waiting_view`` 里 ``target_lanlan`` 那段（2026-11-28 I 条）。
+
+    **None 是合法值**：SDK 那侧的默认行为就是"用当下的 current_lanlan"，
+    拿不到名字时不传就好，不猜。
+    """
+    if not isinstance(ctx, dict):
+        return None
+    name = ctx.get("lanlan_name")
+    text = str(name or "").strip()
+    return text or None
+
+
 def _mine_roots(config: dict[str, Any]) -> list[Path]:
     """读用户声明的"这些目录里的会话是我自己开的"（``[agent_deskmate.mine].roots``）。
 
@@ -933,6 +952,14 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # ``_plugin_config()`` 的调用率翻三倍，而这个开关几年才动一次，
         # 3 秒延迟没有可感知的影响。
         self._waiting_view_on: bool = True
+        # 「在等你」面板上一次**提交失败**的时刻（``approval_tick`` 的 now）。
+        # 0 = 没失败过。见 ``_sync_waiting_view`` 里那道限流重试。
+        self._waiting_failed_at: float = 0.0
+        # 「在等你」那张视图**绑在哪个角色上**。create_view 按创建那一刻的
+        # current_lanlan 绑定，而 get_view 不传 target_lanlan 时用的是当下的
+        # 那个——中途换角色就会更新到别人身上。所以创建时记下来，
+        # 之后每次 get_view 都带它（2026-11-28 I 条）。
+        self._waiting_lanlan: str | None = None
         self._hint_logged = False
         # 5b：模型建议客户端 + 跑它的线程池。advisor 为 None 表示零 key 默认态。
         self._advisor: ModelAdvisor | None = None
@@ -956,7 +983,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         held = getattr(self, "_merger", None)
         if held is not None and len(held):
             self.logger.warning(
-                "重载时丢弃 %d 条压在合并窗口里的通知（最晚晚 %gs，"
+                "重载时丢弃 {} 条压在合并窗口里的通知（最晚晚 {}s，"
                 "跨批次合并的代价）", len(held), self._merge_window)
         # B11：在飞的一批审查。**它回来的结论没人接了**——queue 和 future
         # 都要重建。必须留一行：用户少看到几条播报，而这里是她唯一能查到
@@ -965,7 +992,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         in_flight = getattr(self, "_review_future", None)
         if in_flight is not None and not in_flight.done():
             self.logger.warning(
-                "重载时有一批 %d 条播报正在审查，其结论将无人接收"
+                "重载时有一批 {} 条播报正在审查，其结论将无人接收"
                 "（那几条不会补播）", len(getattr(self, "_review_queue", ()) or ()))
         self._watch_paths = None
         self._transcript_adapter = None
@@ -1328,12 +1355,30 @@ class AgentDeskmatePlugin(NekoPluginBase):
         老写法是两个 poll 顺序调用，网关一抛就把本轮已经读到的转录事件
         一起带走——异常冒到 watch_tick，整轮作废，删除播报首当其冲。
 
+        **2026-11-28 L 条补第二类异常**：原来只捕 ``GatewayReadError``，
+        而转录侧的 ``rglob`` 与 ``stat`` 在文件被删时抛的是
+        ``FileNotFoundError``——它**不是** GatewayReadError 的子类，
+        于是照样冒到 watch_tick。网关侧有兜底、转录侧没有，
+        正是深审说的「一个观测源失败吞掉另一个」没修完的那一半。
+        现在按 ``OSError`` 一网打尽：文件系统层面的失败（删了、移了、
+        权限）都只降级这一个源。
+
         限频日志：网关库锁是持续状态，不限制的话每 3 秒一条 warning，
         日志会比播报还吵，真正要看的删除记录被冲掉。
         """
         try:
             return adapter.poll()
+        except OSError as exc:
+            now = time.monotonic()
+            last = self._source_error_at.get(name, 0.0)
+            if now - last >= SOURCE_ERROR_LOG_EVERY:
+                self._source_error_at[name] = now
+                self.logger.warning("{}观测源本轮读取失败（{}），已跳过：{}",
+                                    name, type(exc).__name__, exc)
+            return []
         except GatewayReadError as exc:
+            # 网关库锁：同一个形状，留着单独一条是为了日志里看得出
+            # 是哪一类失败（排查时"是文件系统还是库锁"是第一个分叉）。
             now = time.monotonic()
             last = self._source_error_at.get(name, 0.0)
             if now - last >= SOURCE_ERROR_LOG_EVERY:
@@ -1547,10 +1592,12 @@ class AgentDeskmatePlugin(NekoPluginBase):
         mine_roots = _mine_roots(config)
         # 有没有 key——只用来决定"要不要让她开口"（红线 3）。
         has_key = _has_model_key(config)
-        # 「让不让 Yui 开口」的总开关（``[agent_deskmate.progress].voice``）。
-        # **默认开**：跑完/出事/在等这三类是用户明确要的功能（见
-        # ``_should_speak``），拿一个默认关的开关去卡它，结果是功能看着
-        # 装了、其实不响。但**必须能一票闭嘴**——语音是整套里最侵入的一种。
+        # 「跑完/出事/在等」这三类要不要走语音（``[agent_deskmate.progress].voice``）。
+        # **默认开**：这三类是用户明确要的功能（见 ``_should_speak``）。
+        # 它是**功能开关，不是总开关**——总开关是 ``broadcast_speak``，
+        # 两个都要开才真的会念（2026-11-28 之前这里是用 ``force=`` 绕过
+        # 总开关的，那个参数已删）。
+        # 语音是整套里最侵入的一种，所以这一票必须够得着：面板上有它。
         voice_on = _to_bool(_tracker_section(config).get("voice"), True)
         # 「在等你」面板的开关。默认开——它回答的是「不确定有没有事在等我」，
         # 而这个面板不需要 key（create_view 底层是 blind 投递，不走模型）。
@@ -1585,7 +1632,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
             # 这一行是"少播了一条"的唯一痕迹。静默的抑制等于没有抑制——
             # 真机上出了一次"该报的没报"，排查时唯一能依靠的就是它。
             self.logger.info(
-                "审批结束后作废 %d 个未闭环动作：%s 会话 %s"
+                "审批结束后作废 {} 个未闭环动作：{} 会话 {}"
                 "（工具没跑成，等不到结果，不报未回包）",
                 count, agent, session or "无")
         notices.extend(self._tracker.tick(time.time(), blocked))
@@ -1650,28 +1697,31 @@ class AgentDeskmatePlugin(NekoPluginBase):
             self._recent_notices.append(notice.headline)
             # 要不要**让 Yui 开口念**——一处决定，见 ``_should_speak``。
             #
-            # 这三类（跑完 / 出事 / 在等）**绕过 ``broadcast_speak`` 但保留
-            # 30 秒冷却**：那个开关管的是"让不让猫娘接话"这个总开关（默认关），
-            # 而这三条是用户明确要的功能——拿一个默认关的总开关去卡一个明确
-            # 要的功能，结果是功能看着装了、其实不响（0.6.14 已经踩过一遍）。
+            # 这三类（跑完 / 出事 / 在等）**和普通播报走同一道总开关**
+            # ``broadcast_speak``，另外再由 ``progress.voice`` 单独放行
+            # （2026-11-28 删掉 ``force=`` 之前，这里是用 force 绕过总开关的）。
             #
-            # **能不能关**：``[agent_deskmate.progress].voice``，默认开。
-            # 语音是整套里最侵入的一种，`待处理命题` §2 明写"一旦无法静音，
-            # 用户会直接关掉整个功能"——所以必须留一个能一票闭嘴的开关。
+            # 为什么不能再绕：用户在面板上关掉「让猫娘说一说」，
+            # 文案承诺的是「切换播报是只出文字，还是让猫娘用她自己的话
+            # 复述一遍」——绕过之后她照旧开口，那句话就是假的。
+            # 同意闸门上不该有 override 参数；功能要放行走它自己的开关。
             #
-            # **有没有 key 是唯一硬门槛**（红线 3）：``respond`` 要主模型接一轮，
-            # 没 key 就降级成 blind 只出文字——那也正是用户要的
-            # "没填 key 就提供最简单的信息"。
-            #
-            # 0.6.14：**真要说的时候走 ``_speak_notice``，不是给
-            # ``broadcast_notice`` 传 respond**。后者把原文推上 chat 同时还打
-            # respond，原文和她的回复会各出现一次；``speak()`` 的形状才是
-            # "让她把这段念出来"（respond 指示配 visibility=[]，另发 blind 留底）。
-            # 真机上"没有结束播报"有一半是这个形状问题：通知确实发了，
-            # 但发成一条主语是文件路径的静默聊天行。
+            # **总开关默认关的后果**：不配面板那一项的话，这三类只出文字。
+            # 这是删掉绕过的**应有代价**，不是回归——开关的含义一直写在
+            # 面板上，只是以前代码没照它做。要语音，去面板把
+            # 「让猫娘说一说」打开（要 key，红线 3）。
             wants_speak = _should_speak(notice)
-            speakable = wants_speak and has_key and voice_on
-            behavior = broadcaster.resolve_ai_behavior(force=speakable)
+            speakable = (wants_speak and has_key and voice_on
+                         and self._broadcaster.speak)
+            # **没决定要念的时候，behavior 必须是 blind**——不能先算
+            # ``resolve_ai_behavior()`` 再拿 ``speakable`` 决定走哪条路。
+            # 那条路上 behavior 会被原样传给 ``broadcast_notice``，
+            # 于是"不念"的通知顶着 respond 发出去。
+            # 2026-11-28 实测：``progress.voice = false`` 时她照旧开口，
+            # 因为 ``resolve_ai_behavior`` 不知道 voice 这一层
+            # （以前靠 force=False 顺带把它按成 blind，是碰对的，不是设计）。
+            behavior = (broadcaster.resolve_ai_behavior()
+                        if speakable else "blind")
             if speakable and behavior == "respond":
                 jobs.append(partial(_speak_notice, self.push_message, notice,
                                     source=SOURCE, logger=self.logger))
@@ -1738,7 +1788,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         self._review_submitted += len(batch)
         self._review_future = self._advice_pool.submit(
             self._run_review_batch, batch, reviewer)
-        self.logger.info("送审 %d 条播报（累计 %d 条，队列余 %d）",
+        self.logger.info("送审 {} 条播报（累计 {} 条，队列余 {}）",
                          len(batch), self._review_submitted, len(self._review_queue))
 
     def _run_review_batch(self, batch: list[RuleHit],
@@ -1767,7 +1817,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # 简化 prompt 的直接依据。混在 failed 里看不出来。
         self._review_attempts += attempts
         if survives is None:
-            self.logger.info("审查没成（问了 %d 遍），%d 条照旧播：%s",
+            self.logger.info("审查没成（问了 {} 遍），{} 条照旧播：{}",
                              attempts, len(batch), detail or "未知")
             # **没有正面证据就不顶着「严重」。**
             #
@@ -1789,8 +1839,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
             survivors = [hit for hit, keep in zip(batch, survives) if keep]
             dropped = len(batch) - len(survivors)
             self._review_suppressed += dropped
-            self.logger.info("审查完成（问了 %d 遍）：%d 条不播，%d 条照旧播"
-                             "（累计压掉 %d）", attempts, dropped, len(survivors),
+            self.logger.info("审查完成（问了 {} 遍）：{} 条不播，{} 条照旧播"
+                             "（累计压掉 {}）", attempts, dropped, len(survivors),
                              self._review_suppressed)
             # 压掉了什么，留一份能在「日志」页看见的痕迹。
             # 计数器只回答"压掉几条"，不回答"压掉了什么"——而后者才是
@@ -1829,7 +1879,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
     # ── 审批中继（M0-lite-5） ──────────────────────────────────────────────
 
     @timer_interval(id="approval", seconds=1)
-    async def approval_tick(self, **_):
+    async def approval_tick(self, _ctx: dict | None = None, **_):
         """把新来的审批请求变成卡片、把已了结的结果写回卡片、播报自动放行。
 
         单独一个 1 秒 timer，不并进 3 秒的观测轮询：审批是"人在等"的交互，
@@ -1842,6 +1892,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
         入口按需返回。实测一次自动放行会在审查的 1–2 秒里让计数 0→1→0，
         于是先播「有 1 条待判断」、两秒后又播「没有了」——用户看到的是假警报，
         那比没提示更坏。要计数自己查，插件不推。
+
+        ``_ctx`` 命名而不是继续 ``**_``：宿主给**每个**入口都注入它
+        （``entry_runtime._HOST_INJECTED_ARG``），里面带 ``lanlan_name``。
+        面板要拿它记住"这张视图是绑在哪个角色上的"——见
+        ``_sync_waiting_view`` 里 ``target_lanlan`` 那段。
         """
         if self._approval is None:
             return
@@ -1852,16 +1907,26 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 await self._settle_approval_card(pending)
             for pending in self._approval.take_auto_allowed():
                 await self._announce_auto_allow(pending)
-            await self._sync_waiting_view(time.time())
+            await self._sync_waiting_view(time.time(), lanlan=_lanlan_of(_ctx))
         except Exception as exc:  # noqa: BLE001  一轮失败不能杀死 timer
             self.logger.warning("审批卡片处理异常（{}）：{}", type(exc).__name__, exc)
 
-    async def _sync_waiting_view(self, now: float) -> None:
-        """「在等你」常驻面板。**只读，没有按钮**——见 ``waiting_view`` 的 docstring。
+    async def _sync_waiting_view(self, now: float,
+                                 lanlan: str | None = None) -> None:
+        """「在等你」常驻面板。**有按钮**——它就是审批卡的一键放行面。
+
+        （2026-11-28 改：原文写「只读，没有按钮」，而 ``create_view``
+        一直传着 ``actions=build_waiting_actions(state)``。深审 B 条点出来的
+        不一致——docstring 说没有的东西，代码发了十几年也不会有人发现。）
 
         挂在 ``approval_tick`` 里而不是另起一个 timer：这个面板的全部依据就是
         审批挂起状态，而那个状态只在审批这一侧变。另起一个 timer 只会多一份
         「什么时候该刷」的判断，而两份判断必然漂移。
+
+        因为带按钮，它必须带上**风险信息**：严重度徽标、命令字数与截断说明，
+        并且 ``risk >= warn`` 时只留「只这一次 / 拒绝」（见
+        ``waiting_view._ONE_CLICK_ALLOW_RISKS``）。一个看不见全局的界面
+        不该提供"以后别再问"。
 
         三级动作：
 
@@ -1890,15 +1955,29 @@ class AgentDeskmatePlugin(NekoPluginBase):
         signature = state.signature()
         if signature == self._waiting_signature:
             return
+        # 上次提交失败过：**限流重试**（2026-11-28 H 条）。
+        # 签名改成"成功后才记"（见下面 except），于是一次失败之后下一 tick
+        # 就会重试——这是对的，但 approval_tick 是 1 秒一轮，不限流的话
+        # 一次持续失败就是每秒一发提交 + 每秒一条 warning。
+        # 而日志本该是「少播一条的唯一痕迹」，被它自己填满就成了噪音。
+        if self._waiting_failed_at and \
+                now - self._waiting_failed_at < WAITING_RETRY_SECONDS:
+            return
         previous = self._waiting_signature
-        self._waiting_signature = signature
 
         try:
             if state.count == 0:
                 if self._waiting_view_id is not None:
-                    await self.ctx.get_view(self._waiting_view_id).close()
+                    await self.ctx.get_view(
+                        self._waiting_view_id,
+                        target_lanlan=self._waiting_lanlan).close()
                     self.logger.info("「在等你」面板已收起（没有待决定的审批了）")
                     self._waiting_view_id = None
+                    self._waiting_lanlan = None
+                # 收起也是成功的一次投递：签名照记，失败计时清掉。
+                # 不记的话下一 tick 又从头跑一遍。
+                self._waiting_signature = signature
+                self._waiting_failed_at = 0.0
                 return
 
             html_text = build_waiting_html(state)
@@ -1906,24 +1985,42 @@ class AgentDeskmatePlugin(NekoPluginBase):
             # 计数变了才重建：见 docstring 第三条。
             if previous is None or previous[0] != state.count \
                     or self._waiting_view_id is None:
+                # **记住这张视图绑在哪个角色上**（2026-11-28 I 条）。
+                # ``create_view`` 的 SDK 原话是"bound to its original
+                # character"——它按创建那一刻的 current_lanlan 绑定。
+                # 而 ``get_view`` 不传 target_lanlan 时用的是**当下**的
+                # current_lanlan。用户中途换了角色，更新就落到另一个人身上，
+                # 而 ``_waiting_view_id`` 还指着旧 id——面板看着不动，
+                # 或者更糟：动到了别人那儿。
+                self._waiting_lanlan = lanlan
                 view = await self.ctx.create_view(
                     title=TITLE, html=html_text, css=WAITING_CSS,
                     summary=summary,
                     actions=build_waiting_actions(state),
+                    target_lanlan=lanlan,
                 )
                 self._waiting_view_id = view.id
                 self.logger.info("「在等你」面板已弹出 {}（{} 条）",
                                  view.id, state.count)
             else:
-                await self.ctx.get_view(self._waiting_view_id).update(
+                await self.ctx.get_view(
+                    self._waiting_view_id,
+                    target_lanlan=self._waiting_lanlan).update(
                     html=html_text, summary=summary,
                     actions=build_waiting_actions(state))
+            # **成功之后才记签名**（2026-11-28 H 条）。老实现在 try 之前
+            # 就记了，于是一次提交失败之后，只要别的东西不变就再也不重试——
+            # 有待决审批却没有 HUD，而用户完全看不出是哪一环没成功。
+            self._waiting_signature = signature
+            self._waiting_failed_at = 0.0
         except CardSubmissionError as exc:
             # 面板发不出去≠审批不存在：卡片照旧弹、照旧能点。
             # 这一栏是附赠，不能因为它发不出去就搅了主线。
+            # 签名**不记**、只记失败时刻——上面那道限流靠它。
             self.logger.warning("「在等你」面板提交失败（{}）：{}",
                                 type(exc).__name__, exc)
             self._waiting_view_id = None
+            self._waiting_failed_at = now
 
     async def _announce_auto_allow(self, pending: Any) -> None:
         """自动放行后发一条 blind 通知（规格 §2 硬规则 4）。
@@ -2792,6 +2889,63 @@ class AgentDeskmatePlugin(NekoPluginBase):
             "message": ("已保存。下一次播报生效；"
                         + ("猫娘会用她自己的话复述一遍，原文照旧上屏。"
                            if want else "只出文字，角色不开口。")),
+        })
+
+    @ui.action(id="settings_set_voice",
+               label=tr("entry.settings_set_voice.name", default="保存语音提醒"))
+    @plugin_entry(
+        id="settings_set_voice",
+        name=tr("entry.settings_set_voice.name", default="保存语音提醒"),
+        description=tr(
+            "entry.settings_set_voice.description",
+            default="跑完 / 出事 / 在等这三类通知要不要让猫娘念出来。"),
+    )
+    async def settings_set_voice(self, voice: bool = True,
+                                 _ctx: dict | None = None):
+        """写 ``[agent_deskmate.progress].voice``。
+
+        2026-11-28 新增。这一票**以前只在 toml 里**，用户根本够不着——
+        而它管的正是整套里最侵入的那种输出（她开口念）。
+        **够不着的 veto 不算 veto。**
+
+        它是**功能开关，不是总开关**：总开关是
+        ``[agent_deskmate.approval].broadcast_speak``，两个都要开才真的会念。
+        （2026-11-28 之前这里是用 ``resolve_ai_behavior(force=…)`` 绕过
+        总开关的，那个参数已删。）
+
+        **没配 api_key 时不许开**：``respond`` 要主模型接一轮，
+        红线 3 是零 key 只跑 L0。返回 Err 让面板说明原因，
+        而不是假装保存成功、下次静默失效。
+        """
+        want = bool(voice)
+        if want:
+            config = await self._plugin_config()
+            model_cfg = config.get("model") if isinstance(
+                config.get("model"), dict) else {}
+            key = str(model_cfg.get("api_key") or config.get("api_key") or "")
+            if not key.strip():
+                return Err(SdkError(
+                    "没配 API key，不能让猫娘念——那需要主模型接一轮。"
+                    "先在插件管理器的「配置」页填 key，再来开这个。"))
+        try:
+            await self.config.set("agent_deskmate.progress.voice",
+                                  want, timeout=5.0)
+        except Exception as exc:
+            self.logger.error("写语音提醒失败：{}", type(exc).__name__)
+            return Err(SdkError("保存失败：{}".format(type(exc).__name__)))
+
+        # 同 ``settings_set_speak``：``config.set`` 不触发宿主的
+        # config_change，必须当场改生效的那个值，否则按钮在说谎。
+        # ``voice_on`` 是 ``_poll_once`` 每轮现读的局部变量，
+        # 写进配置就够了；这里只留一条日志。
+        self.logger.info("跑完/出事/在等的语音提醒已改为：{}",
+                         "让猫娘念" if want else "只出文字")
+        return Ok({
+            "voice": want,
+            "message": ("已保存。下一次这类通知生效；"
+                        + ("跑完 / 出事 / 在等会让猫娘念出来。"
+                           if want else "这三类只出文字，角色不开口。"
+                                        "（普通播报的复述另有一个开关。）")),
         })
 
     @ui.action(id="settings_set_broadcast_review",

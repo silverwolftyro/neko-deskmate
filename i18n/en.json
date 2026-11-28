@@ -23,6 +23,8 @@
   "entry.settings_set_roots.name": "Save Directory Declaration",
   "entry.settings_set_speak.description": "Switch broadcasts between plain text and the character restating them in her own words.",
   "entry.settings_set_speak.name": "Save broadcast style",
+  "entry.settings_set_voice.description": "Whether the three notice kinds — round finished, something broke, waiting on you — are read aloud by the character. This one covers just those three; \"broadcast style\" above is the master switch, and both must be on for her to actually speak.",
+  "entry.settings_set_voice.name": "Save spoken notices",
   "entry.speak_test.description": "Reads a line aloud in her voice and posts an exact-text backstop. For verifying the voice chain, and the only entry that can push arbitrary text.",
   "entry.speak_test.name": "Have her read a line",
   "entry.view_probe.description": "Pops a fake approval card (allow / deny / close) in the AgentHUD plugin-content tab, to verify ctx.create_view: whether the view appears, and whether the button callback receives args and can update the card. It maps to no real request; nothing you click affects Claude Code.",

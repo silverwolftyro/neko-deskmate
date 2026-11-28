@@ -3,14 +3,17 @@
 数据源：``~/.claude/projects/**/*.jsonl``（一行一条 JSON 记录）。
 实测结构（2026-11-21）：17 种记录类型，我们只取三种信号，见 ``events.py`` 模块文档。
 
-两个实现要点：
+三个实现要点：
 - **按字节 offset 增量读**，不是每次全量重读。转录文件会涨到数 MB。
 - **只消费完整的行**：结尾残行留给下一次，否则半行 JSON 会被当成坏数据丢掉，
   而下一次从残行中间开始读，整行就永远对不上了。
+- **单个文件读失败只跳过它**：宁可少读一个文件，也不能让异常冒出 ``poll()``
+  ——那会把本轮已经前移 offset 的几个文件的事件一起吞掉。
 """
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +59,35 @@ def read_new_transcript_events(path: Any, offset: int = 0) -> tuple[list[Unified
     for raw in chunk[:newline].split(b"\n"):
         events.extend(parse_transcript_line(raw.decode("utf-8", errors="replace")))
     return events, consumed
+
+
+class _StderrLogger:
+    """SDK logger 取不到时的退路，直接写 stderr。
+
+    只在宿主没装全 ``plugin.sdk`` 的半残状态下出现。**不能静默**：
+    读取失败那一行是"少播了一条"的唯一痕迹，退成空壳等于把线索一起吞掉，
+    那比这次修复要防的问题更难查。
+    """
+
+    __slots__ = ()
+
+    def warning(self, message: str, *args: object, **kwargs: object) -> None:
+        print("[agent_deskmate.adapters] " + str(message).format(*args),
+              file=sys.stderr)
+
+
+def _adapter_logger() -> Any:
+    """取 SDK 的 adapter logger；取不到就退回 stderr 版。
+
+    **延迟导入**：这个模块会被单独 import（测试、打包校验），那时
+    ``plugin.sdk`` 不一定已经在 sys.path 上。占位符用 ``{}``（loguru 风格），
+    与全仓其余日志一致——写成 ``%s`` 的话参数会被原样丢掉，痕迹就没了。
+    """
+    try:
+        from plugin.sdk.shared.logging import get_adapter_logger
+    except Exception:
+        return _StderrLogger()
+    return get_adapter_logger("claude_code")
 
 
 class CwdCache:
@@ -120,9 +152,12 @@ class ClaudeCodeAdapter:
     B4：**启动时已存在**的文件从末尾开始（不把几个月历史倒进来播），
     **运行期新出现**的文件从 0 开始读——否则新会话的头几条事件
     （含第一次删除）会被"首次见到就当历史"整段吃掉。
+
+    "跳过历史没有"记在 ``_initialized`` 里，**不拿 ``offset == 0`` 顶替**：
+    空文件跳完 offset 仍是 0，会被下一轮误判成"还没跳过"，从此永久读不到。
     """
 
-    def __init__(self, projects_dir: Any) -> None:
+    def __init__(self, projects_dir: Any, logger: Any = None) -> None:
         self.projects_dir = Path(projects_dir)
         self._offsets: dict[str, int] = {}
         # B8：跨轮次记住每个会话的 cwd。放在适配器里而不是全局——
@@ -131,6 +166,14 @@ class ClaudeCodeAdapter:
         # B4：构造时目录里已经有的文件。用于区分"历史"与"刚刚产生"。
         self._seen_at_startup: frozenset[str] = frozenset(
             str(path) for path in iter_transcript_files(self.projects_dir))
+        # 「这个文件已经做过初始化跳转」。**不能拿 offset == 0 当这个标记**：
+        # 启动时已存在且 size 为 0 的文件，跳完 offset 还是 0，下一轮会被
+        # 再次判成"第一次见到"，于是它后来写出的内容永久读不到——
+        # 不是只吞首批，是永远从当前末尾开始。所以另立一个集合记账。
+        self._initialized: set[str] = set()
+        # 读取失败的痕迹。调用方（插件主类）可以不传，适配器自己兜一个
+        # SDK adapter logger——这样单独 import 的场景（测试、打包校验）也有日志。
+        self._logger = logger if logger is not None else _adapter_logger()
 
     def available(self) -> bool:
         return self.projects_dir.is_dir()
@@ -140,20 +183,33 @@ class ClaudeCodeAdapter:
         events: list[UnifiedEvent] = []
         for path in iter_transcript_files(self.projects_dir)[:max_files]:
             key = str(path)
-            offset = self._offsets.get(key, 0)
-            if offset == 0:
-                # 第一次见到这个文件。分两种：
-                # ① 构造时就在 → 历史，从当前末尾开始，不播；
-                # ② 运行期新出现 → 这个会话是插件加载后才开的，
-                #    从 0 开始读，否则它开头的事件全丢
-                #    （老实现不区分，一律跳到末尾——新会话的首次删除就这么没了）。
-                if key in self._seen_at_startup:
-                    self._offsets[key] = path.stat().st_size
-                    continue
-                # 运行期新文件：offset 保持 0，落到下面的读取里
-            new_events, new_offset = read_new_transcript_events(path, offset)
-            self._offsets[key] = new_offset
-            events.extend(new_events)
+            # 每个文件单独兜。**取舍是"跳过这一个文件"，不是"放过这个异常"**：
+            # 异常一旦冒出 poll()，本轮已经前移 offset 的那几个文件的事件
+            # 整批消失。上层就算也有兜底（见 ``__init__._poll_source``），
+            # 那一层只能把整批一起丢掉，救不回已经读到的部分——所以这一层
+            # 必须自己按文件兜。
+            try:
+                offset = self._offsets.get(key, 0)
+                if offset == 0 and key not in self._initialized:
+                    # 第一次见到这个文件。分两种：
+                    # ① 构造时就在 → 历史，从当前末尾开始，不播；
+                    # ② 运行期新出现 → 这个会话是插件加载后才开的，
+                    #    从 0 开始读，否则它开头的事件全丢
+                    #    （老实现不区分，一律跳到末尾——新会话的首次删除就这么没了）。
+                    if key in self._seen_at_startup:
+                        self._offsets[key] = path.stat().st_size
+                        self._initialized.add(key)
+                        continue
+                    # 运行期新文件：offset 保持 0，落到下面的读取里
+                new_events, new_offset = read_new_transcript_events(path, offset)
+                self._offsets[key] = new_offset
+                events.extend(new_events)
+            except OSError as exc:
+                # 被删/被移走/被锁/权限不够都落到这儿。只跳过这一个，
+                # 其余文件照常读。这一行是"少播了一条"的唯一痕迹——
+                # 静默跳过等于没有跳过，真出事了连从哪个文件开始查都不知道。
+                self._logger.warning(
+                    "转录文件读取失败（{}），已跳过：{}", type(exc).__name__, exc)
         # 补 cwd 放在**返回之前**：调用方（规则层、播报层）拿到的事件
         # 必须已经带上这条线索，否则每个调用方都要自己记得补一遍。
         return self._cwd.fill(events)

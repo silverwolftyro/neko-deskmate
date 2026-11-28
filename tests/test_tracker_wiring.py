@@ -181,7 +181,7 @@ class _Host:
     _maybe_submit_review = AgentDeskmatePlugin._maybe_submit_review
     _run_review_batch = AgentDeskmatePlugin._run_review_batch
 
-    def __init__(self, events=(), progress=None, model=None) -> None:
+    def __init__(self, events=(), progress=None, model=None, speak=None) -> None:
         self.logger = _ListLogger()
         self.pushed: list[dict] = []
         self.push_message = self._push
@@ -189,8 +189,17 @@ class _Host:
         self._gateway_adapter = None
         self._source_error_at: dict[str, float] = {}
         self._source_state: dict[str, str] = {}
+        # 「让猫娘说一说」总开关（``[agent_deskmate.approval].broadcast_speak``）。
+        # **默认跟着 key 走**：给了 key 的测试要的是语音那条路，而 2026-11-28
+        # 之前那条路是靠 ``resolve_ai_behavior(force=…)`` 绕过这个开关的。
+        # 绕过删掉之后，开关必须显式开——所以这里按"有没有 key"推，
+        # 真插件那一侧是用户在面板上开的。
+        # 要单独测开关本身，传 ``speak=False``。
+        if speak is None:
+            speak = bool(model)
         self._broadcaster = Broadcaster(self.push_message, self.logger,
-                                        source=SOURCE, coalescer=None)
+                                        source=SOURCE, coalescer=None,
+                                        speak=speak)
         self._tracker = ProgressTracker()
         self._tracker_cfg: TrackerConfig | None = None
         self._pending_pushes: list = []
@@ -1115,17 +1124,26 @@ def test_a_finished_round_is_text_only_without_a_key() -> None:
     assert host.pushed[0]["ai_behavior"] == "blind"
 
 
-def test_a_finished_round_speaks_even_with_broadcast_speak_off() -> None:
-    """``broadcast_speak`` 是总开关、默认关——不许拿它卡这个功能。
+def test_the_master_speak_switch_actually_stops_her() -> None:
+    """总开关关着 → 一个字都不念，**没有例外**。
 
-    拿它卡的结果是"功能装了却不响"：用户明明要求跑完要提醒。
+    2026-11-28 之前这条是反的（``test_a_finished_round_speaks_even_with_
+    broadcast_speak_off``）：那时用 ``resolve_ai_behavior(force=…)`` 绕过它，
+    于是用户在面板上关掉「让猫娘说一说」，她照旧在跑完时开口，
+    而面板文案承诺的是「切换播报是只出文字，还是让猫娘复述一遍」。
+
+    删掉绕过的代价写在下面：**不配面板那一项的话，这三类只出文字**。
+    这不是回归——开关的含义一直写在面板上，只是以前代码没照它做。
     """
     at = _now() - 1400
     host = _Host([_action_step(at, action_id="tu_1", kind="Bash"),
-                  _boundary(at + 700)], model={"api_key": "k"})
+                  _boundary(at + 700)], model={"api_key": "k"}, speak=False)
     assert host._broadcaster.speak is False          # noqa: SLF001 总开关确实关着
     host.poll()
-    assert host.pushed[0]["ai_behavior"] == "respond"
+    # 文字照旧留底（她只是不开口），一条 blind
+    assert len(host.pushed) == 1
+    assert host.pushed[0]["ai_behavior"] == "blind"
+    assert "这一轮跑完了" in host.pushed[0]["parts"][0]["text"]
 
 
 def test_a_duplicate_turn_end_produces_nothing() -> None:

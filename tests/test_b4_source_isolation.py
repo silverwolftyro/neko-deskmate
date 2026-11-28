@@ -403,8 +403,16 @@ def test_a_runtime_file_that_grows_is_read_incrementally(tmp_path: Path) -> None
     assert [e.command for e in adapter.poll()] == ["rm -rf b"]
 
 
-def test_a_transcript_read_failure_does_not_stop_the_gateway(tmp_path: Path) -> None:
-    """对称的一条：转录这边炸了，网关那边照常。"""
+def test_a_transcript_read_failure_does_not_stop_the_gateway(tmp_path: Path):
+    """对称的一条：转录这边炸了，网关那头照常，而且**异常不往上冒**。
+
+    2026-11-28 L 条改：原来这里断言 ``pytest.raises(OSError)``——那时
+    ``_poll_source`` 只捕 ``GatewayReadError``，转录侧裸奔。现在按 ``OSError``
+    一网打尽（文件被删 / 被移 / 权限不够都是这一类），所以断言反过来：
+    **不许抛**，返回空表，让调用方那一轮接着跑。
+
+    这条不是"放宽了"，是把 B4 那句话真正做对：一个源失败只降级它自己。
+    """
 
     class ExplodingAdapter:
         def poll(self, *args: object, **kwargs: object) -> list:
@@ -413,8 +421,7 @@ def test_a_transcript_read_failure_does_not_stop_the_gateway(tmp_path: Path) -> 
     host = WatcherHost()
     host._ensure_watchers(_section(tmp_path))
     host._transcript_adapter = ExplodingAdapter()
-    with pytest.raises(OSError):
-        host._poll_source("转录", host._transcript_adapter)
+    assert host._poll_source("转录", host._transcript_adapter) == []
 
 
 # ── 水位与诊断的一致性 ───────────────────────────────────────────────────

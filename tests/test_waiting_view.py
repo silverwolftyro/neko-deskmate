@@ -51,12 +51,15 @@ def _session(agent="claude-code", session="s1", light="running",
 
 def _approval(request_id="r1", agent="claude-code", session="s1",
               summary="Bash: rm -rf build/", working=r"D:\work\proj",
-              state="pending", age=60.0):
+              state="pending", age=60.0, risk="notice", command_length=0):
     return {
         "request_id": request_id, "agent": agent, "session_id": session,
         "state": state, "created_at": NOW - age,
         "tool_name": "Bash", "tool_summary": summary,
         "working_directory": working,
+        # 真实快照一直带这两个（``PendingApproval.as_dict``）。老夹具漏了它们，
+        # 于是"面板上看不见风险"这件事在测试里全绿。
+        "risk": risk, "command_length": command_length,
     }
 
 
@@ -321,3 +324,144 @@ def test_summary_wording() -> None:
 def test_title_is_stable() -> None:
     """标签页用的是标题，测试钉住它别被随手改——用户已经认得了。"""
     assert TITLE == "同桌猫 · 任务卡"
+
+
+# ── 7. B 条：一键放行面必须带风险信息（2026-11-28）────────────────────
+#
+# 深审 B 条原文：「HUD 任务卡是一键放行面，却缺少卡片上的风险信息…
+# 每行只显示 tool_summary（先截 120 字，HUD 再截 80 字）。
+# 没有风险徽标，也没有『命令共 N 字，已截断』，却带四个按钮。
+# 尾巴上的 && rm -rf ~ 看不到，这正是上次 #1 的老问题。」
+#
+# 上次 #1 修的是审批卡（``commands.command_display_note``）；这个面板
+# 照着做了摘要，却没做那行提示。同一件事换了位置复发。
+
+LONG_SUMMARY = "Bash: " + "x" * 300 + " && rm -rf ~"
+
+
+def test_a_long_command_says_so_on_the_hud() -> None:
+    """超长命令必须在面板上明说——不说的意思是"请你在信息不全时点允许"。"""
+    cards = _cards(approvals=[_approval("r1", summary=LONG_SUMMARY,
+                                        command_length=316)],
+                   sessions=[_session()])
+    html_text = build_waiting_html(_state(cards))
+    assert "命令共 316 字" in html_text
+    assert "尾部未显示" in html_text
+    # 面板自己那一行就是入口说明，不许指向不存在的地方
+    assert "审批卡" in html_text
+    assert "这是什么" not in html_text
+
+
+def test_a_short_command_gets_no_note() -> None:
+    cards = _cards(approvals=[_approval("r1", command_length=17)],
+                   sessions=[_session()])
+    assert "命令共" not in build_waiting_html(_state(cards))
+
+
+def test_the_hud_shows_a_risk_badge_in_human_words() -> None:
+    """徽标是人话。``critical`` / ``warn`` 在 ``BANNED_INTERNAL`` 里——
+    那几个词泄露到界面上，用户不知道那是什么（C5 同类缺陷）。"""
+    cards = _cards(approvals=[_approval("r1", risk="critical")],
+                   sessions=[_session()])
+    html_text = build_waiting_html(_state(cards))
+    assert "【严重】" in html_text
+    assert "critical" not in html_text
+
+
+def test_no_risk_means_no_badge() -> None:
+    """人人都有一个的时候，徽标只是噪音。"""
+    cards = _cards(approvals=[_approval("r1", risk="")], sessions=[_session()])
+    assert 'class="badge risk"' not in build_waiting_html(_state(cards))
+
+
+@pytest.mark.parametrize("risk", ["warn", "critical"])
+def test_a_risky_request_loses_the_two_one_click_buttons(risk: str) -> None:
+    """``risk >= warn`` 时只留「只这一次 / 拒绝」。
+
+    要建"以后别再问"的规则，去审批卡那儿看全文再点——这个面板上
+    用户看不见命令的后半截。
+    """
+    cards = _cards(approvals=[_approval("r1", risk=risk)],
+                   sessions=[_session()])
+    actions = build_waiting_actions(_state(cards))
+    assert set(actions) == {"once_r1", "deny_r1"}, sorted(actions)
+    html_text = build_waiting_html(_state(cards))
+    assert "始终允许" not in html_text
+    assert "这件事里都允许" not in html_text
+    assert "只这一次" in html_text and "拒绝" in html_text
+
+
+@pytest.mark.parametrize("risk", ["notice", "info"])
+def test_a_low_risk_request_keeps_all_four(risk: str) -> None:
+    cards = _cards(approvals=[_approval("r1", risk=risk)],
+                   sessions=[_session()])
+    assert set(build_waiting_actions(_state(cards))) == {
+        "always_r1", "session_r1", "once_r1", "deny_r1"}
+
+
+def test_html_and_actions_agree_when_buttons_are_hidden() -> None:
+    """屏幕上有、映射里没有 = 点了没反应；反过来 = 有个映射永远用不上。
+
+    B 条之后两边会不一致的次数变多了（按钮按风险增减），所以这条更要钉住。
+    """
+    cards = _cards(
+        approvals=[_approval("r1", risk="notice"),
+                   _approval("r2", risk="critical")],
+        sessions=[_session()],
+    )
+    html_text = build_waiting_html(_state(cards))
+    in_html = set(re.findall(r'data-neko-action="([^"]+)"', html_text))
+    assert in_html == set(build_waiting_actions(_state(cards)))
+    assert "always_r1" in in_html and "always_r2" not in in_html
+
+
+def test_an_unknown_risk_defaults_to_no_one_click() -> None:
+    """白名单而不是黑名单：将来看见一档没见过的严重度，默认是"不配"。
+
+    反过来的话新档位会自动继承最宽的权限，而没有人会注意到该改这里。
+    """
+    cards = _cards(approvals=[_approval("r1", risk=" brand-new ")],
+                   sessions=[_session()])
+    assert set(build_waiting_actions(_state(cards))) == {"once_r1", "deny_r1"}
+
+
+# ── 8. H 条漏掉的那半：年龄冻结（2026-11-28）─────────────────────────
+#
+# 深审 H 条说「签名先记后发，失败后不再重试」。核代码时发现它漏了更大的
+# 一条：``WaitingState.signature`` 与 ``SessionCard.signature`` 都不含
+# ``elapsed``，于是 ``_sync_waiting_view`` docstring 里那条
+# 「只有分钟数变了 → update()」是死路——早退先 return，update 走不到。
+# **面板上那个「等了 N 分钟」是冻结的。**
+
+def test_the_signature_tracks_the_age_by_minute() -> None:
+    before = _state(_cards(approvals=[_approval("r1", age=60)],
+                           sessions=[_session(age=60)]))
+    after = _state(_cards(approvals=[_approval("r1", age=60)],
+                          sessions=[_session(age=60)], now=NOW + 61))
+    assert before.signature() != after.signature()
+
+
+def test_the_age_does_not_change_the_signature_every_second() -> None:
+    """同一分钟内签名必须稳定——否则就是每秒一次投递。
+
+    这个面板挂在审批 tick 上，而年龄每秒都在变。
+    """
+    before = _state(_cards(approvals=[_approval("r1", age=60)],
+                           sessions=[_session(age=60)]))
+    after = _state(_cards(approvals=[_approval("r1", age=60)],
+                          sessions=[_session(age=60)], now=NOW + 20))
+    assert before.signature() == after.signature()
+
+
+def test_the_rendered_age_actually_moves() -> None:
+    """端到端：分钟跳了，屏幕上那个数字要变。
+
+    这条是 H 条那个漏项的回归——修之前它永远是第一次那个数。
+    """
+    first = build_waiting_html(_state(
+        _cards(approvals=[_approval("r1", age=60)], sessions=[_session()])))
+    second = build_waiting_html(_state(
+        _cards(approvals=[_approval("r1", age=60)], sessions=[_session()],
+               now=NOW + 300)))
+    assert "已等 1 分钟" in first
+    assert "已等 6 分钟" in second

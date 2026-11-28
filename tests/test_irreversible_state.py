@@ -34,8 +34,11 @@ B11 给模型的授权是「识别常规」，**不是「重新定危险」**。
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
+from plugin.plugins.agent_deskmate import _reviewable_broadcast
 from plugin.plugins.agent_deskmate.approval import (
     ACTION_CLASS_IRREVERSIBLE,
     DEFAULT_ACTION_CLASS,
@@ -46,9 +49,7 @@ from plugin.plugins.agent_deskmate.commands import (
     destroys_irreversible_state,
     severity_for_tier,
 )
-from plugin.plugins.agent_deskmate import _reviewable_broadcast
 from plugin.plugins.agent_deskmate.rules import evaluate_delete_segments
-from types import SimpleNamespace
 
 WD = r"D:\workspace\proj"
 

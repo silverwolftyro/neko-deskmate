@@ -87,6 +87,9 @@ def test_events_registered() -> None:
         "pending_list", "audit_list",
         "settings_set_roots", "settings_set_speak", "speak_test",
         "settings_set_broadcast_review",
+        # 跑完/出事/在等的语音开关（2026-11-28）。它以前只在 toml 里，
+        # 用户够不着——而它管的正是最侵入的那种输出。
+        "settings_set_voice",
         "view_probe", "view_probe_decide", "view_probe_close",
     }, sorted(registered)
     assert registered["startup"].event_type == "lifecycle"

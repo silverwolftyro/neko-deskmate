@@ -36,8 +36,10 @@ from .commands import (
     DELETE_TOKENS,
     PRINT_ONLY_COMMANDS,
     TIER_SCOPE_UNKNOWN,
+    _DELETE_PARAM,
     _expand_literals,
     _literal_assignments,
+    _segment_deletes_by_parameter,
     basename,
     command_length,
     delete_command_bodies,
@@ -235,6 +237,12 @@ def match_delete(command: str) -> str | None:
     目标再被 ``perm.get('allow',[])`` 里的 ``[]`` 顶成极高危——
     一条【严重】播报，而 critical 永不递减。段首/帮助/打印类那三层
     豁免都还在，收窄的只是"哪些 token 算被执行的命令"。
+
+    2026-11-28 F 条：补第三条判据——**参数型删除**（``find … -delete``）。
+    判据本身在 ``commands._segment_deletes_by_parameter``，与
+    ``commands._segment_has_delete`` 共用同一个函数；**故意不合并那两个
+    外层谓词**：这边有段首/帮助/打印类三层豁免，那边没有（那边的活是
+    给档位抬档与排序用的，宁可宽）。合并会让其中一边悄悄变窄。
     """
     for body, position in delete_command_bodies(command):
         if not body or _is_help_only(body[1:]):
@@ -254,6 +262,11 @@ def match_delete(command: str) -> str | None:
                 name = basename(token)
                 if name in DELETE_TOKENS:
                     return name
+            # 参数型删除：find 自己不是删除命令，只有带上 -delete
+            # 或 -exec <删除命令> 才算。放在打印类豁免之后——同一条
+            # 位置约束，不另起一套。
+            if _segment_deletes_by_parameter(position):
+                return _DELETE_PARAM
     return None
 
 

@@ -11,6 +11,9 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
+from plugin.plugins.agent_deskmate.commands import BANNED_INTERNAL
 from plugin.plugins.agent_deskmate.panel_state import (
     APPROVAL_LIMIT,
     SESSION_LIMIT,
@@ -18,6 +21,14 @@ from plugin.plugins.agent_deskmate.panel_state import (
 )
 
 NOW = 1_800_000_000.0
+
+
+def _first_internal(text: str) -> str | None:
+    """词典的内部词那一半。见 ``test_no_raw_internal_word_leaks_into_the_log``。"""
+    for phrase in BANNED_INTERNAL:
+        if phrase in text:
+            return phrase
+    return None
 
 
 def _base(**kw):
@@ -95,7 +106,8 @@ def test_attention_and_recent_are_separate_lists() -> None:
         roots=[],
         approvals=[{
             "created_at": NOW + 100,
-            "decision": "approve",
+            "decision": "allow",
+            "decided_by": "user",
             "tool_name": "Bash",
             "tool_summary": "ls",
             "session_id": "abcdef1234567890",
@@ -110,8 +122,8 @@ def test_attention_and_recent_are_separate_lists() -> None:
 
 def test_recent_is_capped() -> None:
     approvals = [
-        {"created_at": NOW + i, "decision": "approve", "tool_name": "Bash",
-         "tool_summary": "x", "session_id": "s"}
+        {"created_at": NOW + i, "decision": "allow", "decided_by": "user",
+         "tool_name": "Bash", "tool_summary": "x", "session_id": "s"}
         for i in range(APPROVAL_LIMIT * 4)
     ]
     state = _base(approvals=approvals)
@@ -123,6 +135,7 @@ def test_approval_text_names_tool_and_session() -> None:
     state = _base(approvals=[{
         "created_at": NOW,
         "decision": "deny",
+        "decided_by": "user",
         "tool_name": "Bash",
         "tool_summary": long_summary,
         "session_id": "abcdef1234567890",
@@ -136,10 +149,101 @@ def test_approval_text_names_tool_and_session() -> None:
 
 def test_approval_without_summary_still_reads() -> None:
     state = _base(approvals=[{
-        "created_at": NOW, "decision": "expire", "tool_name": "Bash",
-        "tool_summary": "", "session_id": "",
+        "created_at": NOW, "decision": None, "decided_by": "expired",
+        "tool_name": "Bash", "tool_summary": "", "session_id": "",
     }])
     assert "Bash" in state["recent"][0]["text"]
+
+
+# ── G 条：这一栏必须说清"谁做的决定"（2026-11-28）─────────────────────
+#
+# 深审 G 条原文：「生产数据的 decision 是 allow / deny / None，代码按
+# approve / expired 查表。页面上显示『你allow了 Bash（…）』。
+# 自动放行（AI / 规则）也写成『你』，到期写成『你未决定了』。
+# 误导用户判断『谁放行了什么』，与『看不见的放行等于后门』的原则冲突。」
+#
+# 根因就是上面那三个夹具：它们用的是 ``approve`` / ``expire``，
+# 生产里永远不出现，于是测试全绿而页面上是错的。
+
+@pytest.mark.parametrize("decided_by,expected", [
+    ("user", "你允许了"),
+    ("ai", "自动审查档放行了"),
+    ("rule", "你之前点的规则放行了"),
+])
+def test_the_subject_names_who_decided(decided_by: str, expected: str) -> None:
+    state = _base(approvals=[{
+        "created_at": NOW, "decision": "allow", "decided_by": decided_by,
+        "tool_name": "Bash", "tool_summary": "rm -rf build/",
+        "session_id": "s1",
+    }])
+    assert state["recent"][0]["text"].startswith(expected)
+
+
+def test_an_auto_allowed_row_does_not_look_like_a_user_success() -> None:
+    """色调也跟"谁"走。原来是 ``success``——和用户自己点的一模一样。
+
+    这一栏本该回答"刚才发生了什么"，把"插件自己放的"涂成"你成功的操作"
+    等于把最该被看见的那条混进了背景。
+    """
+    state = _base(approvals=[{
+        "created_at": NOW, "decision": "allow", "decided_by": "rule",
+        "tool_name": "Bash", "tool_summary": "rm -rf build/",
+        "session_id": "s1",
+    }])
+    assert state["recent"][0]["tone"] == "info"
+
+
+def test_a_user_allow_keeps_the_success_tone() -> None:
+    state = _base(approvals=[{
+        "created_at": NOW, "decision": "allow", "decided_by": "user",
+        "tool_name": "Bash", "tool_summary": "ls", "session_id": "s1",
+    }])
+    assert state["recent"][0]["tone"] == "success"
+
+
+@pytest.mark.parametrize("decided_by,expected", [
+    ("expired", "到期未决定"),
+    ("host_timeout", "回填时连接断开，没送出去"),
+])
+def test_a_non_decision_says_so_instead_of_you_did_not_decide(
+        decided_by: str, expected: str) -> None:
+    """到期与断开都**不是拒绝**（规格 §2 硬规则 1），也不该写成"你未决定了"——
+    用户没有未决定，是请求没能送到他面前。"""
+    state = _base(approvals=[{
+        "created_at": NOW, "decision": None, "decided_by": decided_by,
+        "tool_name": "Bash", "tool_summary": "ls", "session_id": "s1",
+    }])
+    text = state["recent"][0]["text"]
+    assert expected in text
+    assert "未决定" not in text.replace(expected, "")
+
+
+def test_a_pending_row_says_it_is_still_waiting() -> None:
+    """没有 decided_by = 还没人决定。老代码这时候显示"你未决定了"。"""
+    state = _base(approvals=[{
+        "created_at": NOW, "decision": None, "decided_by": None,
+        "tool_name": "Bash", "tool_summary": "ls", "session_id": "s1",
+    }])
+    assert state["recent"][0]["text"].startswith("还在等你决定")
+
+
+def test_no_raw_internal_word_leaks_into_the_log() -> None:
+    """``allow`` / ``deny`` / ``expire`` 是内部取值，不许原样出现在文案里。
+
+    G 条之前页面显示的就是「你allow了」——那几个词在 ``BANNED_INTERNAL`` 里。
+
+    **只查 ``BANNED_INTERNAL`` 那一半**，同 ``test_p0_p1_p2_p3_regressions``
+    里通知那条的理由：``BANNED_PHRASES`` 禁的"放行"是**审批主卡**上的诱导词，
+    而这一栏是日志（和通知同一个出口性质），"自动审查档放行了"正是在
+    陈述一件已经发生的事，不是请用户去允许。
+    """
+    for decided_by in ("user", "ai", "rule", "expired", "host_timeout"):
+        for decision in ("allow", "deny", None):
+            row = {"created_at": NOW, "decision": decision,
+                   "decided_by": decided_by, "tool_name": "Bash",
+                   "tool_summary": "ls", "session_id": "s1"}
+            text = _base(approvals=[row])["recent"][0]["text"]
+            assert _first_internal(text) is None, (decided_by, decision, text)
 
 
 # ── sessions ─────────────────────────────────────────────────────────────

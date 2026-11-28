@@ -99,7 +99,16 @@ TOOL_TIMEOUT = 20.0
 
 #: 摘要长度上限。**几百字**——再长模型会开始复述而不是概括，
 #: 而用户等的是"一句话说清"。
+#: 2026-11-28 K 条：这是**最后一道闸**，不再是唯一一道。原来三段共用它，
+#: 于是 4–5 个会话就能把「有没有在等我」整段顶出 400 字之外——
+#: 而那句话恰恰是这个工具存在的理由。
 SUMMARY_MAX = 400
+
+#: 各段各自的上限。**段与段之间不许互相挤**——见 ``SUMMARY_MAX`` 的注释。
+PENDING_MAX = 5       # 待决审批最多列几条
+SESSIONS_MAX = 5      # 会话最多列几个
+NOTICES_MAX = 5       # 最近发生最多几条
+LINE_MAX = 120        # 单行最多多少字
 
 #: 灯 → 人话。**不把枚举名送给模型**——它不认识，而且会照着念出来。
 _STATUS_WORDS = {
@@ -163,6 +172,16 @@ def summarize(*, sessions: list, approvals: list, notices: list,
 
     pending = [row for row in approvals if row.get("state") == "pending"]
 
+    # ── 在等的（最前：用户点这个工具要问的就是这件事）──
+    # 2026-11-28 K 条从后面搬到前面。原顺序是会话 → 待审批 → 最近发生，
+    # 共用 400 字；4–5 个会话时"有没有在等我"被 text[:399] 整段截掉。
+    if pending:
+        lines.append(f"⚠️ 有 {len(pending)} 个 Claude Code 的审批在等你：")
+        for row in pending[:PENDING_MAX]:
+            text = _scrub(str(row.get("tool_summary") or ""), home)
+            age = now - float(row.get("created_at") or now)
+            lines.append(f"- {text}（已等 {_elapsed(age)}）")
+
     # ── 在跑的会话 ──
     # 只列有活动的： tracker 会留着彻底闲着的会话，全列出来就是浪费字数。
     active = [s for s in sessions
@@ -171,8 +190,10 @@ def summarize(*, sessions: list, approvals: list, notices: list,
     active.sort(key=lambda s: -float(getattr(s, "last_event_at", 0) or 0))
 
     if active:
-        lines.append(f"我这边看得见的 Claude Code 会话，有 {len(active)} 个有活动：")
-        for state in active[:5]:
+        if lines:
+            lines.append("")
+        lines.append(f"有 {len(active)} 个 Claude Code 会话有活动：")
+        for state in active[:SESSIONS_MAX]:
             agent = str(getattr(state, "agent", "") or "未知")
             light = _light_of(state)
             status = _STATUS_WORDS.get(light, light)
@@ -191,30 +212,28 @@ def summarize(*, sessions: list, approvals: list, notices: list,
                 bit += f"，最近动静 {_elapsed(age)}前"
             if tally:
                 bit += f"，这一轮 {tally}"
-            lines.append(bit)
+            lines.append(_clip_line(bit, LINE_MAX))
     else:
-        lines.append("我这边没有在跑的 Claude Code 会话。")
-
-    # ── 在等人的 ──
-    if pending:
-        lines.append("")
-        lines.append(f"有 {len(pending)} 个 Claude Code 的审批在等你：")
-        for row in pending[:5]:
-            text = _scrub(str(row.get("tool_summary") or ""), home)
-            age = now - float(row.get("created_at") or now)
-            lines.append(f"- {text}（已等 {_elapsed(age)}）")
+        lines.append("没有在跑的 Claude Code 会话。")
 
     # ── 最近发生 ──
     if notices:
         lines.append("")
         lines.append("最近发生：")
-        for line in list(notices)[-5:]:
-            lines.append(f"- {_scrub(str(line), home)}")
+        for line in list(notices)[-NOTICES_MAX:]:
+            lines.append(
+                f"- {_clip_line(_scrub(str(line), home), LINE_MAX)}")
 
     text = "\n".join(lines)
     if len(text) > SUMMARY_MAX:
         text = text[:SUMMARY_MAX - 1] + "…"
     return text
+
+
+def _clip_line(text: str, limit: int) -> str:
+    """单行截断。**只在行级截**——段与段之间不许互相挤（K 条）。"""
+    text = str(text or "")
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 def _light_of(state: object) -> str:

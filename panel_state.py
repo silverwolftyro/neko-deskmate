@@ -255,10 +255,28 @@ def build_panel_state(
     }
 
 
-_APPROVAL_LABEL = {
-    "approve": "允许",
-    "deny": "拒绝",
+#: 谁做的决定 → 这句话的主语。**没有条目就退回"有东西"**——不猜。
+#:
+#: 2026-11-28 G 条。原来查的是 ``decision`` 的 ``approve`` / ``expired``，
+#: 而生产的取值是 ``allow`` / ``deny`` / ``None``（``approval.py:118-119``）——
+#: 那个键永远命不中，页面于是显示「你allow了 Bash」。而 ``decided_by``
+#: 压根没进文案：AI 放行、规则放行都写"你"，到期写"你未决定了"。
+#:
+#: **为什么必须在乎**：「看不见的放行等于后门」是这个项目 0.6.x 早期
+#: 定下的规矩，而"谁放行了什么"被写成"你放的"，正是那条规矩要防的事。
+#: 用户看到"我允许过这个"会去回忆自己点没点过——而他没有。
+_DECIDED_BY_SUBJECT = {
+    "user": "你",
+    "ai": "自动审查档",
+    "rule": "你之前点的规则",
+    "authorization": "你",
+}
+
+#: 没有主语的那两种：到期与回填断开。两者都**不是拒绝**——
+#: 规格 §2 硬规则 1：到期只标记，不发任何决定、不记成拒绝。
+_DECIDED_BY_OUTCOME = {
     "expired": "到期未决定",
+    "host_timeout": "回填时连接断开，没送出去",
 }
 
 
@@ -274,24 +292,44 @@ def _count_states(rows: list[dict[str, Any]]) -> dict[str, int]:
 
 
 def _approval_tone(row: dict[str, Any]) -> str:
-    decision = str(row.get("decision") or "")
-    if decision == "deny":
-        return "warning"
-    if decision in ("expired", ""):
+    """这条记录的色调。**跟着"谁做的决定"走，不跟着 decision 走。**
+
+    G 条：自动放行原来是 ``success``——和用户自己点的一模一样。
+    那一栏本该回答"刚才发生了什么"，结果把"插件自己放的"涂成了
+    "你成功的操作"。
+    """
+    decided_by = str(row.get("decided_by") or "")
+    if not decided_by:
         return "default"
-    return "success"
+    if str(row.get("decision") or "") == "deny":
+        return "warning"
+    if decided_by in _DECIDED_BY_OUTCOME:
+        return "default"
+    if decided_by == "user":
+        return "success"
+    # ai / rule：不是用户做的，涂成中性的 info。
+    return "info"
 
 
 def _approval_text(row: dict[str, Any]) -> str:
-    """一条审批记录的人话。**只用具名字段，不猜**。"""
-    decision = str(row.get("decision") or "")
-    label = _APPROVAL_LABEL.get(decision, decision or "未决定")
+    """一条审批记录的人话。**只用具名字段，不猜**。
+
+    主语由 ``decided_by`` 定，动词由 ``decision`` 定——两个字段各管一头，
+    谁也替不了谁。原来只有一个 ``decision``，于是"谁"那一维整个丢了。
+    """
     tool = str(row.get("tool_name") or "某个工具")
     summary = str(row.get("tool_summary") or "").strip()
     head = summary[:40] + ("…" if len(summary) > 40 else "") if summary else ""
     session = _short(str(row.get("session_id") or ""))
     where = " 会话 {}".format(session) if session else ""
-    if head:
-        return "你{label}了 {tool}（{head}）{where}".format(
-            label=label, tool=tool, head=head, where=where)
-    return "你{label}了 {tool}{where}".format(label=label, tool=tool, where=where)
+    what = f"{tool}（{head}）{where}" if head else f"{tool}{where}"
+
+    decided_by = str(row.get("decided_by") or "")
+    if not decided_by:
+        return f"还在等你决定：{what}"
+    if decided_by in _DECIDED_BY_OUTCOME:
+        return f"{_DECIDED_BY_OUTCOME[decided_by]}：{what}"
+    who = _DECIDED_BY_SUBJECT.get(decided_by, "有东西")
+    verb = "拒绝" if str(row.get("decision") or "") == "deny" else (
+        "允许" if who == "你" else "放行")
+    return f"{who}{verb}了 {what}"

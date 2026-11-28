@@ -56,6 +56,7 @@ import html
 from dataclasses import dataclass
 
 from .allowrules import BUTTON_SCOPES
+from .broadcast import SEVERITY_LABEL
 from .commands import COMMAND_DISPLAY_MAX
 
 #: 面板标题。窗口内直接以视图标题显示页签，与「任务」并列。
@@ -72,6 +73,30 @@ MAX_SESSIONS = 5
 #: 最近事件流水上限。
 MAX_NOTICES = 5
 
+#: 「在等你」面板提交失败之后，隔多久才重试一次（2026-11-28 H 条）。
+#:
+#: 签名改成"成功后才记"之后，失败会让下一 tick 就重试——这是对的
+#: （老实现在 try 之前记，于是一次失败就再也不重试，有待决审批却没有 HUD）。
+#: 但 ``approval_tick`` 是 1 秒一轮，不限流的话一次持续失败就是每秒一发。
+#:
+#: 取 30 秒：用户点重载、宿主恢复都是秒级到分钟级的事，30 秒足够；
+#: 再短就开始和 tick 频率本身打架了。
+WAITING_RETRY_SECONDS = 30.0
+
+#: 哪些严重度才配拿「始终允许 / 这件事里都允许」这两个**一键放行**按钮。
+#:
+#: 2026-11-28 B 条。这个面板是一键放行面，而它原来只显示前 80 字的摘要——
+#: 尾巴上的 ``&& rm -rf ~`` 看不见，用户却在一个看不见全局的界面上点了
+#: "以后别再问"。上次 #1 修的是审批卡，这个面板是同一件事换了位置复发。
+#:
+#: 门槛取 **warn 以下**：notice 才是"删的是重建得回来的东西"。
+#: warn（工作区内的其他路径 / 看不懂的命令）与更重的一律只留
+#: 「只这一次 / 拒绝」——要建规则，去审批卡那儿看全文再点。
+#:
+#: **白名单而不是黑名单**：将来加一档严重度，默认是"不配一键放行"。
+#: 反过来的话新档位会自动继承最宽的权限，而没有人会注意到该改这里。
+_ONE_CLICK_ALLOW_RISKS = frozenset({"info", "notice"})
+
 WAITING_CSS = """
 section { padding: 12px; font-size: 13px; line-height: 1.5; }
 .head { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; }
@@ -87,11 +112,13 @@ section { padding: 12px; font-size: 13px; line-height: 1.5; }
 .badge.wait { background: #fef3c7; color: #92400e; }
 .badge.err { background: #ffe4e6; color: #9f1239; }
 .badge.idle { background: #f4f4f5; color: #52525b; }
+.badge.risk { background: #fee2e2; color: #991b1b; }
 .meta { color: #71717a; font-size: 12px; margin: 0 0 6px; }
 .ask { background: #fafafa; border-radius: 6px; padding: 6px 8px;
        margin: 6px 0 0; }
 .ask p { margin: 0 0 4px; }
 .ask .dir { color: #71717a; font-size: 12px; }
+.ask .note { color: #b45309; font-size: 12px; }
 .row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .row button { font-size: 12px; padding: 4px 10px; cursor: pointer; }
 .row button.deny { color: #be123c; }
@@ -116,32 +143,45 @@ class ApprovalRow:
     request_id: str
     text: str
     working_directory: str
+    #: 本地规则判的严重度（``info`` / ``notice`` / ``warn`` / ``critical``）。
+    #: **不给人看原始值**——那几个词在 ``BANNED_INTERNAL`` 里；徽标走
+    #: ``broadcast.SEVERITY_LABEL`` 那套人话。
+    risk: str = ""
+    #: **完整命令**的字数，不是摘要的字数。用户拿它判断"我看全了没有"。
+    command_length: int = 0
     #: 这条已经等了多久。**不是会话的"最近动静"**——会话可能刚跑完一步，
     #: 而那张卡从一步之前就挂在那儿了。用户问的是"这事等了我多久"。
     wait_age: float = 0.0
 
     @property
+    def one_click_ok(self) -> bool:
+        """这条配不配那两个一键放行按钮。见 ``_ONE_CLICK_ALLOW_RISKS``。"""
+        return self.risk in _ONE_CLICK_ALLOW_RISKS
+
+    @property
     def buttons(self) -> dict[str, dict[str, object]]:
-        """四个按钮。**id 前缀 request_id**——``actions`` 是字典，
-        两条审批共用 "allow_once" 会互相覆盖，屏幕上只有一个能点。"""
+        """四个按钮，高危时只剩两个。**id 前缀 request_id**——
+        ``actions`` 是字典，两条审批共用 "allow_once" 会互相覆盖，
+        屏幕上只有一个能点。"""
         rid = self.request_id
-        return {
-            f"always_{rid}": {"entry": "approval_decide",
+        out: dict[str, dict[str, object]] = {}
+        if self.one_click_ok:
+            out[f"always_{rid}"] = {
+                "entry": "approval_decide",
+                "args": {"request_id": rid, "decision": "allow",
+                         "scope": BUTTON_SCOPES["allow_always"]}}
+            out[f"session_{rid}"] = {
+                "entry": "approval_decide",
+                "args": {"request_id": rid, "decision": "allow",
+                         "scope": BUTTON_SCOPES["allow_session"]}}
+        out[f"once_{rid}"] = {
+            "entry": "approval_decide",
+            "args": {"request_id": rid, "decision": "allow",
+                     "scope": "once"}}
+        out[f"deny_{rid}"] = {"entry": "approval_decide",
                               "args": {"request_id": rid,
-                                       "decision": "allow",
-                                       "scope": BUTTON_SCOPES["allow_always"]}},
-            f"session_{rid}": {"entry": "approval_decide",
-                               "args": {"request_id": rid,
-                                        "decision": "allow",
-                                        "scope": BUTTON_SCOPES["allow_session"]}},
-            f"once_{rid}": {"entry": "approval_decide",
-                            "args": {"request_id": rid,
-                                     "decision": "allow",
-                                     "scope": "once"}},
-            f"deny_{rid}": {"entry": "approval_decide",
-                            "args": {"request_id": rid,
-                                     "decision": "deny"}},
-        }
+                                       "decision": "deny"}}
+        return out
 
 
 @dataclass(frozen=True)
@@ -161,8 +201,18 @@ class SessionCard:
         return bool(self.approvals)
 
     def signature(self) -> tuple:
+        # 严重度与命令长度也进来：它们变了，屏幕上那一行就变了
+        # （徽标、截断说明、按钮个数），不变签名就不会重画。
+        #
+        # 年龄按**分钟**取整——每秒变的话就是每秒一次投递，而这个面板
+        # 挂在审批 tick 上（见 ``_sync_waiting_view``）。老实现把年龄整个
+        # 漏在签名外，于是「等了 N 分钟」是冻结的：分钟数改了签名不变，
+        # 早退那条先 return，update 永远走不到。
         return (self.agent, self.session, self.status,
-                tuple(a.request_id for a in self.approvals),
+                tuple((a.request_id, a.risk, a.command_length)
+                      for a in self.approvals),
+                _age_bucket(self.elapsed),
+                tuple(_age_bucket(a.wait_age) for a in self.approvals),
                 tuple(a.text for a in self.approvals))
 
 
@@ -222,6 +272,8 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
             request_id=str(row.get("request_id") or ""),
             text=_clip(str(row.get("tool_summary") or "")),
             working_directory=str(row.get("working_directory") or ""),
+            risk=str(row.get("risk") or ""),
+            command_length=int(row.get("command_length") or 0),
             wait_age=max(0.0, now - created) if created else 0.0,
         ))
 
@@ -263,6 +315,45 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
 
 def _clip(text: str) -> str:
     return text[:COMMAND_DISPLAY_MAX]
+
+
+def _age_bucket(seconds: float) -> int:
+    """年龄按分钟取整——签名用的粒度。
+
+    每秒都变的话签名每秒都变，而这个面板挂在审批 tick 上，那就是每秒一次
+    投递。而**整个漏掉**（老实现）更糟：分钟数跳了签名不变，
+    ``_sync_waiting_view`` 的早退先 return，「等了 N 分钟」从此冻结。
+    """
+    return max(0, int(seconds)) // 60
+
+
+def _risk_badge(row: ApprovalRow) -> str:
+    """严重度徽标。**人话，不是枚举名**——那几个词在 ``BANNED_INTERNAL`` 里。
+
+    没有严重度就不显示：徽标的价值在于"这一条比别人危险"，
+    人人都有一个的时候它只是噪音。
+    """
+    label = SEVERITY_LABEL.get(row.risk)
+    if not label:
+        return ""
+    return f'<span class="badge risk">{html.escape(label)}</span>'
+
+
+def _truncation_note(row: ApprovalRow) -> str:
+    """超长命令必须明说——这个面板是**一键放行面**。
+
+    上次 #1 修的是审批卡（``commands.command_display_note``）；这个面板
+    照着做了摘要，却没做那行提示，于是 ``&& rm -rf ~`` 挂在第 200 字上，
+    用户在一个只看得见前 80 字的界面上点了「始终允许」。
+    同一件事换了位置复发，所以这条也要有。
+
+    **不直接复用 ``command_display_note``**：它那句"完整命令在『这是什么』里"
+    指的是审批卡的解释卡，这个面板上没有那个入口。指向不存在的地方比不指更糟。
+    """
+    if row.command_length <= COMMAND_DISPLAY_MAX:
+        return ""
+    return (f"命令共 {row.command_length} 字，只显示前 "
+            f"{COMMAND_DISPLAY_MAX} 字，尾部未显示；全文在审批卡里")
 
 
 def _round_summary(state: object) -> str:
@@ -325,18 +416,26 @@ def _session_html(card: SessionCard) -> str:
 
 def _ask_html(row: ApprovalRow) -> str:
     line = html.escape(row.text or "未知工具")
+    badge = _risk_badge(row)
     where = (f'<p class="dir">在目录 {html.escape(row.working_directory)}</p>'
              if row.working_directory else "")
-    buttons = (
-        '<div class="row">'
-        '<button data-neko-action="always_%s">始终允许</button>'
-        '<button data-neko-action="session_%s">这件事里都允许</button>'
-        '<button data-neko-action="once_%s">只这一次</button>'
-        '<button class="deny" data-neko-action="deny_%s">拒绝</button>'
-        "</div>" % (row.request_id, row.request_id,
-                    row.request_id, row.request_id)
+    note = _truncation_note(row)
+    note_html = (f'<p class="note">{html.escape(note)}</p>' if note else "")
+    # 按钮按 ``row.buttons`` 出，不按四个写死：高危时一键放行那两个
+    # 不在字典里（见 ``_ONE_CLICK_ALLOW_RISKS``），HTML 也就不该有。
+    # 两边同源才不会出现"屏幕上有、点了没反应"。
+    labels = {
+        "always": "始终允许", "session": "这件事里都允许",
+        "once": "只这一次", "deny": "拒绝",
+    }
+    buttons = "".join(
+        f'<button class="{kind}" data-neko-action="{action_id}">'
+        f'{labels[kind]}</button>'
+        for action_id in row.buttons
+        for kind in [action_id.split("_", 1)[0]]
     )
-    return f'<div class="ask"><p>{line}</p>{where}{buttons}</div>'
+    return (f'<div class="ask"><p>{line}{badge}</p>{where}{note_html}'
+            f'<div class="row">{buttons}</div></div>')
 
 
 def _log_html(notices: tuple[str, ...]) -> str:

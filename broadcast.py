@@ -443,24 +443,26 @@ class Broadcaster:
         """
         return "respond" if self.speak else "blind"
 
-    def resolve_ai_behavior(self, now: float | None = None,
-                            *, force: bool = False) -> str:
+    def resolve_ai_behavior(self, now: float | None = None) -> str:
         """发一条播报前问一次：这条能不能让她开口。
 
-        ``speak`` 关着 → 永远 ``blind``。
+        ``speak`` 关着 → 永远 ``blind``。**没有例外。**
         ``speak`` 开着但**上一条 respond 还没过冷却窗** → 这条降级成 ``blind``。
 
         降级不是"少个功能"：宿主前端有个弄坏了要重启整个 App 的 bug
         （见 ``RESPOND_COOLDOWN`` 的注释），而插件没有任何理由去连发。
         文字照旧上屏，用户只是这一轮听不到她说话。
 
-        ``force=True`` **只绕过 ``speak`` 开关，不绕过冷却**：
-        给"这个功能明确要她说话"的调用方用（2026-11-26：「这一轮跑完了」
-        要语音提醒）。``speak`` 是"让不让猫娘接话"的总开关、默认关，
-        拿它去卡一个明确要的功能，结果是功能装了却不响。
-        冷却仍然生效——两条连着来，第二条照旧降级成 blind。
+        2026-11-28 删掉 ``force=`` 参数。它"只绕过 ``speak``、不绕过冷却"，
+        听着是个小心眼的逃逸口，实际效果是：用户在面板上关掉
+        「让猫娘说一说」，她照旧在跑完/出事/在等时开口——而面板文案承诺的
+        是「切换播报是只出文字，还是让猫娘用她自己的话复述一遍」。
+        **同意闸门上不该有 override 参数**：只要有，就一定会有一个
+        "这个功能明确需要它"的调用方来用它，而用户那个开关就再也不生效了。
+        功能自己有开关（``[agent_deskmate.progress].voice``），
+        要放行它走它自己的开关，不走去总开关上凿洞这条路。
         """
-        if not self.speak and not force:
+        if not self.speak:
             return "blind"
         stamp = time.time() if now is None else float(now)
         if stamp - self._last_respond_at < RESPOND_COOLDOWN:

@@ -86,7 +86,8 @@ from pydantic import BaseModel, Field, ValidationError
 # 审批自己不再长第二套——两套脱敏规则等于没有规则。
 from .broadcast import redact
 from .allowrules import (SCOPE_ALWAYS, SCOPE_SESSION, AllowRules,
-                        rule_key)
+                         rule_key)
+from .auto_review import REVIEW_MAX_COMMAND_CHARS
 from .commands import (
     ACTION_CLASS_IRREVERSIBLE,
     COMMAND_DISPLAY_MAX,
@@ -106,6 +107,7 @@ from .commands import (
     discard_facts,
     destroys_irreversible_state,
     fact_line,
+    has_unreadable_code,
     path_is_under,
     severity_for_tier,
     tier_for_command,
@@ -190,6 +192,11 @@ DEFAULT_TIMEOUT_SECONDS = 570.0
 DEFAULT_RETENTION_SECONDS = 3600.0
 # 审计记录的内存条数上限。超了就丢最旧的——内存不能无限涨。
 AUDIT_MEMORY_LIMIT = 500
+# 审计文件的落盘滚动阈值（字节）。审计行含已脱敏的命令摘要，只追加不轮转的
+# 话长期运行会无限涨，所以按大小滚动：超了就把当前文件改名成 ``.1``
+# （覆盖旧备份）再写新的。只留「当前 + 一个 .1」两份——和内存条数上限
+# 同一个取舍：查不了那么远，磁盘也不能被日志吃光。
+AUDIT_FILE_MAX_BYTES = 1024 * 1024   # 1 MB
 
 # ── 三层门控（规格 §1） ────────────────────────────────────────────────────
 
@@ -225,10 +232,6 @@ SEVERITY_WARN = "warn"
 # 最高只能开到 warn——开到 critical 会被压回 warn 并在启动日志里说明。
 AUTO_DECIDE_MAX_SEVERITY_CEILING = "warn"
 DEFAULT_MAX_SEVERITY = "notice"
-
-# 风险判定用的默认档：L0 规则没命中就当低风险。
-DEFAULT_RISK_SEVERITY = "notice"
-
 
 # 风险判定用的默认档：L0 规则没命中就当低风险。
 DEFAULT_RISK_SEVERITY = "notice"
@@ -305,7 +308,11 @@ def _classify(command: str, working_directory: str | None
         return severity_for_tier(tier), RULE_DISCARD, _class_for_tier(tier), tier
 
     # B1 兜底：归一化之后仍看不懂这条命令 → 至少 warn，绝不进低风险。
-    if command_body_unknown(command):
+    # 2026-11-28 F 条加了第二类"读不懂"：**内联代码里的破坏性调用**
+    # （``python -c "shutil.rmtree('build')"``）。shell 看得懂，
+    # 那门语言看不懂，而删除就发生在后者里。老结果是 notice——
+    # 和不删东西一个档。
+    if command_body_unknown(command) or has_unreadable_code(command):
         return SEVERITY_WARN, RULE_UNCLEAR, DEFAULT_ACTION_CLASS, TIER_UNKNOWN
     return DEFAULT_RISK_SEVERITY, "", DEFAULT_ACTION_CLASS, TIER_UNKNOWN
 
@@ -490,6 +497,7 @@ def auto_decide_gate(*, severity: str, ai_judgement: bool,
 
 def auto_review_gate(*, severity: str, rule: str, risk_tier: str,
                      enabled: bool, authorized_scopes: tuple[str, ...] = (),
+                     command: str = "",
                      ) -> tuple[bool, str]:
     """B9：值得**去问模型一次**的本地门槛。过了才发起审查。
 
@@ -500,7 +508,7 @@ def auto_review_gate(*, severity: str, rule: str, risk_tier: str,
     - 这道是"本地说不准，让模型补一只眼"，所以**不要求白名单**——
       否则 B9 永远只会覆盖 `ls` 这类已经放行了的东西，白做。
 
-    但本地仍然留着三道否决权（B0 原则 6：模型可能错误放权，
+    但本地仍然留着四道否决权（B0 原则 6：模型可能错误放权，
     不靠模型自觉，靠结构限制）：
 
     1. 没开 / 没签字 → 不问；
@@ -508,9 +516,15 @@ def auto_review_gate(*, severity: str, rule: str, risk_tier: str,
     3. 极高危档位 → 不问（工作区外 / 家目录 / 盘根 / 系统目录 / 目标不可解析）；
     4. 词典认得的不可恢复动作（``discard``，如 ``git reset --hard``）→ 不问。
        这一类本地已经知道"找不回来"，让模型一句话就放行不合理。
+    5. **命令超过 ``REVIEW_MAX_COMMAND_CHARS`` 字 → 不问**（2026-11-28，深审 E 条）。
+       prompt 里命令是头尾各 200 字、中间省略；超过 400 字，中间那段模型
+       一个字都没见过，而那正是塞 ``git push -f`` / ``chmod`` / ``schtasks``
+       的位置。本地只判删除目标与词典项，中间漏过，它判 low+allow 就放行。
 
     过了这道门也只意味着"可以问"，**最终放行与否由模型那一侧的
     合法组合表决定**（``auto_review.parse_review``），且只有 ``low+allow`` 放行。
+
+    ``command`` 不传就不做长度判断——调用方只有审批网关一处，它一直传。
     """
     if not enabled:
         return False, "自动审查档未开启"
@@ -522,6 +536,10 @@ def auto_review_gate(*, severity: str, rule: str, risk_tier: str,
         return False, "目标属极高危档位，任何配置不得自动放行"
     if rule == RULE_DISCARD:
         return False, "词典已认定它不可恢复，不让模型一句话放行"
+    length = command_length(command)
+    if length > REVIEW_MAX_COMMAND_CHARS:
+        return False, (f"命令 {length} 字超过自动审查上限 "
+                       f"{REVIEW_MAX_COMMAND_CHARS} 字，中间段模型看不见")
     return True, "自动审查档门控通过"
 
 
@@ -788,6 +806,11 @@ class PendingApproval:
                 or self.decision == APPROVE_DENY),
             "tool_name": self.request.tool_name,
             "tool_summary": self.request.tool_summary,
+            # **完整命令**的字数，不是摘要的字数（2026-11-28 B 条）。
+            # HUD 那个一键放行面只显示前 ``COMMAND_DISPLAY_MAX`` 字，
+            # 不告诉用户"你没看全"就是请他在信息不全的情况下点"允许"。
+            # 与卡片、播报共用 ``commands.command_length``——同一个数字。
+            "command_length": command_length(self.request.full_command),
             "working_directory": self.request.working_directory,
             "created_at": self.request.received_at,
             "created_time": _iso(self.request.received_at),
@@ -2221,6 +2244,8 @@ class ApprovalGateway:
                 risk_tier=record.risk_tier,
                 enabled=self._reviewer.enabled,
                 authorized_scopes=scopes,
+                # 命令原文进长度否决（2026-11-28，深审 E 条）。
+                command=_command_of_record(record),
             )
             if allowed:
                 return self._auto_allow_by_review(record, review_why)
@@ -2485,16 +2510,54 @@ class ApprovalGateway:
 
         写出去的是 ``audit_row_for_disk``——**脱敏版**。内存里那份保持原文，
         用户查 ``audit_list`` 时要看全文。
+
+        **按大小滚动**（``AUDIT_FILE_MAX_BYTES``）：超限就先轮转再写，
+        否则这份只追加的文件会跟着插件一直涨。轮转本身也会失败（只读目录、
+        备份文件被别的进程占着……），所以轮转 + 写都裹在同一个 try 里——
+        **审计是留痕，不是闸门，写不进去也绝不能炸掉审批主路**。
         """
         if self._audit_path is None:
             return
         try:
             self._audit_path.parent.mkdir(parents=True, exist_ok=True)
+            self._rotate_audit_file()
             with self._audit_path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(audit_row_for_disk(entry),
                                         ensure_ascii=False) + "\n")
         except OSError as exc:
             self._logger.warning("审计写入失败（{}）：{}", type(exc).__name__, exc)
+
+    def _rotate_audit_file(self) -> None:
+        """当前审计文件超过阈值就改名成 ``.1``，再由调用方写新文件。
+
+        **先 rename 再写**：旧内容整份搬去备份，新内容才落到一个空文件里。
+        反序（先写再轮转）正好错在这份文件最可能出问题的时刻——超限的那条
+        刚 append 进去，一转身连它一起被搬走，留下一个空文件，看上去就像
+        "审计没了"。先轮转则任何时刻旧内容都完整地在 ``.1`` 里。
+
+        只保留一个 ``.1``：用 ``replace`` 覆盖旧备份，不堆历史。
+        **已写入的行一律不改写、不重排**——轮转只动文件名。
+
+        调用方必须已持有 ``self._lock``（三个调用点都在锁内），轮转与追加
+        因此是串行的，不会两个线程同时改名。
+        """
+        try:
+            size = self._audit_path.stat().st_size
+        except OSError:
+            # 文件还不存在（首次写入）或大小读不到：没什么可轮转的，照常
+            # 追加即可——读不到大小不该等于"不许写"。
+            return
+        if size <= AUDIT_FILE_MAX_BYTES:
+            return
+        backup = self._audit_path.parent / (self._audit_path.name + ".1")
+        # replace 而不是 rename：Windows 上 rename 到已存在的目标会抛
+        # FileExistsError，replace 是"覆盖"语义，两个平台一致——而覆盖
+        # 旧 .1 正是这里要的（只留一份备份）。
+        self._audit_path.replace(backup)
+        self._logger.info(
+            "审计文件已达 {} 字节，轮转为 {}，后续写入新文件",
+            AUDIT_FILE_MAX_BYTES, backup.name,
+        )
 
     # ── 显式授权（规格 §2 硬规则 2） ─────────────────────────────────────────
 

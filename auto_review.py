@@ -211,15 +211,36 @@ def build_review_prompt(*, tool_name: str, command: str, cwd: str,
 PROMPT_HEAD_CHARS = 200
 PROMPT_TAIL_CHARS = 200
 
+#: 超过这个长度的命令**不送自动审查**（2026-11-28，深审 E 条）。
+#:
+#: prompt 里命令是头尾各 200 字、中间省略（见 ``_clip``）。于是超过 400 字的
+#: 命令，模型看到的是两截，**中间那段它一个字都没见过**——而那正是塞
+#: ``git push -f`` / ``chmod`` / ``schtasks`` 的好位置。本地只判删除目标与
+#: 词典项，中间漏过，模型判 low+allow 就放行。
+#:
+#: 为什么在门里挡、而不是把省略改小：400 字已经是很长的命令，把它整条塞进
+#: prompt 的边际成本高于"这类一律问人"。而问人是安全的失败方向。
+REVIEW_MAX_COMMAND_CHARS = 400
+
+#: 定界符的**视觉等价替身**。命令里如果写着 ``COMMAND>>>``，fence 会提前闭合，
+#: 后面那截就跑到 fence 外面、成了提示的一部分。全角字视觉上仍是同一串，
+#: 模型照样本读它是数据，而 ASCII fence 保持唯一。
+_FENCE_SAFE = {
+    FENCE_OPEN: "＜＜＜COMMAND",
+    FENCE_CLOSE: "COMMAND＞＞＞",
+}
+
 
 def _clip(text: Any) -> str:
-    """压成一行，超长时头尾保留、中间省略。
+    """压成一行，超长时头尾保留、中间省略，并做定界符消毒。
 
     刻意不复用 ``model_advice._clip``：那是私有函数，跨模块够进去用，
     改一头就会静默改坏另一头。这里要的是同一意图、不同预算
     （B9 的 prompt 比建议那条宽松，因为它不带 token 行的整行匹配约束）。
     """
     flat = " ".join(str(text or "").split())
+    for raw, safe in _FENCE_SAFE.items():
+        flat = flat.replace(raw, safe)
     if len(flat) <= PROMPT_HEAD_CHARS + PROMPT_TAIL_CHARS:
         return flat
     omitted = len(flat) - PROMPT_HEAD_CHARS - PROMPT_TAIL_CHARS

@@ -23,8 +23,6 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-import pytest
-
 from plugin.plugins.agent_deskmate import AgentDeskmatePlugin
 from plugin.plugins.agent_deskmate.agentquery import (
     TOOL_DESCRIPTION,
@@ -199,7 +197,7 @@ def test_sessions_carry_a_short_id_so_two_are_tellable_apart() -> None:
 
 def test_sessions_report_categories_only() -> None:
     text = _run(sessions=[_session(kinds={"Bash": 7, "Edit": 4})])
-    assert "我这边看得见的 Claude Code" in text
+    assert "Claude Code 会话有活动" in text
     assert "Bash 7 次" in text
     assert "Edit 4 次" in text
     # 不该出现命令原文
@@ -325,3 +323,45 @@ def test_the_entry_accepts_no_arguments_at_all() -> None:
     result = asyncio.run(plugin.ask_coding_agents())
     assert result.is_ok()
     assert "没有" in result.value["answer"]
+
+
+# ── K 条：「在等你」必须活着走出摘要（2026-11-28）─────────────────────
+#
+# 深审 K 条原文：「摘要顺序是会话、待审批、最近发生，总长上限 400 字。
+# 有 4–5 个会话时，用户最想知道的『有没有在等我』会被 text[:399] 截掉。」
+#
+# 而"有没有在等我"恰恰是这个工具存在的理由——用户点它就是问这个。
+
+LONG_SUMMARY = "Bash: " + "x" * 90
+
+
+def _many_sessions(n):
+    return [_session(session=f"s{i}", kinds={"Bash": 3, "Edit": 2})
+            for i in range(n)]
+
+
+def test_pending_approvals_come_first() -> None:
+    """待审批排最前。原顺序是会话 → 待审批 → 最近发生。"""
+    text = _run(sessions=_many_sessions(5),
+                approvals=[_approval(summary=LONG_SUMMARY)])
+    assert text.index("在等你") < text.index("会话有活动")
+
+
+def test_pending_survives_a_crowded_summary() -> None:
+    """5 个会话 + 长摘要 + 流水，也不许把「在等你」顶出 400 字。"""
+    text = _run(sessions=_many_sessions(5),
+                approvals=[_approval(summary=LONG_SUMMARY),
+                           _approval(summary=LONG_SUMMARY)],
+                notices=["claude-code 这一轮跑完了"] * 5)
+    assert "在等你" in text
+    assert "已等" in text
+    # 每个会话自己那一行也被行级截断，不许把别段挤出去
+    for line in text.splitlines():
+        assert len(line) <= 121, line[:60]
+
+
+def test_a_single_long_section_cannot_starve_the_others() -> None:
+    """只有会话、没有待审批时，会话段照样完整（不是被谁抢了）。"""
+    text = _run(sessions=_many_sessions(5))
+    assert "会话有活动" in text
+    assert "Bash 3 次" in text

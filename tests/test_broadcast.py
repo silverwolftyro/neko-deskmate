@@ -1171,27 +1171,28 @@ def test_speak_does_not_log_success_when_the_push_failed():
     assert not [line for _, line in log.lines if line.startswith("已念")]
 
 
-def test_force_skips_the_speak_switch_but_not_the_cooldown():
-    """``force=True`` 只绕过 speak 开关，**不绕过冷却**。
+def test_the_speak_switch_has_no_override():
+    """**同意闸门上没有 override 参数。**
 
-    2026-11-26：「这一轮跑完了」要语音提醒，而 ``speak`` 是"让不让猫娘接话"
-    的总开关、默认关。拿它卡一个明确要的功能，结果是功能装了却不响。
-    但冷却仍然生效——宿主前端连发 respond 会坏（见上面两条测试）。
+    2026-11-28 删掉 ``force=``。它原来"只绕过 speak 开关、不绕过冷却"，
+    听着是个小心眼的逃逸口，实际效果是：用户在面板上关掉
+    「让猫娘说一说」，她照旧在跑完/出事/在等时开口——而面板文案承诺的
+    是「切换播报是只出文字，还是让猫娘用她自己的话复述一遍」。
+
+    只要有这个参数，就一定会有一个"这个功能明确需要它"的调用方来用它，
+    而用户那个开关从此再也不生效。功能有自己的开关
+    （``[agent_deskmate.progress].voice``），要放行走它自己的。
     """
     off = Broadcaster(RecordingPush(), FakeLogger(), source="s", speak=False)
     assert off.resolve_ai_behavior(now=1000.0) == "blind"
-    assert off.resolve_ai_behavior(now=1000.0, force=True) == "respond"
-    # 冷却照旧：紧接着第二条 force 也降级
-    assert off.resolve_ai_behavior(now=1001.0, force=True) == "blind"
-    assert off.resolve_ai_behavior(now=1000.0 + RESPOND_COOLDOWN,
-                                   force=True) == "respond"
-
-
-def test_force_does_not_disturb_the_plain_path():
-    """force 只影响被 force 的那条，不把普通播报也跟着改成 respond。"""
-    b = Broadcaster(RecordingPush(), FakeLogger(), source="s", speak=False)
-    b.resolve_ai_behavior(now=1000.0, force=True)
-    assert b.resolve_ai_behavior(now=1100.0) == "blind"
+    # 没有 force 可传——传了就是 TypeError，那正是这条测试要的。
+    with pytest.raises(TypeError):
+        off.resolve_ai_behavior(now=1000.0, force=True)  # type: ignore[call-arg]
+    # 冷却照旧：开着的时候两条连着来，第二条降级
+    on = Broadcaster(RecordingPush(), FakeLogger(), source="s", speak=True)
+    assert on.resolve_ai_behavior(now=1000.0) == "respond"
+    assert on.resolve_ai_behavior(now=1001.0) == "blind"
+    assert on.resolve_ai_behavior(now=1000.0 + RESPOND_COOLDOWN) == "respond"
 
 
 def test_a_successful_notice_leaves_a_log_line():

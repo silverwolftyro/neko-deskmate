@@ -72,6 +72,19 @@ class TrackerConfig:
     failure_confirm_seconds: float = 120.0
     # 同一类别连续失败到第几次时升级成「它在兜圈子」。到过就再也不升。
     retry_escalate_at: tuple[int, ...] = (3, 5)
+    # **会话清理门槛**：超过这么久没有动静的会话从 ``_sessions`` 里删掉，
+    # 连它自己的 ``fingerprints`` 一起。
+    #
+    # ``_sessions`` 是 (agent, session) 为键、只增不减的字典：会话彻底结束
+    # 之后条目永远留着，长期运行的插件（真机实测单个会话跑过 80 小时）
+    # 会让它一直涨。``fingerprints`` 同理——它记在 ``SessionState`` 上，
+    # 会话走了它才走得了。
+    #
+    # 24 小时 = 86400 秒，比 ``boundary_round_seconds``（10 分钟）高两个
+    # 数量级：正常使用不可能被误伤，只有"一整天一个事件都没有"的会话才清。
+    # **判据用会话自己的 ``last_event_at``**，不另立定时器——清理挂在
+    # ``tick()`` 上自然发生（tick 本来就在轮询，见模块 docstring）。
+    session_idle_seconds: float = 86400.0
 
 
 DEFAULT_CONFIG = TrackerConfig()
@@ -137,7 +150,6 @@ class SessionState:
     # 前一个的 outcome 永远配不上。真机 dry run 第一次就抓到这条：
     # 105 条"失败"全是这么来的假货，占单个会话通知数的 55%。
     open_actions: dict[str, tuple[str, float]] = field(default_factory=dict)
-    last_boundary_at: float = 0.0
     rounds: int = 0            # 单调计数，不是比例
     actions: int = 0
     # 这一轮用过的**类别**计数（``kind → 次数``），boundary 时清零。
@@ -238,7 +250,52 @@ class ProgressTracker:
         for state in sorted(self._sessions.values(),
                             key=lambda s: (s.agent, s.session)):
             notices.extend(self._tick_one(state, now, blocked))
+        # 清理排在评估**之后**：这一轮该说的话先说完（会话状态还在），
+        # 再删安静了 24 小时的条目。反了的话，一个恰好在这轮到期的
+        # 「这一轮跑完了」会连状态一起被删掉，那条通知从此不再出现。
+        self._prune_idle_sessions(now, blocked)
         return notices
+
+    def _prune_idle_sessions(
+        self,
+        now: float,
+        blocked: Container[tuple[str, str]] = (),
+    ) -> None:
+        """删掉超过 ``session_idle_seconds`` 没有动静的会话（含其指纹表）。
+
+        **判据是会话自己的 ``last_event_at``**：一整天没有任何事件的会话
+        才算结束。``last_event_at`` 是 0 表示"从没收到过带时间的事件"——
+        那种会话不知道它多老，不猜，留着。
+
+        **``blocked`` 里的会话不删**：那些正挂着等人点的审批卡，
+        ``release_gate`` 还要靠它们的 ``open_actions`` 作废被扣住的动作
+        （见那儿的文档）。提前删掉的话，挂起解除那一刻找不到要作废的东西，
+        300 秒后多播一条「有一步没有回包」——正是那个假警报。
+
+        **还有没开口的话的会话不删**：``pending_failures`` 里躺着没确认的
+        失败，那句话还没说，删了就是漏报——而漏报正是这个插件最怕的。
+        （正常配置下确认窗口只有 120 秒，24 小时还没确认只可能是
+        ``failure_confirm_seconds`` 被开到极大，那种会话留着不亏。）
+        ``open_actions`` 反过来**不**拦着：未回包 300 秒就报过了，
+        24 小时之后删掉吞不掉任何一句话。
+
+        同一个 (agent, session) 之后再来事件会重建一个全新状态：会话 id
+        不复用，所以重建的那个必然是新会话，去重状态从头开始是对的。
+
+        ``session_idle_seconds`` **刻意不接进 ``_tracker_config``**（2026-11-28）：
+        它是兜底的内存卫生参数，不是用户该调的东西。接出去就要给它写
+        "改了要不要立刻生效""默认值改了老配置怎么办"一整套，
+        而 24 小时这个数调大调小都不改变任何用户可见的行为——
+        接出去只是多一个会坏的东西。哪天真有人要调，那时再接。
+        """
+        cfg = self._config
+        stale = [key for key, state in self._sessions.items()
+                 if key not in blocked
+                 and state.last_event_at > 0
+                 and now - state.last_event_at > cfg.session_idle_seconds
+                 and not state.pending_failures]
+        for key in stale:
+            del self._sessions[key]
 
     def release_gate(self, keys: Container[tuple[str, str]]) -> dict[tuple[str, str], int]:
         """闸门挂起解除：作废这些会话里仍未闭环的动作。返回各会话作废数。
@@ -547,13 +604,9 @@ class ProgressTracker:
         return notices
 
     def _on_boundary(self, state: SessionState, signal: Signal) -> list[Notice]:
-        cfg = self._config
-        # 间隔不够就不说。防"滴答感"：低于 boundary_round_seconds
-        # 的"跑完了"是噪音，不是进度。
-        quiet_enough = (state.last_boundary_at <= 0
-                        or signal.at - state.last_boundary_at
-                        >= cfg.boundary_round_seconds)
-        state.last_boundary_at = signal.at
+        # 「间隔不够就不说」那道闸**不在这里**，在 ``_settle_finished_round``
+        # （按 ``last_event_at`` 安静多久判）。理由不变：低于
+        # ``boundary_round_seconds`` 的"跑完了"是噪音，不是进度。
 
         # 这一轮结束了：还没闭环的动作是孤儿，别让它们在超时后
         # 变成"未回包"假警报——那一轮已经翻篇了。
@@ -595,9 +648,6 @@ class ProgressTracker:
         short = state.session[:8] if state.session else ""
         if short:
             detail += f" · 会话 {short}"
-        # 口语句要在清空**之前**从 ranked 拼（ranked 已是快照，清的是 dict）
-        spoken = _spoken_line(state.agent, state.actions, ranked)
-        state.round_kinds = {}
 
         # **只记账，不设灯、不发通知**——那一轮结束了不等于任务结束了。
         #

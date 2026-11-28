@@ -23,6 +23,8 @@
   "entry.settings_set_roots.name": "保存目录声明",
   "entry.settings_set_speak.description": "切换播报是只出文字，还是让猫娘用她自己的话复述一遍。",
   "entry.settings_set_speak.name": "保存播报方式",
+  "entry.settings_set_voice.description": "跑完 / 出事 / 在等这三类通知要不要让猫娘念出来。这是这三类的开关；上面那个「播报方式」是总开关，两个都要开才真的会念。",
+  "entry.settings_set_voice.name": "保存语音提醒",
   "entry.speak_test.description": "把一段文字用她的声音念出来，同时发一条精确文字留底。用来验证语音链，也是唯一能推任意文本的入口。",
   "entry.speak_test.name": "让她念一句",
   "entry.view_probe.description": "在 AgentHUD 的插件内容页签里弹一张假审批卡（允许 / 拒绝 / 关掉），用来验证 ctx.create_view：视图能不能弹出、按钮回调能不能拿到 args 并改卡片。不对应任何真实请求，点哪个都不影响 Claude Code。",
