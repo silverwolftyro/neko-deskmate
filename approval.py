@@ -1424,6 +1424,149 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     )
 
 
+# ── 「这是什么」的三句人话（2026-11-29，用户 + Opus 5.5 会诊定稿） ──────
+#
+# 原卡答错了问题：用户点「这是什么」想问「该不该放」，卡答的是「这是什么命令」
+# ——七块里五块是重复或策略说明。用户原话：「前半段没有用，中间半段看不懂，
+# 后半段更没有什么用。这讲起来他看得懂吗？他敢点吗？」
+#
+# Opus 5.5 定稿的方向，比"重排信息"高一档：**翻译，不是堆信息**。
+# 原话：「用户不用懂 rm，只要懂『丢了什么、找不找得回来』」。
+# 卡就三句，开关/完整命令/超时规则全部收进最下面的细节，不看也能做决定。
+#
+# **全部由既有事实拼出来，不新造判据**——本项目禁"两套判据"。
+# 动作短语来自 ``commands`` 的 ``_RULES`` 词表，目标/范围/存在性来自
+# ``translate`` / ``scope_line`` / ``file_facts``，一样都不新算。
+
+#: 动作短语 → 更口语的说法。**键就是 ``commands._RULES`` 里的 action 原值**，
+#: 所以词典加了新动作而这里没跟上时，会落到 ``_PLAIN_ACTION`` 的默认分支
+#: （原样输出）——少一句翻译，不会印错一句。
+_PLAIN_ACTION = {
+    "删除目录及其全部内容": "这个文件夹连同里面所有东西一起删掉",
+    "删除文件": "这个文件删掉",
+    "删除所有没被 Git 记录的文件": "所有没被 Git 记下来的文件删掉",
+    "丢弃所有未提交的改动": "所有还没提交的改动丢掉",
+    "用本地历史覆盖远端历史": "用你本地的记录覆盖掉远端的",
+    "从网上下载一段脚本并直接执行": "从网上下载一段脚本，并且直接运行它",
+    "修改文件或目录的权限": "这个文件/目录的权限改掉",
+    "删掉整张表": "整张表删掉",
+    "装一个开机自动运行的任务或服务": "装一个每次开机都自己跑的任务",
+    "清空整个磁盘": "整个磁盘清空",
+}
+
+#: 动作 → 「你只需要想什么」。**这是三句里最要紧的一句**：
+#: 它把「这条命令危不危险」这种专家问题，换成用户自己就能答的问题。
+#: 删文件问"还要不要"，推送问"想不想让别人看到"，装东西问"信不信来源"。
+_ASK_BY_ACTION = {
+    "删除目录及其全部内容": "你还要这个文件夹吗？",
+    "删除文件": "你还要这个文件吗？",
+    "删除所有没被 Git 记录的文件": "这些没被 Git 记下来的文件，你不要了吗？",
+    "丢弃所有未提交的改动": "这些还没提交的改动，你不要了吗？",
+    "用本地历史覆盖远端历史": "你确定要用本地记录覆盖远端的吗？",
+    "从网上下载一段脚本并直接执行": "你信得过这个来源吗？",
+    "修改文件或目录的权限": "你确定要放开它的权限吗？",
+    "删掉整张表": "这张表里的数据，你不要了吗？",
+    "装一个开机自动运行的任务或服务": "你想让它每次开机都自己跑吗？",
+    "清空整个磁盘": "你确定要清空整个磁盘吗？",
+}
+
+#: 认不出动作时的那句。**给它一个能做的判断**，而不是又一句"未知"——
+#: 用户面对"未知"只能干瞪着，面对"不确定就拒绝"至少知道该怎么办。
+_UNKNOWN_ASK = "看不出它会动什么，不确定就拒绝。"
+
+
+def _verdict_qualifiers(verdict: str) -> list[str]:
+    """从 ``fact_line`` 的括号里取限定语。**不重新算一遍**——
+    在这儿再调一次 ``_compact_qualifiers`` 就是两套判据，本项目明令禁止。
+    取不出来就返回空表：宁可少一项，不填错一项。
+    """
+    if "（" not in verdict or "）" not in verdict:
+        return []
+    body = verdict.split("（", 1)[1].rsplit("）", 1)[0]
+    return [part.strip() for part in body.split("·") if part.strip()]
+
+
+def _plain_target_name(target: str) -> str:
+    r"""目标路径 → 人能读的名字。
+
+    取末级路径分量：``把「build」这个文件夹整个删掉`` 比全路径好读一倍，
+    而"这是哪个项目的 build"由细节里的全路径答。
+
+    **几个特殊值必须翻译**，不然印出来用户看不懂：
+    ``~`` → 用户主目录；盘根（``C:`` / ``C:\``）→ 整个 X 盘。
+    这两个在删除类里正是最危险的目标，却恰好是名字最短的——
+    把「~」当文件夹名显示，比不显示更糟。
+    """
+    if not target:
+        return ""
+    text = target.strip()
+    if text in ("~", "~/"):
+        return "你的用户主目录"
+    normalized = text.replace("/", "\\").rstrip("\\")
+    if len(normalized) <= 2 and normalized.endswith(":"):
+        return f"整个 {normalized[0].upper()} 盘"
+    if not normalized:
+        return text
+    return normalized.rsplit("\\", 1)[-1] or text
+
+
+def _bottom_line(file_fact: str, qualifiers: list[str]) -> str:
+    """第一行那句最要紧的话。**只由既有事实拼，不做新判断**。
+
+    顺序即优先级：目标不存在（这把"最坏"直接消掉，最该先被看到）>
+    不可恢复 > 工作目录外。三条都不命中就返回空——没有决定性事实时
+    硬凑一句，比不说更糟（用户会把它当成又一句废话划过去）。
+    """
+    if "目标不存在" in file_fact:
+        return "这个目标现在不存在，真跑起来也删不掉东西。"
+    if "不可恢复" in qualifiers:
+        return "删了找不回来，没有回收站。"
+    if "工作目录之外" in qualifiers:
+        return "目标在工作目录之外，删的不是你这个项目里的东西。"
+    return ""
+
+
+def plain_lines(*, command: str, action: str, target: str,
+                qualifiers: list[str], file_fact: str) -> dict[str, str]:
+    """三句人话。**纯函数**，全部输入都来自既有事实。
+
+    * ``does`` —— 它要干什么（带目标名；目录取末级名，全路径进细节）
+    * ``worst`` —— 最坏会怎样
+    * ``ask``   —— 你只需要想什么
+
+    任一句拼不出来就返回空——没有事实时硬凑一句，比不说更糟
+    （用户会把它当成又一句废话划过去）。
+    """
+    known = bool(action) and "看不出" not in action
+    name = _plain_target_name(target)
+    if not known:
+        does = "看不出这条命令会动什么东西。"
+    else:
+        phrase = _PLAIN_ACTION.get(action, action)
+        does = (f"把「{name}」{phrase}" if name else phrase) + "。"
+        # 「不进回收站」揉进第一句：它回答的是"丢了找得回来吗"，
+        # 而那是用户听完第一句后立刻会问的下一句。
+        if "不可恢复" in qualifiers:
+            does = does[:-1] + "，而且不进回收站。"
+
+    # ── 第二句：最坏会怎样 ──
+    # 顺序即优先级：目标不存在（这把"最坏"直接消掉）> 不可恢复 > 工作目录外。
+    if not known:
+        worst = ""
+    elif "目标不存在" in file_fact:
+        worst = "这个目标本来就不存在，放了也不会有后果。"
+    elif "不可恢复" in qualifiers:
+        worst = "删了就找不回来，没有第二次机会。"
+    elif "工作目录之外" in qualifiers:
+        worst = "它不在你的项目里。"
+    else:
+        worst = ""
+
+    # ── 第三句：你只需要想什么 ──
+    ask = _ASK_BY_ACTION.get(action, _UNKNOWN_ASK) if known else _UNKNOWN_ASK
+    return {"does": does, "worst": worst, "ask": ask}
+
+
 def explain_request(*, tool_name: str, tool_summary: str,
                     working_directory: str | None, rule: str,
                     severity: str, command: str = "",
@@ -1447,6 +1590,14 @@ def explain_request(*, tool_name: str, tool_summary: str,
     ``L0`` / ``critical`` / ``L2`` / ``onFailure``——那是 C5 同类缺陷，
     用户不知道那是什么）。风险档只用来分支措辞，**不把档位名印出来**。
     """
+    # ``command`` 与 ``full_command`` 在真实调用方（``__init__.approval_explain``）
+    # 里是同一个值。但**只传一个是完全合理的**——而 tail 与三句人话都吃
+    # ``command``，漏传就静默退化成"人话全失、只剩一句看不出"。
+    # 2026-11-29 真机上就是这么栽的（两条测试 + 一次手工探针）。
+    # 所以这儿合一：有一个就用它。``full_command`` 的定位是"给显示的那份"，
+    # 拿它当事实来源不比拿 command 差。
+    command = command or full_command
+
     if rule == "delete":
         # 2026-11-24 真机验收 §5.1/§5.2：原文「这是一次删除文件的操作，属于高风险。」
         # 被批"一刀切"——用户要决策的是「这个文件删了要不要紧」，
@@ -1503,6 +1654,34 @@ def explain_request(*, tool_name: str, tool_summary: str,
         "note": ("以上是插件能讲准的事实。看不出来的地方不会替你猜——"
                  "要不要放行由你定。"),
     }
+    # ── 三句人话（2026-11-29） ──
+    # 只加键不改既有键：这个输出结构有 6 个测试文件盯着，删键会连带改一堆
+    # 与本次目的无关的断言。认知成本在渲染层解决。
+    # 限定语从 verdict 的括号里取（``fact_line`` 已经算好并印在那儿），
+    # **不重新算一遍**——再调一次 ``_compact_qualifiers`` 就是两套判据。
+    qualifiers = _verdict_qualifiers(verdict)
+    lines = plain_lines(
+        command=command, action=(translate(command).action if command else ""),
+        target=(translate(command).targets[0]
+                if command and translate(command).targets else ""),
+        qualifiers=qualifiers,
+        file_fact=file_facts(command) if command else "",
+    )
+    explanation.update(lines)
+    # 「为什么拦你」：就是 verdict 括号里那几条，单独一行才能跳读。
+    explanation["why"] = "；".join(qualifiers)
+    # **最要紧的事实放第一行**（Opus 5.5 第 1 条）。这次就是
+    # 「这个目录现在不存在，真跑也删不掉东西」——它比"要删什么"更该先被看到。
+    explanation["bottom_line"] = _bottom_line(
+        file_facts(command) if command else "", qualifiers)
+    # 主卡没显示的那一截。**只补没看过的那部分**，不重复印全文——
+    # 尤其是 ``&&`` 后面接的，那正是用户真看不到的（Opus 5.5 第 4 条）。
+    # 切片按 ``command_length`` 的口径：它压平空白后计数，HUD 显示的前
+    # 80 字也是压平文本，所以这里同样压平再切，两边才对得上。
+    if command:
+        flat = " ".join(command.split())
+        if len(flat) > COMMAND_DISPLAY_MAX:
+            explanation["tail"] = flat[COMMAND_DISPLAY_MAX:]
     # 完整命令原文（A 批 A1）：主卡只显示前 80 字，**全文在这里**。
     # 等宽块 + 保留换行：多行脚本要照着原样读才判断得准。
     if full_command.strip():
@@ -1569,41 +1748,65 @@ def build_explain_html(explanation: dict[str, str]) -> str:
     ``UI action ... is not exposed by surface ...``，用户卡在中间出不去。
     现在改成**追加一条新消息**，原审批卡原地不动、三个按钮始终可点，
     所以这里既不需要按钮，也不需要"返回"。
+
+    **顺序按认知成本排**（2026-11-29 重写）。用户点「这是什么」想问的是
+    「该不该放」，所以四行按"越能帮你做决定的越靠前"：
+
+    1. ``bottom_line`` —— 最要紧的那句事实（这次就是"目标不存在，跑了也没事"）
+    2. ``does``       —— 它要干什么
+    3. ``why``        —— 为什么拦你
+    4. ``ask``        —— **你只需要想什么**（核心：把专家问题换成用户自己能答的）
+
+    开关/完整命令/超时规则全进底部 ``<details>``，不看也能做决定。
+
+    原先进来的 ``what`` / ``extra`` / ``location`` / ``actor`` /
+    ``upstream`` / ``full_command`` 一律不渲染：要么主卡上已有，要么是
+    单跳进程链那种零信息量的噪音，要么是把 126 字让人再读一遍。
+    **字典里的键一个没删**——删键会连带改 6 个测试文件里无关的断言。
     """
-    return (
-        "<section>"
-        f"<strong>{_escape(explanation['title'])}</strong>"
-        f"<p>{_escape(explanation['what'])}</p>"
-        f"<p>{_escape(explanation['verdict'])}</p>"
-        f"<p>{_escape(explanation['extra'])}</p>"
-        f"<p class=\"loc\">{_escape(explanation['location'])}</p>"
-        # 完整命令：等宽块。放在位置信息之后、模型理由之前——
-        # 先看清事实，再看别人的意见。
-        + (f"<pre class=\"cmd\">{_escape(explanation['full_command'])}</pre>"
-           if explanation.get("full_command") else "")
-        # B3：主卡列不下的其余动作，一条不少地列在这里。
-        + (f"<p>这条命令里还有这些动作：{_escape(explanation['all_actions'])}</p>"
-           if explanation.get("all_actions") else "")
-        + (f"<p class=\"src\">{_escape(explanation['model_note'])}</p>"
-           if explanation.get("model_note") else "")
-        # 2026-11-24 真机验收 §5.4：模型的结论从主卡搬到这里。
-        # 排在理由之前——先看结论，再看它为什么这么判。
-        + (f"<p class=\"verdict\">{_escape(explanation['conclusion'])}</p>"
-           if explanation.get("conclusion") else "")
-        # B7：执行者与上游从主卡搬到这里。
-        + (f"<p class=\"src\">{_escape(explanation['actor'])}</p>"
-           if explanation.get("actor") else "")
-        + (f"<p class=\"src\">{_escape(explanation['upstream'])}</p>"
-           if explanation.get("upstream") else "")
-        + (f"<p><strong>{_escape(explanation['model_reason'])}</strong></p>"
-           if explanation.get("model_reason") else "")
-        + (f"<p>{_escape(explanation['timeout'])}</p>"
-           if explanation.get("timeout") else "")
-        + (f"<p class=\"hint\">{_escape(explanation['basis'])}</p>"
-           if explanation.get("basis") else "")
-        + f"<p class=\"hint\">{_escape(explanation['note'])}</p>"
-        + "</section>"
-    )
+    parts = [f"<strong>{_escape(explanation['title'])}</strong>"]
+    # 第一行：最要紧的事实。**``worst`` 是它的备胎**——没有决定性事实时
+    # （例如工作目录内的可恢复删除）才轮到 worst 说话。两者不会同时出现
+    # 语义重复：bottom_line 命中时 worst 也是同一件事的另一种说法。
+    lead = explanation.get("bottom_line") or explanation.get("worst")
+    if lead:
+        parts.append(f"<p class=\"lead\">{_escape(lead)}</p>")
+    parts.append(f"<p>{_escape(explanation['does'])}</p>")
+    if explanation.get("why"):
+        parts.append(
+            f"<p class=\"why\">为什么拦你：{_escape(explanation['why'])}</p>")
+    # 你只需要想什么。单独一段 + 最显眼——这句答完用户就能决定了。
+    parts.append(f"<p class=\"ask\">{_escape(explanation['ask'])}</p>")
+
+    detail: list[str] = []
+    if explanation.get("tail"):
+        # 主卡没显示的那一截。**只印没看过的那部分**，不重复全文——
+        # 尤其是 ``&&`` 后面接的，那正是用户真看不到的。
+        detail.append(
+            f"<p class=\"tail\">上面没显示的部分：</p>"
+            f"<pre class=\"cmd\">{_escape(explanation['tail'])}</pre>")
+    if explanation.get("all_actions"):
+        detail.append(
+            f"<p>这条命令里还有这些动作："
+            f"{_escape(explanation['all_actions'])}</p>")
+    if explanation.get("model_note"):
+        detail.append(f"<p class=\"src\">{_escape(explanation['model_note'])}</p>")
+    if explanation.get("conclusion"):
+        detail.append(
+            f"<p class=\"verdict\">{_escape(explanation['conclusion'])}</p>")
+    if explanation.get("model_reason"):
+        detail.append(
+            f"<p><strong>{_escape(explanation['model_reason'])}</strong></p>")
+    if explanation.get("basis"):
+        detail.append(f"<p class=\"hint\">{_escape(explanation['basis'])}</p>")
+    if explanation.get("timeout"):
+        detail.append(f"<p>{_escape(explanation['timeout'])}</p>")
+    if detail:
+        parts.append("<details><summary>细节</summary>" + "".join(detail)
+                     + "</details>")
+    parts.append(f"<p class=\"hint\">{_escape(explanation['note'])}</p>")
+    return "<section>" + "".join(parts) + "</section>"
+
 
 
 def build_card_actions(request_id: str) -> dict[str, dict[str, Any]]:
