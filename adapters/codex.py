@@ -54,24 +54,43 @@ CPython 到 3.13 没有 zstd（3.14 才有 ``compression.zstd``），本插件�
 
 所以适配器显式认这种文件、并给一句 ``unreadable_note``（数量变化时上报一次，
 不每轮刷）。要真读到，得单独一轮：引 ``zstandard`` 或让插件走 app-server。
+
+## 2026-11-30：改读 SQLite 投影，上面那个"单独一轮"已经不需要了
+
+侦查（`06-随手笔记/Codex迁移后读取方案-2026-11-29.md`）发现投影
+``~/.codex/thread_history_1.sqlite`` **不是迁移的产物，是平时就在写的**
+（上游 ``thread-store/src/local/live_writer.rs:302`` / ``:340``），
+而且它自带游标 ``next_rollout_ordinal``——比 jsonl 的字节 offset 可靠，
+也不会被 ``MAX_FILES`` 窗口挤掉。
+
+所以 ``CodexAdapter`` 现在**优先读投影**（见 ``adapters/codex_history.py``，
+含隐私白名单），**投影不可用时才退回 jsonl tail** 并告警。
+jsonl 那条路留着不是冗余：legacy 模式下两者都在写，而万一某版 codex
+不再维护投影（上游 main 把那次调用 gate 在 ``history_mode == Paginated``，
+本机 0.162.1 实测没这个 gate——**这是唯一的版本风险**），jsonl 还能兜一阵。
 """
 
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from typing import Any
 
 from ..events import (
+    AGENT_CODEX,
     EVENT_TOOL_RESULT,
     EVENT_TOOL_USE,
     EVENT_TURN_END,
     UnifiedEvent,
 )
-
-#: 规范 agent id。与网关账本的 ``app_type = "codex"`` 对齐——
-#: 不对齐的话 ``ProgressTracker`` 的 (agent, session) 桶会把同一个会话劈成两半。
-AGENT_CODEX = "codex"
+from .codex_history import (
+    HistoryReadError,
+    history_db_path,
+    probe,
+    read_new_history_events,
+    stale_note,
+)
 
 #: rollout 根目录。``~/.codex/sessions/YYYY/MM/DD/rollout-<ISO>-<uuid>.jsonl``
 DEFAULT_SESSIONS_DIR = "~/.codex/sessions"
@@ -375,27 +394,88 @@ class CodexAdapter:
         #: 见过的新格式文件数（``.jsonl.zst``）。只增不减，用来让
         #: ``unreadable_note`` 报一次实话——见那边的说明。
         self._compressed_seen = 0
+        #: 投影的游标（``rollout_ordinal``）。**优先走投影**，见 poll()。
+        self._history_cursor = 0
+        #: 投影路径。None = 这台机器上没有（那 jsonl tail 是唯一的路）。
+        self._history_db = history_db_path(self.sessions_dir.parent)
+        #: 投影结构性不可用（打不开 / 缺表 / 形状不对）。**构造时探一次**，
+        #: 不合格就弃用改走 jsonl——原先那种"读不了却表现成零事件"的失败模式
+        #: 就是这个开关要消灭的（2026-11-30 真机测试抓到，见 codex_history.probe）。
+        self._history_broken = False
+        if self._history_db is not None:
+            why = probe(self._history_db)
+            if why:
+                self._history_broken = True
+                if self._logger is not None:
+                    self._logger.warning(
+                        "Codex 历史投影不可用，已弃用改走 rollout tail：{}", why)
 
     def available(self) -> bool:
         return self.sessions_dir.is_dir()
 
     def unreadable_note(self) -> str:
-        """有新格式 rollout 却读不了时，一句能往外显示的话。
+        """这一路读不了东西时，一句能往外显示的话。正常就空串。
 
-        **为什么必须有一句**：``migrate-rollouts`` 之后 rollout 变成
-        ``.jsonl.zst`` 压缩分片，本插件零依赖、读不了。而"读不了"的
-        默认表现是**零事件**——三角色播报全部静默失效，用户只会觉得
-        "同桌猫最近不说话了"，没有任何东西告诉他为什么。
+        两件事，从重要到次要：
+        1. **投影是空的而磁盘上有 rollout**——某版 codex 可能不维护投影
+           （上游 main 把那次调用 gate 在 ``history_mode == Paginated``，
+           本机 0.162.1 实测没这个 gate；**这是唯一的版本风险**）。
+           这时 jsonl 那条路还在兜，所以不是全瞎，但要说清楚。
+        2. 有 ``.jsonl.zst`` 而我们读不了——迁移之后的形状。
 
-        面板 / 诊断拿这句显示；插件自己的日志也走它。
+        "读不了"的默认表现是零事件，用户只会觉得"同桌猫最近不说话了"，
+        没有任何东西告诉他为什么。所以这里显式认。
         """
-        if self._compressed_seen <= 0:
-            return ""
-        return (f"Codex 的会话记录已升级成压缩格式（.jsonl.zst，"
+        notes: list[str] = []
+        if self._history_db is not None and not self._history_broken:
+            note = stale_note(self._history_db, sessions_dir=self.sessions_dir)
+            if note:
+                notes.append(note)
+        if self._compressed_seen > 0:
+            notes.append(
+                f"Codex 的会话记录已升级成压缩格式（.jsonl.zst，"
                 f"{self._compressed_seen} 个文件），本插件读不了它；"
                 "这一路暂时看不到 Codex 的动作。")
+        return " ".join(notes)
+
+    def _poll_history(self) -> list[UnifiedEvent]:
+        """读 SQLite 投影。**任何失败都返回空表，不往上抛。**
+
+        失败一次就把 `_history_broken` 置起来：那是结构性问题
+        （表被改名 / 这版 codex 形状不同），每轮重试只会在日志里刷同一句。
+        """
+        if self._history_db is None or self._history_broken:
+            return []
+        try:
+            events, cursor = read_new_history_events(
+                self._history_db, self._history_cursor)
+        except (OSError, sqlite3.Error, HistoryReadError) as exc:
+            # 结构性问题：打不开 / 缺表 / 列被改名。**弃用投影改走 jsonl**
+            # 并往日志说一句——不说的后果是两个源一起零事件，用户只会觉得
+            # 同桌猫不说话了。只说一次（`_history_broken` 之后不再进来）。
+            self._history_broken = True
+            if self._logger is not None:
+                self._logger.warning(
+                    "Codex 历史投影读不了，已弃用改走 rollout tail（{}）：{}",
+                    type(exc).__name__, exc)
+            return []
+        self._history_cursor = cursor
+        return events
 
     def poll(self, max_files: int = MAX_FILES) -> list[UnifiedEvent]:
+        events: list[UnifiedEvent] = []
+        # **先试投影**：它自带游标、不会被 MAX_FILES 窗口挤掉，
+        # 而且迁移之后 jsonl 没了它也还在（上游迁移本身就产出投影）。
+        events.extend(self._poll_history())
+        # 投影这条路通，就**不**再读 jsonl——本机实测 63/64 个 legacy rollout
+        # 都在投影里，两边一起读等于全部双播。
+        if not events and (self._history_db is None or self._history_broken):
+            events.extend(self._poll_rollouts(max_files))
+        self._note_compressed()
+        return self._cwd.fill(events)
+
+    def _poll_rollouts(self, max_files: int) -> list[UnifiedEvent]:
+        """jsonl tail。投影不可用时的退路（没有投影，或 `_poll_history` 失败）。"""
         events: list[UnifiedEvent] = []
         for path in iter_rollout_files(self.sessions_dir)[:max_files]:
             key = str(path)

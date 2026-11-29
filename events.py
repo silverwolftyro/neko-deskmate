@@ -49,6 +49,12 @@ EVENT_TYPES = (EVENT_TOOL_USE, EVENT_TURN_END, EVENT_ERROR, EVENT_TOOL_RESULT)
 SUMMARY_INPUT_MAX = 80
 
 AGENT_CLAUDE_CODE = "claude-code"
+# Codex 的规范 agent id。**放在这里而不是 adapters/codex.py**：
+# 投影读取（adapters/codex_history.py）与 rollout tail（adapters/codex.py）
+# 都要用它，而后者要 import 前者——放哪一边都会成循环依赖。
+# 与网关账本的 app_type = "codex" 对齐：不对齐的话 ProgressTracker 的
+# (agent, session) 桶会把同一个会话劈成两半。
+AGENT_CODEX = "codex"
 
 # 网关账本 ``proxy_request_logs.app_type`` → 规范 agent id。
 #
