@@ -31,6 +31,7 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -519,3 +520,65 @@ def test_a_compound_with_only_recoverable_actions_stays_delete() -> None:
     _, rule, _ = assess_risk("Bash", {"command": "rm -rf build/ && echo done"},
                              CWD)
     assert rule == "delete"
+
+
+# ── 并发金丝雀（2026-11-29） ────────────────────────────────────────────
+#
+# `AllowRules` 的 docstring 一直声称"线程安全"，而它**原来一个锁都没有**。
+# 这不是理论问题：`grant()` 跑在 hook 请求线程上，`hit()` 跑在插件的定时器
+# 线程上（`approval_tick` → `_maybe_allow_by_rule`），服务端是
+# `ThreadingHTTPServer`——两张表真的会被同时碰。
+#
+# CPython 的 GIL 让单个 `set.add` / `in` 原子，所以缺锁**今天不会崩**。
+# 这条测试不想证明"现在有 bug"，它是一根金丝雀：将来谁给 `grant()` /
+# `hit()` 加一步"先查再写"或多步迭代（比如"顺路清理过期规则"），
+# 无锁版本会在这里以 `RuntimeError: Set changed size during iteration`
+# 或"规则丢了"的形式炸开，而不是在生产里偶尔少问一次、没人查得出原因。
+#
+# 用 `setswitchinterval` 把 GIL 切换间隔压到极小来逼出线程交错——
+# 默认 5ms 之下这几十个线程一把就跑完了，什么都测不出来。
+
+
+def test_concurrent_grant_and_hit_never_loses_a_rule() -> None:
+    """多线程同时 grant + hit：不抛异常、不丢规则。"""
+    rules = AllowRules()
+    keys = [_key(f"rm -rf build{i}/") for i in range(24)]
+    assert len(set(keys)) == len(keys), "夹具本身撞键了，测就等于没测"
+
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(len(keys) + 8)
+    old_interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        def writer(index: int) -> None:
+            try:
+                barrier.wait(timeout=10)
+                for _ in range(20):
+                    assert rules.grant(keys[index], SCOPE_ALWAYS,
+                                       agent="claude-code", session="s")
+            except BaseException as exc:  # noqa: BLE001  金丝雀要把异常带出来
+                errors.append(exc)
+
+        def reader() -> None:
+            try:
+                barrier.wait(timeout=10)
+                for _ in range(20):
+                    for key in keys:
+                        rules.hit(key, agent="claude-code", session="s")
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer, args=(i,))
+                   for i in range(len(keys))]
+        threads += [threading.Thread(target=reader) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+    finally:
+        sys.setswitchinterval(old_interval)
+
+    assert not errors, f"并发下抛了异常：{errors!r}"
+    assert len(rules) == len(keys), "有规则丢了"
+    for key in keys:
+        assert rules.hit(key, agent="claude-code", session="s") == SCOPE_ALWAYS

@@ -52,6 +52,7 @@ rm 段的第一个目标；``approval._classify`` 的删除分支提前 return�
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 
 from .commands import (
@@ -145,9 +146,18 @@ def rule_key(command: str, *, action_class: str,
 
 
 class AllowRules:
-    """规则表。**线程安全**（审批服务每个 hook 请求一个线程）。"""
+    """规则表。**线程安全**（审批服务每个 hook 请求一个线程）。
+
+    锁不是"为了好看"：``grant()`` 跑在 hook 请求线程上，``hit()`` 跑在插件的
+    定时器线程上（``approval_tick`` → ``_maybe_allow_by_rule``），两边同时碰
+    同一张表。CPython 的 GIL 让单个 ``set.add`` / ``in`` 原子，**所以今天不会崩**；
+    但任何"先查再写"的多步操作都会在这里裂开，而且从外面看不出来——
+    表只是偶尔少一条规则，用户多弹一次卡，没人查得出原因。
+    见 ``tests/test_allow_rules.py`` 的并发金丝雀。
+    """
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._always: set[AllowRule] = set()
         self._session: dict[tuple[str, str, AllowRule], None] = {}
 
@@ -166,13 +176,14 @@ class AllowRules:
             raise ValueError(f"未知作用域 {scope!r}")
         if key is None:
             return False
-        if scope == SCOPE_ALWAYS:
-            self._always.add(key)
+        with self._lock:
+            if scope == SCOPE_ALWAYS:
+                self._always.add(key)
+                return True
+            if not session:
+                return False
+            self._session[(agent or "", session, key)] = None
             return True
-        if not session:
-            return False
-        self._session[(agent or "", session, key)] = None
-        return True
 
     def hit(self, key: AllowRule | None, *, agent: str,
             session: str) -> str | None:
@@ -183,11 +194,13 @@ class AllowRules:
         """
         if key is None:
             return None
-        if key in self._always:
-            return SCOPE_ALWAYS
-        if session and (agent or "", session, key) in self._session:
-            return SCOPE_SESSION
-        return None
+        with self._lock:
+            if key in self._always:
+                return SCOPE_ALWAYS
+            if session and (agent or "", session, key) in self._session:
+                return SCOPE_SESSION
+            return None
 
     def __len__(self) -> int:
-        return len(self._always) + len(self._session)
+        with self._lock:
+            return len(self._always) + len(self._session)
