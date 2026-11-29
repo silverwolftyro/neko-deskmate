@@ -1,9 +1,13 @@
-"""把打好的 `.neko-plugin` 里的 `plugin.meta.json` 降到宿主认得的老 schema。
+"""对齐 `.neko-plugin` 里 `plugin.meta.json` 的 `schema_version`。
 
-## 为什么需要它（2026-11-24 实测，别删这段注释）
+**默认 5（2026-11-29 起）**，所以对本品通常是**空转**——`neko-plugin build`
+本来就产 5，目标也是 5，跑一遍只输出 `status: noop`。
+只有给**期望 4 的旧 Steam 宿主**打包时才传 `--target-schema 4`。
+
+## 它当年为什么存在（2026-11-24 实测，别删这段注释）
 
 `neko-plugin build`（源码树 11-20 版，CLI 0.2.0）产出的 meta 是
-`schema_version = 5`，而本机宿主是 **Steam 2026-10-31 版，只认 4**。
+`schema_version = 5`，而**当时**本机宿主是 Steam 2026-10-31 版，只认 4。
 宿主每次加载都打这条 warning：
 
     packaged plugin metadata schema mismatch, falling back to manifest:
@@ -35,12 +39,9 @@ schema 5 相对 4 的唯一新增作用是「让 `handlers` 也覆盖 `__routers
 那时 schema 4 会让宿主在首次启动时重扫并改写 meta（多一次启动开销），
 而更重要的是"该不该为一个旧宿主放弃新契约"要重新拍板。
 
-## 什么时候该撤掉它 —— 已经撤了（2026-11-29）
+## 默认值为什么翻成 5（2026-11-29）
 
-宿主升级到认 schema 5 的版本之后。判据很干脆：**宿主日志不再出现
-`found=5, expected=4`**。
-
-**2026-11-29：这个判据满足了，默认值已从 4 改成 5。**
+判据：**宿主日志不再出现 `found=5, expected=4`**。这条 2026-11-29 满足了。
 
 当时看到的证据（都在 `%LOCALAPPDATA%/N.E.K.O/logs/`）：
 
@@ -171,7 +172,7 @@ def downgrade(package: Path, target: int, *, dry_run: bool = False) -> dict[str,
             if key != "schema_version" and before.get(key) != after.get(key)
         }
         if drifted:
-            raise RuntimeError(f"降级会改动 schema_version 以外的字段：{sorted(drifted)}")
+            raise RuntimeError(f"对齐会改动 schema_version 以外的字段：{sorted(drifted)}")
 
         entries = len(after.get("entries") or [])
         handlers = len(after.get("handlers") or {})
@@ -250,7 +251,7 @@ def downgrade(package: Path, target: int, *, dry_run: bool = False) -> dict[str,
                 f"payload hash 不自洽：metadata.toml={declared[:16]} 实际={actual[:16]}"
             )
         if final_meta.get("schema_version") != target:
-            raise RuntimeError("降级后 schema_version 不对")
+            raise RuntimeError("对齐后 schema_version 不对")
 
     # ── 成功后删掉备份 ──
     #
@@ -270,7 +271,7 @@ def downgrade(package: Path, target: int, *, dry_run: bool = False) -> dict[str,
         pass
 
     return {
-        "status": "downgraded",
+        "status": "downgraded",  # 历史键名，测试与外呼都认它
         "package": str(package),
         "meta": meta_name,
         "schema": f"{old_schema} → {target}",
