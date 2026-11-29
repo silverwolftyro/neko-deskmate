@@ -1499,6 +1499,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 continue
             self._gated.record(
                 session=str(row.get("session_id") or ""),
+                request_id=str(row.get("request_id") or ""),
                 tool_use_id=str(row.get("tool_use_id") or ""),
                 kind=str(row.get("tool_name") or ""),
             )

@@ -156,22 +156,34 @@ def glance_transcript_sessions(
     return glances[:limit] if limit else glances
 
 
-def gateway_app_types(
-    db_path: Any,
-    *,
-    lookback: float = GATEWAY_LOOKBACK,
-    now: float | None = None,
-) -> dict[str, int]:
-    """网关里各 ``app_type`` 的请求数。
+def gateway_app_types(db_path: Any) -> dict[str, int]:
+    """网关里各 ``app_type`` 的请求数（**全历史，刻意不设时间窗**）。
 
     **这是本模块最重要的一个函数**，理由见下面"网关不按 agent 分账"。
 
     只做聚合，不读任何内容。返回空 dict 表示"盘不出来"（库不存在）——
     调用方据此把网关侧 Agent 降级，而不是假装它们不存在。
 
+    ⚠️ **2026-11-29：原来跟着 ``GATEWAY_LOOKBACK``（24h）走，那是错的。**
+    这个函数回答的是"**这个 Agent 走没走过网关**"——一个注册表问题，
+    不是新鲜度问题。24h 窗的后果在本机实测过（2026-11-29，库 60625 行）：
+
+        最近 24h 内：claude 5224 / claude-desktop 71 / codex 9
+        24h 之前：    mcode 24200 / claude 21600 / dsh 7072 /
+                      claude-desktop 2325 / copilot 67 / opencode 34 / codex 23
+
+    于是 ``discovery.classify`` 的 ``gateway.get(app_type, 0) > 0`` 对
+    mcode / dsh / copilot / opencode 一律不成立，这四个从"看得见"掉回
+    conditional——而它们的 ``detail`` 文案还写着"经网关可见"，
+    面板同时说两句话，自己打自己。`__init__.py` 面板那行的注释
+    （"dsh/opencode/copilot 都在网关里有账，不给就一律降成 conditional"）
+    写的正是要避免的那件事。
+
+    ``glance_gateway_sessions`` 仍然用 ``GATEWAY_LOOKBACK``：**列会话**
+    要新鲜度，那是另一回事。两个函数别互相借参数。
+
     同样**可能抛 ``sqlite3.Error``**，调用方自己兜。
     """
-    stamp = time.time() if now is None else float(now)
     path = Path(db_path)
     if not path.is_file():
         return {}
@@ -179,9 +191,8 @@ def gateway_app_types(
     try:
         cursor = connection.execute(
             "SELECT app_type, COUNT(*) FROM proxy_request_logs "
-            "WHERE created_at >= ? AND app_type IS NOT NULL AND app_type != '' "
+            "WHERE app_type IS NOT NULL AND app_type != '' "
             "GROUP BY app_type",
-            (stamp - float(lookback),),
         )
         return {str(row[0]): int(row[1]) for row in cursor}
     finally:

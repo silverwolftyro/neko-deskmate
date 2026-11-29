@@ -237,7 +237,7 @@ def test_gateway_app_types_counts_each(tmp_path: Path) -> None:
     conn.commit()
     conn.close()
 
-    got = gateway_app_types(db, now=NOW)
+    got = gateway_app_types(db)
     # 注意：这里数的是**请求**，不管 session_id 空不空——
     # 那条 app_type='codex'、session_id 为空的行仍然是一次 codex 请求，
     # 网关确实收到了它。会话级的过滤是 glance_gateway_sessions 的事，
@@ -247,7 +247,18 @@ def test_gateway_app_types_counts_each(tmp_path: Path) -> None:
     assert "" not in got
 
 
-def test_gateway_app_types_respects_lookback(tmp_path: Path) -> None:
+def test_gateway_app_types_has_no_time_window(tmp_path: Path) -> None:
+    """**全历史**：这个问题是"走没走过网关"，不是"最近走没走"。
+
+    这条测试原来是反的（叫 ``..._respects_lookback``，断言 24h 前的
+    mcode 消失）。2026-11-29 真机数据说明那是错的：本机库 60625 行里，
+    mcode 24200 / dsh 7072 / copilot 67 / opencode 34 **全在 24h 之前**，
+    24h 窗一设，这四个 Agent 在面板上从"看得见"掉回 conditional，
+    而它们的 detail 还写着"经网关可见"。
+
+    所以测试跟着实现一起改——**测试把 bug 当规格钉着**，和深审 G 条
+    抓到的"夹具用假值、全绿但对不上真实数据"是同一种病。
+    """
     db = tmp_path / "gw.db"
     conn = sqlite3.connect(db)
     conn.execute(
@@ -261,12 +272,12 @@ def test_gateway_app_types_respects_lookback(tmp_path: Path) -> None:
          ("b", NOW - 10 * 24 * 3600, "mcode")])
     conn.commit()
     conn.close()
-    got = gateway_app_types(db, now=NOW, lookback=24 * 3600)
-    assert got == {"codex": 1}
+
+    assert gateway_app_types(db) == {"codex": 1, "mcode": 1}
 
 
 def test_gateway_app_types_missing_db_is_empty(tmp_path: Path) -> None:
-    assert gateway_app_types(tmp_path / "nope.db", now=NOW) == {}
+    assert gateway_app_types(tmp_path / "nope.db") == {}
 
 
 # ── subagents 不是会话 ───────────────────────────────────────────────────

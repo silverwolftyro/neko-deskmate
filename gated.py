@@ -68,7 +68,7 @@ MODE_EXACT = "exact"
 MODE_DEGRADED = "degraded"
 
 
-@dataclass(frozen=True)
+@dataclass
 class GatedFailure:
     """一次「工具没跑成」的审批。
 
@@ -76,12 +76,19 @@ class GatedFailure:
     工具被挡了）：降级路径按「会话 + 窗口」判，不用它。想用它把降级路径
     收窄成「同工具名」的话，得先解决"tool_result 块不带工具名"这件事
     （见 ``events._parse_tool_results``）——那时再收窄，别提前收。
+
+    ``request_id`` 是去重键的主角：**Claude Code 的 hook 负载不带
+    ``tool_use_id``**（见模块 docstring 的证据链），拿它当键会让同一会话里
+    所有审批塌成一条。``used`` 可变，所以这个 dataclass **不是 frozen**——
+    免罪票用掉要留痕，删条目会让下一轮 3 秒轮询重新登记、重新发一张票。
     """
 
     session: str
+    request_id: str   # 我们生成的审批 id，**每次审批唯一**
     tool_use_id: str
     kind: str          # 审批时的工具名（tool_name）
     at: float          # 记进簿子的时刻
+    used: bool = False  # 免罪票用掉了没（见 claim 的降级路）
 
 
 class GatedFailureLog:
@@ -101,26 +108,46 @@ class GatedFailureLog:
     def __len__(self) -> int:
         return len(self._entries)
 
-    def record(self, *, session: str, tool_use_id: str, kind: str,
-               at: float | None = None) -> bool:
+    def record(self, *, session: str, request_id: str = "", tool_use_id: str = "",
+               kind: str, at: float | None = None) -> bool:
         """登记一条「工具没跑成」。返回 False 表示**没登记**（重复或没有会话）。
 
-        同一 ``(session, tool_use_id)`` 重复登记是空操作：轮询每 3 秒会扫一遍
+        同一 ``(session, request_id)`` 重复登记是空操作：轮询每 3 秒会扫一遍
         已了结的审批，不幂等的话 ``at`` 会被不断刷新，窗口永远不过期，
         簿子跟着无限增长。这是被实测逼出来的——``_approval_blocked_sessions``
         就是同样的每轮全扫，那条路上已经踩过一次。
+
+        ⚠️ **键必须能区分同一会话里的两次审批**（2026-11-29 修）。原来键是
+        ``(session, tool_use_id)``，而 Claude Code 的 ``PermissionRequest``
+        负载**不带 ``tool_use_id``**（模块 docstring 有证据链），键退化成
+        ``(session, "")``——同一会话第二次闸门失败**直接登记不上**。
+        而 ``claim`` 的降级路是"用掉即销"，于是：
+
+            第一次失败 → 拿到免罪票，静音 ✓
+            第二次失败 → 簿子里没有条目 → 判成 Agent 故障 ✗（真失败被报成故障）
+
+        那正是 P1c 要防的警报疲劳，只是换了个方向。所以有 ``request_id``
+        就优先用它（我们生成的，每次审批唯一）；没有才退回旧键。
         """
         session = (session or "").strip()
         if not session:
             # 没有 session 就配不上任何 tracker 桶，登记它没有意义。
             return False
         tool_use_id = (tool_use_id or "").strip()
+        request_id = (request_id or "").strip()
         for entry in self._entries:
-            if (entry.session, entry.tool_use_id) == (session, tool_use_id):
+            if entry.session != session:
+                continue
+            if request_id:
+                # **用过的也拦**：删条目会让下一轮 3 秒轮询重新登记、
+                # 重新发一张免罪票，"一次审批只免一次"就废了。
+                if entry.request_id == request_id:
+                    return False
+            elif entry.tool_use_id == tool_use_id:
                 return False
         moment = time.time() if at is None else float(at)
         self._entries.append(GatedFailure(
-            session=session, tool_use_id=tool_use_id,
+            session=session, request_id=request_id, tool_use_id=tool_use_id,
             kind=(kind or "").strip(),
             at=moment))
         self._prune(moment)
@@ -171,13 +198,14 @@ class GatedFailureLog:
 
         # ── 降级路 ──
         # 只认"审批侧也没拿到 id"的条目。一次审批只免一次（见上面的 ⚠️）。
-        for index, entry in enumerate(self._entries):
-            if entry.session != session or entry.tool_use_id:
+        # **用掉的条目不删，只打 ``used``**：删了的话下一轮 3 秒轮询会把
+        # 同一条审批重新登记进来、重新发一张票，"一次审批只免一次"就废了
+        # （2026-11-29 修，与 record 的去重键是同一次改动）。
+        for entry in self._entries:
+            if entry.session != session or entry.tool_use_id or entry.used:
                 continue
             if moment - entry.at <= degraded_window:
-                # 用掉即销。不销的话这个会话在整段窗口里只有一次免罪票，
-                # 而那次可能早就用在一件无关的事上。
-                del self._entries[index]
+                entry.used = True
                 return MODE_DEGRADED
         return ""
 

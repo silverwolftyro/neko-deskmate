@@ -112,27 +112,62 @@ def test_without_an_id_the_first_failure_in_the_window_is_blamed() -> None:
                      degraded_window=120, now=T0) == MODE_DEGRADED
 
 
-def test_the_degraded_claim_is_once_per_session() -> None:
-    """再宽就是在猜，而猜错的方向是压掉一次真失败（最坏方向）。"""
+def test_the_degraded_claim_is_once_per_approval() -> None:
+    """**一次审批只免一次**——不是"一个会话只免一次"。
+
+    2026-11-29 修：原来键是 ``(session, tool_use_id)``，而 Claude Code 的
+    ``PermissionRequest`` 负载**不带 ``tool_use_id``**（模块 docstring 有证据链），
+    键退化成 ``(session, "")``——同一会话第二次闸门失败**登记不上**，
+    簿子里只有一张票，于是它被当成 Agent 故障播报。那正是 P1c 要防的
+    警报疲劳，只是换了个方向。
+    """
     log = _log()
-    log.record(session="s1", tool_use_id="", kind="Bash", at=T0)
+    log.record(session="s1", request_id="r1", tool_use_id="", kind="Bash", at=T0)
     assert log.claim(session="s1", tool_use_id="",
                      degraded_window=120, now=T0) == MODE_DEGRADED
+    # 同一张票不能用两次
     assert log.claim(session="s1", tool_use_id="",
                      degraded_window=120, now=T0) == ""
+    # 但**新审批是新票**：同一次会话里第二次闸门失败也该判自伤
+    log.record(session="s1", request_id="r2", tool_use_id="", kind="Bash", at=T0)
+    assert log.claim(session="s1", tool_use_id="",
+                     degraded_window=120, now=T0) == MODE_DEGRADED
+    # 第三张没有：只批过两次
+    assert log.claim(session="s1", tool_use_id="",
+                     degraded_window=120, now=T0) == ""
+
+
+def test_a_used_ticket_is_not_reissued_by_the_next_poll() -> None:
+    """免罪票用掉要**留痕**，不能删条目。
+
+    删的话，下一轮 3 秒轮询还会扫到同一条已了结审批（快照按保留期留着），
+    ``record`` 会把它重新登记、重新发一张票——"一次审批只免一次"就废了，
+    一个到期审批能静音后面无数次失败。这才是"一次"真正的实现方式。
+    """
+    log = _log()
+    log.record(session="s1", request_id="r1", tool_use_id="", kind="Bash", at=T0)
+    assert log.claim(session="s1", tool_use_id="",
+                     degraded_window=120, now=T0) == MODE_DEGRADED
+    # 3 秒后轮询又扫到同一条审批（快照还没过期）——不许重新登记
+    assert log.record(session="s1", request_id="r1", tool_use_id="",
+                      kind="Bash", at=T0 + 3) is False
+    assert log.claim(session="s1", tool_use_id="",
+                     degraded_window=120, now=T0 + 3) == ""
+    assert len(log) == 1
 
 
 def test_the_degraded_claim_expires_with_the_window() -> None:
     """窗口取 ``failure_confirm_seconds``：再久就等于在猜
     "这次失败和那次审批有关"。"""
     log = _log()
-    log.record(session="s1", tool_use_id="", kind="Bash", at=T0)
+    log.record(session="s1", request_id="r1", tool_use_id="", kind="Bash", at=T0)
     assert log.claim(session="s1", tool_use_id="",
                      degraded_window=120, now=T0) == MODE_DEGRADED
     assert log.claim(session="s1", tool_use_id="",
                      degraded_window=120, now=T0) == ""
     # 窗口过了名额还回去，下一条新审批还能用一次
-    log.record(session="s1", tool_use_id="", kind="Bash", at=T0 + 5000)
+    log.record(session="s1", request_id="r2", tool_use_id="", kind="Bash",
+               at=T0 + 5000)
     assert log.claim(session="s1", tool_use_id="",
                      degraded_window=120, now=T0 + 5000) == MODE_DEGRADED
 
