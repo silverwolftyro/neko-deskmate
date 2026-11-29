@@ -1072,7 +1072,82 @@ def test_a_new_round_after_settling_reports_again() -> None:
     tracker.feed(_action(at=T0 + 800))
     tracker.feed(_action(at=T0 + 900))
     tracker.feed(_boundary(at=T0 + 1000))
-    assert tracker.tick(T0 + 1500) == []
-    out = tracker.tick(T0 + 1700)
+    # 2026-11-29：这里原来断言 ``tick(T0 + 1500) == []``——即"边界把静音时钟
+    # 往后推了，所以还没到点"。**而那正是要修的东西**：网关每一行都映射成
+    # boundary，Claude Code 的后台收尾请求也是一行，它会把门槛整个重置
+    # （真机：用户 19:13 干完，「跑完了」19:26 才响，白等 13 分钟）。
+    #
+    # 现在静音判据只认**真实活动**（action / outcome），边界不算。
+    # 本轮最后一次真实活动是 T0+900，所以 T0+1400（差 500s）还在窗口内、
+    # T0+1500（差 600s）刚好到点——两条都钉，免得回归。
+    assert tracker.tick(T0 + 1400) == []
+    out = tracker.tick(T0 + 1500)
     assert [n.role for n in out] == ["boundary"]
     assert "第 2 轮" in out[0].detail
+    # 发过就没了：下一 tick 不该重复（指纹 + last_round 已清双重保证）
+    assert tracker.tick(T0 + 1700) == []
+
+
+# ── 2026-11-29：边界不该推静音时钟；本轮步数不是累计 ────────────────────
+#
+# 真机：用户 19:13 干完，「这一轮跑完了」19:26 才响。逐秒对得上——
+#   600s 门槛 + 186s（19:16:10 一条 Claude Code 自己的后台收尾请求，
+#   1 token in / 89 out，把 last_event_at 推着走）+ 2s tick 相位。
+# 根因：网关每一行都映射成 boundary（events.py:472），而它照样刷新时钟。
+#
+# 同一次还发现通知在骗人：「第 703 轮，共 221 步」里 703 是 694 行网关记录、
+# 221 是从不清零的会话累计工具调用数，而那一轮其实一步都没有。
+
+
+def test_a_boundary_does_not_push_the_silence_clock() -> None:
+    """边界是记账，不是"干了什么"——它不该让"整体跑完了"推迟。"""
+    tracker = _tracker(extra_notify_roles=frozenset({"boundary"}))
+    tracker.feed(_action(at=T0))
+    tracker.feed(_boundary(at=T0 + 10))
+    # 最后一次真实活动是 T0；边界在 T0+10，但不该把它当成活动
+    assert len(tracker.tick(T0 + 610)) == 1
+
+
+def test_a_gateway_only_boundary_makes_no_round() -> None:
+    """只有网关行（没有工具调用）时，不该记一轮，也不该报跑完。"""
+    tracker = _tracker(extra_notify_roles=frozenset({"boundary"}))
+    tracker.feed(_boundary(at=T0))
+    assert tracker.tick(T0 + 3600) == [], "网关行被当成了一轮"
+    st = tracker.sessions()[0]
+    assert st.rounds == 0
+    assert st.last_round is None
+
+
+def test_the_reported_step_count_is_this_round_not_cumulative() -> None:
+    """「共 N 步」必须是本轮的。累计那个数只会越报越大，像在说干了很多。"""
+    tracker = _tracker(extra_notify_roles=frozenset({"boundary"}))
+    tracker.feed(_action(at=T0, action_id="a1"))
+    tracker.feed(_action(at=T0 + 1, action_id="a2"))
+    tracker.feed(_boundary(at=T0 + 2))
+    out = tracker.tick(T0 + 700)
+    assert len(out) == 1
+    assert "共 2 步" in out[0].detail
+
+    # 第二轮只做一步，报出来必须还是 1 步，不是累计的 3 步
+    tracker.feed(_action(at=T0 + 800, action_id="a3"))
+    tracker.feed(_boundary(at=T0 + 801))
+    out = tracker.tick(T0 + 1500)
+    assert len(out) == 1
+    assert "共 1 步" in out[0].detail, "报了累计步数"
+    assert "第 2 轮" in out[0].detail
+
+
+def test_an_unknown_kind_still_counts_as_activity() -> None:
+    """工具名说不清也是真实活动——不能因为汇总里放不下就当成没动。
+
+    第一版守卫拿 ``sum(round_kinds.values())`` 判，而 round_kinds 刻意不收
+    空 kind，于是把这类活动全漏了。这条钉住别再犯。
+    """
+    tracker = _tracker(extra_notify_roles=frozenset({"boundary"}))
+    tracker.feed(_action(at=T0, kind=""))
+    tracker.feed(_sig(Role.BOUNDARY, at=T0 + 10))
+    out = tracker.tick(T0 + 700)
+    assert len(out) == 1, "说不清是什么工具的活动被当成空轮丢掉了"
+    assert "共 1 步" in out[0].detail
+    # 但汇总里不该出现没有名字的项
+    assert "次" not in out[0].detail

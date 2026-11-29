@@ -146,6 +146,18 @@ class SessionState:
     workspace: str | None = None
     light: Light = Light.IDLE
     last_event_at: float = 0.0
+    # 最后一次**真实活动**的时刻（2026-11-29 加）。与 last_event_at 的分别：
+    # 后者被任何角色的事件刷新（含网关行），前者只被 action / outcome 刷新。
+    #
+    # 为什么要分开：网关 ``proxy_request_logs`` 的每一行都映射成
+    # ``EVENT_TURN_END``（``events.py:472``），而 Claude Code 的**后台收尾请求**
+    # （真机实录：1 token in / 89 out、latency 5.9s）也是一行。它把
+    # last_event_at 往前推，静音门槛于是重新计时——用户 19:13 就干完了，
+    # 「跑完了」19:26 才响，白等 13 分钟。
+    #
+    # **不是"网关行不算活动"**：它确实是活动，只是不说明"Agent 在替你干活"。
+    # 而"整体跑完了"这个判断要的是后者。
+    last_activity_at: float = 0.0
     # 未闭环的动作：action_id -> (kind, since)。**必须是 dict，不能是单槽**——
     # Claude Code 会并行发多个工具调用（实测常见），单槽会被后一个覆盖，
     # 前一个的 outcome 永远配不上。真机 dry run 第一次就抓到这条：
@@ -153,6 +165,13 @@ class SessionState:
     open_actions: dict[str, tuple[str, float]] = field(default_factory=dict)
     rounds: int = 0            # 单调计数，不是比例
     actions: int = 0
+    # **本轮**步数（2026-11-29 加）。boundary 时清零。
+    #
+    # 为什么不能拿 ``sum(round_kinds.values())`` 代替：``round_kinds`` 刻意
+    # **不收空 kind**（"说不清是什么工具"的活动不该在汇总里留一个没有名字的项，
+    # 见 test_tracker 的 test_an_empty_kind_is_not_tallied）。所以那个求和会
+    # 把真实活动漏掉——第一版守卫就是这么写的，那条测试当场抓住。
+    round_actions: int = 0
     # 这一轮用过的**类别**计数（``kind → 次数``），boundary 时清零。
     #
     # 为什么只记类别不记内容：``progress.Signal`` 没有任何能装内容的字段，
@@ -230,6 +249,9 @@ class ProgressTracker:
         if signal.workspace and not state.workspace:
             state.workspace = signal.workspace
         state.last_event_at = max(state.last_event_at, signal.at)
+        # 只有"真的动了手"才推进静音判据用的那个时钟。见字段注释。
+        if signal.role in _ACTIVITY_ROLES:
+            state.last_activity_at = max(state.last_activity_at, signal.at)
 
         handler = _HANDLERS.get(signal.role)
         if handler is None:
@@ -438,12 +460,23 @@ class ProgressTracker:
         if state.light in (Light.IDLE, Light.WAITING, Light.ERROR):
             return []
         rounds, actions, ranked, ended_at = state.last_round
-        # **按 last_event_at 判，不按 ended_at**。两者在边界那一刻相等，
-        # 但之后每来一个新动作 last_event_at 就往前走而 ended_at 不动——
+        # **按 last_activity_at 判，不按 ended_at**。两者在边界那一刻相等，
+        # 但之后每来一个新动作 last_activity_at 就往前走而 ended_at 不动——
         # 按 ended_at 判会出现"第二轮跑了十分钟，第一轮的跑完了才姗姗来迟"。
-        # 按 last_event_at 判等价于"整整 600 秒一个事件都没有"，
+        # 按 last_activity_at 判等价于"整整 600 秒没有真的动手"，
         # 那才是"整体跑完了"唯一能用的判据。
-        if now - state.last_event_at < self._config.boundary_round_seconds:
+        #
+        # 2026-11-29 从 last_event_at 改成 last_activity_at：网关每一行都映射成
+        # boundary（``events.py:472``），而 Claude Code 的后台收尾请求也是一行
+        # （真机：1 token in / 89 out）。按 last_event_at 判时，那个后台请求
+        # 把静音时钟整个重置——用户 19:13 干完，「跑完了」19:26 才响。
+        #
+        # **没有活动过的会话不报**：last_activity_at 还是 0 时，now - 0 大得
+        # 离谱，看着像"早就安静了"。那种会话我们根本判断不了它什么时候完，
+        # 所以宁可不说——说错比不说糟（2026-11-27 就是这么栽的）。
+        if state.last_activity_at <= 0:
+            return []
+        if now - state.last_activity_at < self._config.boundary_round_seconds:
             return []
 
         # 先清后发：发不出去（被去重挡了）也不该赖在原地，
@@ -475,6 +508,7 @@ class ProgressTracker:
 
     def _on_action(self, state: SessionState, signal: Signal) -> list[Notice]:
         state.actions += 1
+        state.round_actions += 1
         if signal.kind:
             # 只累类别。空 kind 不记——它表示"说不清是什么工具"，
             # 记一个空串键只会让汇总里出现一个没有名字的项。
@@ -626,7 +660,10 @@ class ProgressTracker:
         #
         # **rounds 也不递增**：否则"第 N 轮"会把空轮也算进去，
         # 下一个有内容的通知会说"第 5 轮"而用户只见过 3 条。
-        if state.actions <= 0:
+        # 判据从 state.actions 改成本轮步数：网关行也是 boundary，而它不带来
+        # 任何工具调用。按累计 actions 判时这道门永远开着——于是每个网关请求
+        # 都算"一轮"，rounds 被撑到 703（真机：694 行网关记录）。
+        if state.round_actions <= 0:
             # 不设 IDLE：这一轮刚结束，下一轮可能下一秒就开始。
             return []
 
@@ -637,9 +674,13 @@ class ProgressTracker:
         # 唯一能凭的事实。按次数倒序，多的在前——用户先看到它主要在干什么。
         ranked = sorted(state.round_kinds.items(),
                         key=lambda kv: (-kv[1], kv[0]))
+        # **本轮步数从 round_kinds 求和，不用 state.actions**——后者从不清零，
+        # 是会话累计。2026-11-29 真机：通知说「共 221 步」，而那一轮其实一步
+        # 都没有（边界来自网关行）；221 是整个会话累计的工具调用数。
+        # 拿累计当本轮报，数字越大越像在说"这一轮干了很多"。
         tally = ", ".join(f"{name} {count} 次"
                           for name, count in ranked[:4])
-        detail = f"第 {state.rounds} 轮，共 {state.actions} 步"
+        detail = f"第 {state.rounds} 轮，共 {state.round_actions} 步"
         if tally:
             detail += f"（{tally}）"
         # 会话短 id 也进 detail。**headline 只放 agent + 目录**：用户要的是
@@ -665,9 +706,10 @@ class ProgressTracker:
         # ``ranked`` 是 ``sorted()`` 出来的新 list，清 round_kinds 不影响它，
         # 所以直接存快照（**存 list 不存 dict**——``_spoken_line`` 要
         # ``ranked[0][0]`` 这种下标访问，dict 会炸 unhashable slice）。
-        state.last_round = (state.rounds, state.actions, tuple(ranked),
+        state.last_round = (state.rounds, state.round_actions, tuple(ranked),
                             signal.at)
         state.round_kinds = {}
+        state.round_actions = 0
         # 灯不设 IDLE：真正闲着是由 _tick_one 按时间判的。
         return []
 
@@ -745,6 +787,11 @@ class ProgressTracker:
             spoken=spoken,
         )
 
+
+#: 哪些角色算"真实活动"。**boundary 不算**——它是"这一轮交接了"的记账，
+#: 不是"干了什么"；而网关每一行都映射成它（见 SessionState.last_activity_at）。
+#: 把 boundary 排除在外，后台收尾请求就推不动静音判据。
+_ACTIVITY_ROLES = frozenset({Role.ACTION, Role.OUTCOME})
 
 _HANDLERS = {
     Role.ACTION: ProgressTracker._on_action,
