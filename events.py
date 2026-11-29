@@ -225,6 +225,15 @@ class UnifiedEvent(AttributionFields):
     # 以下两项是实测后补的，不是凭空加的：
     # sidechain —— 不区分就会把子代理的工具调用记到父会话头上，归因全错
     sidechain: bool = Field(default=False, description="是否来自子代理（isSidechain）")
+    # subagent_id —— **sidechain 只说"是子代理"，这个才说"是哪一个"**。
+    # 本机实测：子代理记录不在主转录里混着，而在
+    # `<proj>/<session>/subagents/agent-<hex>.jsonl` 单独的文件里，
+    # 那些行的 `sessionId` 与父会话完全相同，只有顶层 `agentId` 能区分。
+    # 没有它，「在兜圈子」这类通知只能说到会话一级，用户无法判断
+    # 是主线在打转还是某个子代理在打转（2026-11-29 真机截图反馈）。
+    # 空串 = 父会话自己的事件。
+    subagent_id: str = Field(
+        default="", description="子代理标识（转录的 agentId）；空 = 父会话自己的事件")
     # source_type —— 出问题时能回溯到是哪种记录产生的，否则只能瞎猜
     source_type: str = Field(default="", description="产生该事件的源记录 type")
     # command —— summary 被截到 80 字，删除类规则需要完整命令才不漏判；
@@ -344,6 +353,23 @@ def parse_transcript_line(line: str) -> list[UnifiedEvent]:
         "session": session,
         "ts": ts,
         "sidechain": sidechain,
+        # 子代理标识（2026-11-30，F 批）。**这是判别式，不是装饰**：
+        # 子代理的记录在**另一个文件**里
+        # （`<proj>/<session>/subagents/agent-<hex>.jsonl`），本机实测 32 个；
+        # 那些文件里 `sessionId` 与父会话 100% 相同（8126/8126），
+        # 于是主会话与全部子代理落进同一个 `(agent, session)` 桶——
+        # 轮次、失败链、「在兜圈子」全部混算，报了也说不出是谁。
+        #
+        # `agentId` 是唯一 100% 在场的判别式：主转录 79626 行里 0 次，
+        # 子代理文件里每行都有、每文件只有一个取值、且等于自己的文件名后缀。
+        # **它本来就在数据里，是解析器扔了它。**
+        #
+        # 隐私：这是个 16 位 hex，不是内容。要人话标签得读 `Agent` 工具的
+        # `input.description`，那是另一条线（要走拍板），见
+        # `06-随手笔记/子代理无独立标注-2026-11-29.md` §隐私那条。
+        # `or ""`：`_clean` 对缺失字段返回 None，而字段类型是 `str`——
+        # 主转录没有 `agentId`，那是绝大多数行，不能让它们全部 ValidationError。
+        "subagent_id": _clean(record.get("agentId")) or "",
         "source_type": record_type,
         # executor 现在就等于 agent；等将来要区分"判断的人"和"动手的人"时才有别。
         # 留成空串会让播报层分不清"没填"和"就是 agent"，所以这里显式填。

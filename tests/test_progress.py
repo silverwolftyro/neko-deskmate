@@ -41,6 +41,13 @@ from plugin.plugins.agent_deskmate.progress import (
 # 多一个字段意味着每家适配器都要回答"填什么"，填不出来时的默认值
 # 会悄悄变成语义。测试钉死，让人必须先改这里、先想清楚。
 #
+# 2026-11-30 加 ``subagent_id``（F 批）：子代理的记录在**另一个文件**里
+# （`<proj>/<session>/subagents/agent-<hex>.jsonl`），而那些行的 ``sessionId``
+# 与父会话完全相同，只有顶层 ``agentId`` 能区分。没有它，「在兜圈子」
+# 只能说到会话一级——本机一个会话挂 26 个子代理时，那句话等于没说。
+# **它不参与桶键**（桶键仍是 (agent, session) 二元组），只让通知能指名。
+# 名字不在 ``CONTENTISH`` 里：那是个 16 位 hex，不是内容。
+#
 # 2026-11-24 加 ``self_inflicted``（P1c）：审批到期/拒绝后 Claude 收到的
 # 那条 tool_result is_error 是插件自己的闸门造成的，不该记成 Agent 故障。
 # 它是**唯一**一个"适配器填不出来"的字段——默认 False，只有桥那一层
@@ -48,7 +55,7 @@ from plugin.plugins.agent_deskmate.progress import (
 # 就只能把它当成一次普通失败，然后 120 秒后播一条「出事了」。
 EXPECTED_FIELDS = (
     "role", "agent", "session", "workspace", "at",
-    "action_id", "ok", "reason", "kind", "self_inflicted",
+    "action_id", "ok", "reason", "kind", "subagent_id", "self_inflicted",
 )
 
 # 名字里带这些的字段，本质都是"装内容的口子"。
@@ -86,7 +93,7 @@ def _signal(**kwargs) -> Signal:
 
 # ── 1. 契约层没有内容字段 ─────────────────────────────────────────────────
 
-def test_signal_field_set_is_exactly_these_nine() -> None:
+def test_signal_field_set_is_exactly_these_eleven() -> None:
     assert signal_fields() == EXPECTED_FIELDS
 
 def test_no_field_name_is_a_content_hatch() -> None:

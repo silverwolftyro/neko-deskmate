@@ -200,6 +200,26 @@ class SessionState:
     last_round: tuple | None = None
     # 已经为"未回包"开过口的 action_id。每个未闭环 action 最多一次。
     unclosed_reported: set[str] = field(default_factory=set)
+    # ── 子代理维度（2026-11-30 F 批） ─────────────────────────────────────
+    # 三张平行的表，**都不替代上面的口径，只回答"是谁"**。
+    #
+    # 为什么不加进桶键：桶键是 `(agent, session)`，子代理与父会话共用一个桶
+    # 是**有意的**——父会话的「第 N 轮，共 M 步」今天包含子代理的步数，
+    # 那个数字不能变小。加一维要回答九个语义问题（失败链两级都要记、
+    # 灯要不要向上聚合、审批 blocked 要不要覆盖子代理桶……），见
+    # `06-随手笔记/子代理无独立标注-2026-11-29.md` §最小可用版本。
+    #
+    # 而"当某个子代理出问题时，用户没办法直观知道"这个痛点，只需要
+    # 通知能指名——所以先加可观测性，不动状态机语义。
+    #
+    #: 子代理 → 它自己那一路的连续失败次数。与 `fail_streak`（父会话口径）
+    #: 分开记：父会话那条混了所有子代理，指不出名。
+    subagent_fail: dict[str, int] = field(default_factory=dict)
+    #: 子代理 → 它最近在失败的那个类别。通知里说清"它在兜什么"。
+    subagent_kind: dict[str, str] = field(default_factory=dict)
+    #: 子代理 → 最近一次活动时刻。将来面板排序用；也用来收尾
+    #: （长时间不活动的子代理条目该退掉，不然 26 个子代理能把面板撑爆）。
+    subagent_seen: dict[str, float] = field(default_factory=dict)
     # 指纹 → 上次播报时间。去重只此一处。
     fingerprints: dict[str, float] = field(default_factory=dict)
     # 升级过的重试链档位，到过就再也不升。
@@ -210,6 +230,43 @@ class SessionState:
 
 
 # ── 状态机 ──────────────────────────────────────────────────────────────
+
+#: 通知里子代理标识最多显示几位。`agentId` 是 16 位 hex，全印出来
+#: 在一条通知里占掉半行，而用户要的是"是哪一个"不是完整 id。
+SUBAGENT_ID_SHOWN = 8
+
+#: 只有失败次数**达到这个比例**才指名。父会话自己的失败占多数时，
+#: 指名一个只贡献了两次的子代理是在误导——那句话会读成"就是它干的"。
+SUBAGENT_BLAME_MIN_SHARE = 0.5
+
+
+def _subagent_clause(state: "SessionState", kind: str) -> str:
+    """「主要是子代理 xxx」那半句。说不清就返回空串——**不猜是谁**。
+
+    判据两条，都要过：
+    1. 该子代理自己那一路的连续失败 ≥ 父会话总连续数的一半
+       （``SUBAGENT_BLAME_MIN_SHARE``）；
+    2. 它失败的类别正是通知里说的那个类别。
+
+    只显示前 ``SUBAGENT_ID_SHOWN`` 位：用户要的是"是哪一个"，
+    不是完整 id（完整 id 在会话清单里能查）。
+
+    取最大值而不是第一个：并派出去好几个子代理时，
+    连续失败最多的那个才是"在兜圈子"的那个。
+    """
+    total = state.fail_streak.get(kind, 0)
+    if total <= 0:
+        return ""
+    best, best_n = "", 0
+    for subagent, count in state.subagent_fail.items():
+        if count < best_n or state.subagent_kind.get(subagent) != kind:
+            continue
+        best, best_n = subagent, count
+    if not best or best_n * 2 < total:
+        return ""
+    shown = best[:SUBAGENT_ID_SHOWN]
+    return f"（主要是子代理 {shown}）"
+
 
 class ProgressTracker:
     """把 `Signal` 流变成 `Notice` 流。**零 I/O、零 key、零模型调用。**"""
@@ -549,6 +606,20 @@ class ProgressTracker:
             return []
 
         ok = bool(signal.ok)
+        # ── 子代理那一路的记账（F 批） ──
+        # 与上面的 `fail_streak` / `ok_streak` 平行，只管"是谁"。
+        # **父会话口径一个字不改**：子代理的步数今天算进父会话，
+        # 用户看到的「共 M 步」不能因为加了这一维就变小。
+        subagent = signal.subagent_id
+        if subagent:
+            state.subagent_seen[subagent] = signal.at
+            if ok:
+                state.subagent_fail[subagent] = 0
+            else:
+                state.subagent_fail[subagent] = \
+                    state.subagent_fail.get(subagent, 0) + 1
+                state.subagent_kind[subagent] = kind
+
         streak = state.ok_streak if ok else state.fail_streak
         streak[kind] = streak.get(kind, 0) + 1
         # 成功把失败的连续记录清零：失败三次后成功一次，不算"又失败"
@@ -599,8 +670,8 @@ class ProgressTracker:
                 role=Role.OUTCOME, light=Light.ERROR,
                 fingerprint=f"retry|{state.agent}|{state.session}|{kind}|{threshold}",
                 headline=f"{self._who(state)} 在兜圈子",
-                detail=f"{kind or '同一步'} 连续失败 {streak_n} 次，"
-                       "它可能在原地打转",
+                detail=(f"{kind or '同一步'} 连续失败 {streak_n} 次，"
+                        "它可能在原地打转" + _subagent_clause(state, kind)),
                 spoken=self._says(
                     state, f"在兜圈子，同一步连着失败 {streak_n} 次。"),
                 kind=kind,

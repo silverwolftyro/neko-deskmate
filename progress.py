@@ -121,6 +121,15 @@ class Signal:
     ok: bool | None = None
     reason: str | None = None
     kind: str = ""
+    # 子代理标识（2026-11-30 F 批）。**不参与桶键**——桶键仍是
+    # `(agent, session)` 二元组（见 `key()` 的理由），子代理与父会话
+    # 本来就共用一个桶。它只是让 tracker 能在**会话内部**指出"是谁"：
+    # 「在兜圈子」原来只能说到会话一级，而本机一个会话挂 26 个子代理时，
+    # 那句话等于没说（2026-11-29 真机截图反馈）。
+    #
+    # 空串 = 父会话自己的事件。**只有 action / outcome 有意义**——
+    # 边界是会话级的，挂个子代理 id 上去会让人以为那一轮是它自己的。
+    subagent_id: str = ""
     # P1c：这次失败是**插件自己的闸门造成的**（审批到期/拒绝后 Claude 收到的
     # 那条 tool_result is_error）。 tracker 只闭环、不当成 Agent 的失败记账。
     # 默认 False——绝大多数失败都是真实的，需要调用方显式指认。
@@ -153,6 +162,16 @@ class Signal:
         if self.reason is not None:
             _require_text("reason", self.reason, REASON_MAX, allow_empty=False)
         _require_text("kind", self.kind, KIND_MAX, allow_empty=True)
+        # 子代理 id 只在 action / outcome 上有意义（边界是会话级的）。
+        # 不限长度上限不行吗——不行，它要进通知文案与指纹，
+        # 一个几百字节的怪值会把通知撑变形。
+        if self.subagent_id:
+            _require_text("subagent_id", self.subagent_id, KIND_MAX,
+                          allow_empty=False)
+            if self.role not in (Role.ACTION, Role.OUTCOME):
+                raise ValueError(
+                    f"subagent_id 只有 action / outcome 有意义，"
+                    f"{self.role.value} 上不许填")
 
         # 字段归属：只有该用它的角色能填。这是"结构即约束"的一部分——
         # 一条 action 上挂个 ok=True 是适配器写错了，让它当场炸，
@@ -345,6 +364,7 @@ def signal_from_event(event: Any, *, self_inflicted: bool = False) -> Signal | N
             at=at,
             action_id=action_id,
             kind=_clip(tool),
+            subagent_id=_clip(getattr(event, "subagent_id", "")),
         )
 
     if role is Role.OUTCOME:
@@ -362,6 +382,7 @@ def signal_from_event(event: Any, *, self_inflicted: bool = False) -> Signal | N
             ok=not bool(is_error),
             kind=_outcome_kind(event),
             self_inflicted=bool(self_inflicted),
+            subagent_id=_clip(getattr(event, "subagent_id", "")),
         )
 
     # boundary：不带 action_id、不带 ok。它标记的是"这一轮交接了"，

@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from plugin.plugins.agent_deskmate.progress import (
@@ -1151,3 +1153,181 @@ def test_an_unknown_kind_still_counts_as_activity() -> None:
     assert "共 1 步" in out[0].detail
     # 但汇总里不该出现没有名字的项
     assert "次" not in out[0].detail
+
+
+# ── 子代理指名（2026-11-30 F 批） ────────────────────────────────────────
+#
+# 2026-11-29 真机截图反馈：「一个会话分支下延伸的子代理没有进行独立标注，
+# 当某个子代理出问题时，没办法让用户直观地知道」。
+#
+# 根因：子代理的记录在**另一个文件**里
+# （`<proj>/<session>/subagents/agent-<hex>.jsonl`），而那些行的
+# `sessionId` 与父会话 100% 相同 → 主会话与全部子代理落进同一个
+# `(agent, session)` 桶，「在兜圈子」只能说到会话一级。
+# 本机一个会话挂 26 个子代理时，那句话等于没说。
+#
+# 本轮**不加桶键那一维**（那要回答九个语义问题，见
+# `06-随手笔记/子代理无独立标注-2026-11-29.md`），只加可观测性：
+# 让通知能指名。
+
+def _loop(tracker: ProgressTracker, *, subagent: str = "",
+          steps: int = 3) -> list:
+    """同一个 kind 连失 `steps` 次，可选带上子代理 id。"""
+    out: list = []
+    for step in range(steps):
+        at = T0 + step
+        tracker.feed(_action(at=at, action_id=f"tu_{step}",
+                             subagent_id=subagent))
+        out.extend(tracker.feed(_fail(at=at, action_id=f"tu_{step}",
+                                      subagent_id=subagent)))
+    return out
+
+
+def test_the_loop_notice_names_the_subagent_that_is_looping() -> None:
+    """连失三次的那条「在兜圈子」要说出是哪个子代理。"""
+    tracker = ProgressTracker()
+    notices = _loop(tracker, subagent="a01877df2c4e9b31")
+    retry = [n for n in notices if n.fingerprint.startswith("retry|")]
+    assert retry, "没有升级出「在兜圈子」，这条用例没意义"
+    assert "子代理 a01877df" in retry[0].detail
+
+
+def test_no_subagent_means_no_clause() -> None:
+    """父会话自己在兜圈子时，不该硬安一个子代理名字。"""
+    tracker = ProgressTracker()
+    notices = _loop(tracker, subagent="")
+    retry = [n for n in notices if n.fingerprint.startswith("retry|")]
+    assert retry
+    assert "子代理" not in retry[0].detail
+
+
+def test_it_does_not_blame_a_subagent_that_barely_failed() -> None:
+    """只贡献了少数几次失败的子代理，不许被说成"主要是它"。
+
+    不设这道门槛的话，父会话自己连失三次、顺手带崩一个子代理一次，
+    通知会读成"就是那个子代理干的"——那是误导，比不说更糟。
+    """
+    tracker = ProgressTracker()
+    # 两次父会话自己的失败 + 一次子代理的失败 = 三次，够升级（门槛是 3）
+    tracker.feed(_action(at=T0, action_id="tu_0"))
+    tracker.feed(_fail(at=T0, action_id="tu_0"))
+    tracker.feed(_action(at=T0 + 1, action_id="tu_1"))
+    tracker.feed(_fail(at=T0 + 1, action_id="tu_1"))
+    tracker.feed(_action(at=T0 + 2, action_id="tu_2",
+                         subagent_id="aa11bb22"))
+    notices = tracker.feed(_fail(at=T0 + 2, action_id="tu_2",
+                                 subagent_id="aa11bb22"))
+    retry = [n for n in notices if n.fingerprint.startswith("retry|")]
+    assert retry, "三次失败没升级"
+    assert "子代理" not in retry[0].detail, (
+        "只失败了一次的子代理被指名了")
+
+
+def test_it_names_the_worst_of_several_subagents() -> None:
+    """并派好几个子代理时，指名连续失败最多的那个，不是第一个。"""
+    tracker = ProgressTracker()
+    for step, who in enumerate(["aa11bb22", "cc33dd44", "aa11bb22", "cc33dd44",
+                                "aa11bb22"]):
+        at = T0 + step
+        tracker.feed(_action(at=at, action_id=f"tu_{step}", subagent_id=who))
+        notices = tracker.feed(_fail(at=at, action_id=f"tu_{step}",
+                                     subagent_id=who))
+    retry = [n for n in notices if n.fingerprint.startswith("retry|")]
+    assert retry, "五次失败没升级"
+    assert "子代理 aa11bb22" in retry[0].detail
+    assert "cc33dd44" not in retry[0].detail
+
+
+def test_a_subagent_success_clears_its_own_streak_only() -> None:
+    """一个子代理恢复，不该把别的子代理的连续失败也清零。"""
+    tracker = ProgressTracker()
+    for step in range(3):
+        at = T0 + step
+        tracker.feed(_action(at=at, action_id=f"a_{step}",
+                             subagent_id="aa11bb22"))
+        tracker.feed(_fail(at=at, action_id=f"a_{step}",
+                           subagent_id="aa11bb22"))
+    # 另一个子代理失败一次
+    tracker.feed(_action(at=T0 + 3, action_id="b_0", subagent_id="cc33dd44"))
+    tracker.feed(_fail(at=T0 + 3, action_id="b_0", subagent_id="cc33dd44"))
+    # 第二个成功 → 只清它自己
+    tracker.feed(_action(at=T0 + 4, action_id="b_1", subagent_id="cc33dd44"))
+    tracker.feed(_sig(Role.OUTCOME, at=T0 + 4, action_id="b_1", ok=True,
+                      subagent_id="cc33dd44"))
+    state = tracker.state_of("some-agent", "s1")
+    assert state is not None
+    assert state.subagent_fail.get("cc33dd44") == 0
+    assert state.subagent_fail.get("aa11bb22") == 3, (
+        "一个子代理恢复把别的子代理的连续失败也清了")
+
+
+def test_the_parent_count_is_unchanged_by_the_new_dimension() -> None:
+    """**父会话口径一个字不改**：子代理的步数今天算进父会话，
+    用户看到的「共 M 步」不能因为加了这一维就变小。"""
+    plain = ProgressTracker()
+    for step in range(3):
+        at = T0 + step
+        plain.feed(_action(at=at, action_id=f"tu_{step}"))
+        plain.feed(_fail(at=at, action_id=f"tu_{step}"))
+    with_sub = ProgressTracker()
+    for step in range(3):
+        at = T0 + step
+        with_sub.feed(_action(at=at, action_id=f"tu_{step}",
+                              subagent_id="aa11bb22"))
+        with_sub.feed(_fail(at=at, action_id=f"tu_{step}",
+                            subagent_id="aa11bb22"))
+    left = plain.state_of("some-agent", "s1")
+    right = with_sub.state_of("some-agent", "s1")
+    assert left is not None and right is not None
+    assert right.actions == left.actions
+    assert right.fail_streak == left.fail_streak
+    assert right.rounds == left.rounds
+
+
+def test_a_subagent_id_on_a_boundary_is_rejected() -> None:
+    """边界是会话级的，挂个子代理 id 上去会让人以为那一轮是它自己的。"""
+    with pytest.raises(ValueError):
+        _sig(Role.BOUNDARY, at=T0, subagent_id="aa11bb22")
+
+
+def test_the_transcript_agent_id_reaches_the_signal() -> None:
+    """端到端：转录里的顶层 `agentId` 一路透传到 Signal。
+
+    这是整条链的起点——解析器原来把这个字段扔了
+    （`events.py` 的 `common` 只取 sessionId / isSidechain / …）。
+    """
+    from plugin.plugins.agent_deskmate.events import parse_transcript_line
+    from plugin.plugins.agent_deskmate.progress import signal_from_event
+
+    line = json.dumps({
+        "type": "assistant", "sessionId": "sess-1", "isSidechain": True,
+        "agentId": "a01877df2c4e9b31", "cwd": WD,
+        "timestamp": "2026-11-30T04:30:40.344Z",
+        "message": {"role": "assistant", "stop_reason": "tool_use",
+                    "content": [{"type": "tool_use", "id": "tu_1",
+                                 "name": "Bash",
+                                 "input": {"command": "ls"}}]},
+    }, ensure_ascii=False)
+    events = parse_transcript_line(line)
+    assert events, "一条事件都没解析出来"
+    assert all(e.subagent_id == "a01877df2c4e9b31" for e in events)
+    signals = [s for s in (signal_from_event(e) for e in events) if s]
+    assert signals, "一个信号都没建出来"
+    assert all(s.subagent_id == "a01877df2c4e9b31" for s in signals)
+
+
+def test_a_main_transcript_line_has_no_subagent_id() -> None:
+    """主转录没有 `agentId`（本机实测 79626 行 0 次）→ 空串，不是 None。"""
+    from plugin.plugins.agent_deskmate.events import parse_transcript_line
+
+    line = json.dumps({
+        "type": "assistant", "sessionId": "sess-1",
+        "cwd": WD, "timestamp": "2026-11-30T04:30:40.344Z",
+        "message": {"role": "assistant", "stop_reason": "tool_use",
+                    "content": [{"type": "tool_use", "id": "tu_1",
+                                 "name": "Bash",
+                                 "input": {"command": "ls"}}]},
+    }, ensure_ascii=False)
+    events = parse_transcript_line(line)
+    assert events
+    assert all(e.subagent_id == "" for e in events)
