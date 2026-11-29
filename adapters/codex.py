@@ -42,6 +42,18 @@ CC 那条路是填的（读 `tool_input.command`），所以两边能力不对�
 
 **这是有意的第一步**：先拿到"谁在跑、跑完了没有、有没有失败"，
 命令内容那条要单独拍板（codex 的 `arguments` 是任意工具的入参，不只是 shell）。
+
+## 升级 Codex 会静默失效的那条路（2026-11-29 补）
+
+上游 ``migrate-rollouts`` 之后 rollout 不再是单文件 jsonl，而是
+``*.jsonl.zst`` 压缩分片 + SQLite 投影（上游 main
+``thread-store/src/local/rollout_migration.rs:1334-1390``）。
+CPython 到 3.13 没有 zstd（3.14 才有 ``compression.zstd``），本插件零依赖，
+所以**不引压缩库**。代价是升级之后这一路读不到新会话——而"读不到"的默认
+表现是零事件，用户只会觉得"同桌猫最近不说话了"。
+
+所以适配器显式认这种文件、并给一句 ``unreadable_note``（数量变化时上报一次，
+不每轮刷）。要真读到，得单独一轮：引 ``zstandard`` 或让插件走 app-server。
 """
 
 from __future__ import annotations
@@ -68,6 +80,18 @@ DEFAULT_SESSIONS_DIR = "~/.codex/sessions"
 #: 不是监控墙；真有人同时开几十个会话，他需要的是另一个工具。
 MAX_FILES = 20
 
+#: **迁移后的新格式后缀**（2026-11-29 联网侦查，上游 main 已核实：
+#: ``thread-store/src/local/rollout_migration.rs:1334-1390`` 的
+#: ``.jsonl.zst`` 分支）。``migrate-rollouts`` 之后 rollout 不再是单文件
+#: jsonl，而是 zstd 压缩分片 + 一份 SQLite 投影。
+#:
+#: **我们读不了它，而且不许静默**：CPython 到 3.13 都没有 zstd（3.14 才加
+#: ``compression.zstd``），本插件零依赖，所以不为它引一个压缩库。
+#: 但"升级 Codex 之后三角色播报全部静默失效"是这个适配器唯一一条
+#: 会自己坏掉的路——所以这里显式认它、显式报出来，
+#: 见 ``CodexAdapter.unreadable_note``。
+COMPRESSED_SUFFIX = ".jsonl.zst"
+
 #: 哪些 ``item.type`` 算一次工具执行的结果。其余（Reasoning / AgentMessage /
 #: UserMessage）是对话内容，不是动作，读了也没有 role 可落。
 _OUTCOME_ITEM_TYPES = frozenset({"CommandExecution", "FileChange"})
@@ -79,11 +103,28 @@ _OUTER_TYPES = frozenset({
 
 
 def iter_rollout_files(sessions_dir: Any) -> list[Path]:
-    """列出所有 rollout 文件，按修改时间从新到旧。"""
+    """列出所有 rollout 文件，按修改时间从新到旧。
+
+    **只收 ``.jsonl``**：``.jsonl.zst``（迁移后的新格式）由
+    ``iter_compressed_rollout_files`` 单独报，不进这个列表——
+    混在一起的话 ``read_new_rollout_events`` 会按 jsonl 逐行解压缩字节，
+    每一行都解析失败，结果是"零事件"而不是"读不了"，那正是要避免的静默。
+    """
     root = Path(str(sessions_dir or "").replace("~", str(Path.home())))
     if not root.is_dir():
         return []
     files = [p for p in root.rglob("rollout-*.jsonl") if p.is_file()]
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return files
+
+
+def iter_compressed_rollout_files(sessions_dir: Any) -> list[Path]:
+    """迁移后的新格式（``rollout-*.jsonl.zst``）。读不了，但要看得见。"""
+    root = Path(str(sessions_dir or "").replace("~", str(Path.home())))
+    if not root.is_dir():
+        return []
+    files = [p for p in root.rglob(f"rollout-*{COMPRESSED_SUFFIX}")
+             if p.is_file()]
     files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     return files
 
@@ -331,9 +372,28 @@ class CodexAdapter:
         self._initialized: set[str] = set()
         self._cwd = CwdCache()
         self._logger = logger
+        #: 见过的新格式文件数（``.jsonl.zst``）。只增不减，用来让
+        #: ``unreadable_note`` 报一次实话——见那边的说明。
+        self._compressed_seen = 0
 
     def available(self) -> bool:
         return self.sessions_dir.is_dir()
+
+    def unreadable_note(self) -> str:
+        """有新格式 rollout 却读不了时，一句能往外显示的话。
+
+        **为什么必须有一句**：``migrate-rollouts`` 之后 rollout 变成
+        ``.jsonl.zst`` 压缩分片，本插件零依赖、读不了。而"读不了"的
+        默认表现是**零事件**——三角色播报全部静默失效，用户只会觉得
+        "同桌猫最近不说话了"，没有任何东西告诉他为什么。
+
+        面板 / 诊断拿这句显示；插件自己的日志也走它。
+        """
+        if self._compressed_seen <= 0:
+            return ""
+        return (f"Codex 的会话记录已升级成压缩格式（.jsonl.zst，"
+                f"{self._compressed_seen} 个文件），本插件读不了它；"
+                "这一路暂时看不到 Codex 的动作。")
 
     def poll(self, max_files: int = MAX_FILES) -> list[UnifiedEvent]:
         events: list[UnifiedEvent] = []
@@ -357,15 +417,31 @@ class CodexAdapter:
                     self._logger.warning(
                         "rollout 文件读取失败（{}），已跳过：{}",
                         type(exc).__name__, exc)
+        self._note_compressed()
         return self._cwd.fill(events)
+
+    def _note_compressed(self) -> None:
+        """看见新格式就报。**只在数量变化时报**——每 3 秒刷一条同样的
+        warning 会把删除记录冲出日志（B4 那条限频的理由，同一件事）。"""
+        try:
+            found = len(iter_compressed_rollout_files(self.sessions_dir))
+        except OSError:
+            return
+        if found <= self._compressed_seen:
+            return
+        self._compressed_seen = found
+        if self._logger is not None:
+            self._logger.warning("%s", self.unreadable_note())
 
 
 # 兼容旧导入名（CC 适配器那边叫 AGENT_CLAUDE_CODE，这边给个对称的）
 __all__ = [
     "AGENT_CODEX",
+    "COMPRESSED_SUFFIX",
     "CodexAdapter",
     "CwdCache",
     "DEFAULT_SESSIONS_DIR",
+    "iter_compressed_rollout_files",
     "iter_rollout_files",
     "read_new_rollout_events",
 ]

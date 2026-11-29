@@ -1699,6 +1699,12 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # D 批：Codex rollout。第三源，同样单独兜——它炸了不该让删除播报消失。
         if self._codex_adapter is not None:
             events.extend(self._poll_source("Codex", self._codex_adapter))
+            # 升级 Codex 之后 rollout 变 .jsonl.zst，本插件读不了。那种
+            # "读不了"的默认表现是零事件——用户只觉得同桌猫不说话了。
+            # 所以把这句话写进源状态，面板与诊断都看得见。
+            note = self._codex_adapter.unreadable_note()
+            if note:
+                self._source_state["codex_rollout"] = "format_unreadable"
 
         # C 批 §三：状态机的**状态推进先跑完**（喂事件 + tick 都是纯函数、
         # 不碰宿主），推送才和规则层合流进 jobs、共用一个条数上限。
@@ -2739,6 +2745,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
             conclusion=advice.get("conclusion", ""),
             advice_state=advice.get("state", ADVICE_STATE_FALLBACK),
             session_id=pending.request.session_id,
+            # E 批：卡片上「谁请求执行」「到期后由谁接手」按来源写。
+            # 接 Codex 的 hooks 之后同一张卡会替 Codex 出现，那时还写着
+            # Claude Code 就是错归因。
+            agent=pending.request.agent,
             timeout_seconds=self._approval.timeout_seconds,
             verbosity=_verbosity_of(getattr(self, "_last_config", {}) or {}),
             # B7：执行者与上游从主卡搬进「这是什么」。

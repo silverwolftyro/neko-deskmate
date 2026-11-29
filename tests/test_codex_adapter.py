@@ -29,6 +29,7 @@ from plugin.plugins.agent_deskmate.adapters.codex import (
     CodexAdapter,
     CwdCache,
     _events_of,
+    iter_compressed_rollout_files,
     iter_rollout_files,
     read_new_rollout_events,
 )
@@ -276,3 +277,53 @@ def test_an_empty_file_at_startup_is_not_permanently_skipped(
 def test_a_missing_dir_yields_nothing(tmp_path: Path) -> None:
     assert iter_rollout_files(tmp_path / "nope") == []
     assert CodexAdapter(tmp_path / "nope").poll() == []
+
+
+# ── 5. 迁移后的新格式（.jsonl.zst）：读不了，但不许静默 ──────────────────
+
+def test_compressed_rollouts_are_not_read_as_jsonl(tmp_path: Path) -> None:
+    """``.jsonl.zst`` 不进 jsonl 列表——混在一起的话每一行都解析失败，
+    表现是"零事件"而不是"读不了"，那正是要避免的静默失效。"""
+    (tmp_path / "rollout-a.jsonl.zst").write_bytes(b"\x28\xb5\x2f\xfd garbage")
+    _write_rollout(tmp_path / "rollout-b.jsonl", [_session_meta()])
+    assert [p.name for p in iter_rollout_files(tmp_path)] == ["rollout-b.jsonl"]
+    assert len(iter_compressed_rollout_files(tmp_path)) == 1
+
+
+def test_compressed_rollouts_produce_a_note_not_silence(tmp_path: Path) -> None:
+    """升级 Codex 之后三角色播报会全部失效——必须有一句话说明为什么。
+
+    2026-11-29 联网侦查：``migrate-rollouts`` 之后 rollout 变成
+    zstd 压缩分片（上游 main ``rollout_migration.rs:1334-1390``），
+    而 CPython 到 3.13 没有 zstd、本插件零依赖，所以读不了。
+    静默的代价是用户只觉得"同桌猫最近不说话了"。
+    """
+    adapter = CodexAdapter(tmp_path)
+    assert adapter.unreadable_note() == ""
+    adapter.poll()
+    assert adapter.unreadable_note() == "", "还没有新格式文件，不该乱说话"
+
+    (tmp_path / "rollout-new.jsonl.zst").write_bytes(b"\x28\xb5\x2f\xfd x")
+    adapter.poll()
+    note = adapter.unreadable_note()
+    assert ".jsonl.zst" in note
+    assert "读不了" in note
+
+
+def test_the_compressed_note_is_not_repeated_every_poll(tmp_path: Path) -> None:
+    """同一批文件不该每 3 秒刷一条 warning——那会把删除记录冲出日志（B4）。"""
+
+    class ListLogger:
+        def __init__(self) -> None:
+            self.warnings: list[str] = []
+
+        def warning(self, message: str, *args: object) -> None:
+            self.warnings.append(str(message).format(*args) if args
+                                 else str(message))
+
+    logger = ListLogger()
+    (tmp_path / "rollout-new.jsonl.zst").write_bytes(b"\x28\xb5\x2f\xfd x")
+    adapter = CodexAdapter(tmp_path, logger=logger)
+    for _ in range(5):
+        adapter.poll()
+    assert len(logger.warnings) == 1, f"限频没生效，刷了 {len(logger.warnings)} 条"

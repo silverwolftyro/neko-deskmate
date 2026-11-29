@@ -82,12 +82,13 @@ from typing import Any
 
 from pydantic import BaseModel, Field, ValidationError
 
+from .adapters.codex import AGENT_CODEX
+from .allowrules import SCOPE_ALWAYS, SCOPE_SESSION, AllowRules, rule_key
+from .auto_review import REVIEW_MAX_COMMAND_CHARS
+
 # redact 只有一份，在 broadcast 里（A 批 A4：三条出口共用一套形状）。
 # 审批自己不再长第二套——两套脱敏规则等于没有规则。
 from .broadcast import redact
-from .allowrules import (SCOPE_ALWAYS, SCOPE_SESSION, AllowRules,
-                         rule_key)
-from .auto_review import REVIEW_MAX_COMMAND_CHARS
 from .commands import (
     ACTION_CLASS_IRREVERSIBLE,
     COMMAND_DISPLAY_MAX,
@@ -104,8 +105,8 @@ from .commands import (
     command_length,
     conclusion_for,
     delete_targets,
-    discard_facts,
     destroys_irreversible_state,
+    discard_facts,
     fact_line,
     has_unreadable_code,
     path_is_under,
@@ -114,8 +115,30 @@ from .commands import (
     translate,
     translate_segments,
 )
+from .events import AGENT_CLAUDE_CODE
 from .rules import delete_tier, l2_readonly_allowed, match_delete
 from .warncount import WarningCounter
+
+# ── 来源 Agent 的显示名（2026-11-29 E 批）────────────────────────────────
+# 卡片原来写死「Claude Code 请求执行」。接 Codex 的 hooks 之后
+# （``codex_hook_relay.py``），同一个 ``/hook/permission`` 会收到别家 Agent
+# 的请求——那时卡片还写着 Claude Code，就是**错的归因**：用户会以为
+# 自己批准的是 Claude Code 的那一步。
+#
+# **认不出来的原样显示 id**：那个 id 确实在跑，印出来是事实；
+# 编一个好看的名字才是猜。而猜错主语比印一串 id 危险得多
+# （用户按"这是 Claude Code"去判断要不要放行）。
+AGENT_DISPLAY_NAMES = {
+    AGENT_CLAUDE_CODE: "Claude Code",
+    AGENT_CODEX: "Codex",
+}
+
+
+def agent_display(agent: str) -> str:
+    """agent id → 卡片上显示的名字。空值给「未知 Agent」而不是空串。"""
+    text = str(agent or "").strip()
+    return AGENT_DISPLAY_NAMES.get(text) or text or "未知 Agent"
+
 
 # 决策取值。只有用户点按钮、或 L2 在用户显式授权下自动放行，才能产生这两个值。
 APPROVE_ALLOW = "allow"
@@ -829,6 +852,28 @@ def _clip(text: str, limit: int = 120) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def _field_text(value: Any) -> str:
+    """tool_input 里那个字段的**可读原文**。
+
+    Codex 的 ``shell`` 工具入参是 **argv 数组**（``{"command": ["rm","-f","x"]}``），
+    不是字符串——上游 ``ShellToolCallParams.command: Vec<String>``。
+    2026-11-29 E 批实测：不认数组的后果不是"显示难看"，而是
+    ``_primary_key`` 直接跳过这个字段 → 摘要只剩工具名、**全文是空串**
+    → 规则层看不到命令 → codex 的删除压根不进删除类、不弹卡。
+
+    所以数组按空格拼起来（argv 的常规表示），其余按 ``str()``。
+    **只拼一层**：嵌套数组说明形状又变了，那时宁可按空处理——
+    硬拼一个看不懂的东西上去，比没有更危险（用户会拿它做判断）。
+    """
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (list, tuple)):
+        parts = [str(item).strip() for item in value
+                 if isinstance(item, (str, int, float)) and str(item).strip()]
+        return " ".join(parts).strip()
+    return str(value or "").strip()
+
+
 def _tool_summary(tool_name: str, tool_input: Any) -> str:
     """从 tool_input 里取一句人能看懂的话。
 
@@ -838,7 +883,7 @@ def _tool_summary(tool_name: str, tool_input: Any) -> str:
     key = _primary_key(tool_input)
     if key is None:
         return tool_name or "未知工具"
-    return f"{tool_name}: {_clip(tool_input[key])}"
+    return f"{tool_name}: {_clip(_field_text(tool_input[key]))}"
 
 
 def _primary_key(tool_input: Any) -> str | None:
@@ -847,13 +892,15 @@ def _primary_key(tool_input: Any) -> str | None:
     ``_tool_summary`` 与 ``_full_command`` **共用这一个顺序表**：
     两份各自维护一份的话，摘要显示 A 字段、全文取 B 字段，
     卡片上就会出现"看得见的不完整、完整的不对应"。
+
+    **字符串与数组都算**（2026-11-29 E 批）：Codex 的 ``command`` 是 argv
+    数组，只认字符串会把它整条跳过。
     """
     if not isinstance(tool_input, dict):
         return None
     for key in ("command", "file_path", "path", "pattern", "query", "url",
                 "prompt", "description"):
-        value = tool_input.get(key)
-        if isinstance(value, str) and value.strip():
+        if _field_text(tool_input.get(key)):
             return key
     return None
 
@@ -867,8 +914,7 @@ def _full_command(tool_name: str, tool_input: Any) -> str:
     key = _primary_key(tool_input)
     if key is None:
         return ""
-    value = tool_input[key]
-    return str(value).strip()
+    return _field_text(tool_input[key])
 
 
 def build_request(payload: Any) -> ApprovalRequest:
@@ -878,6 +924,12 @@ def build_request(payload: Any) -> ApprovalRequest:
     那时键变成 ``("", request_id)``，照样能工作——只是定位信息少一截。
     ``upstream`` 由中继爬进程树填，**不是 hook 原生字段**；直接打
     ``/hook/permission`` 的请求没有它，那时显示「上游未知」而不是猜一个。
+
+    ``agent`` 由**中继**填（``AGENT_FIELD``，带前缀的理由同
+    ``UPSTREAM_FIELD``：请求体本身是别家的，不带前缀就会跟它的字段撞名）。
+    2026-11-29 E 批：接 Codex 的 hooks 之后，同一个端点会收到 Codex 的
+    请求，而卡片、播报主语、``ProgressTracker`` 的 (agent, session) 桶
+    全按它归因。缺省仍是 ``claude-code``——CC 那条路一个字节都没变。
     """
     data = payload if isinstance(payload, dict) else {}
     tool_name = str(data.get("tool_name") or "")
@@ -894,8 +946,34 @@ def build_request(payload: Any) -> ApprovalRequest:
         # 不再有人从截断的 summary 里反推命令。
         full_command=_full_command(tool_name, tool_input),
         working_directory=(str(data["cwd"]) if data.get("cwd") else None),
+        agent=_agent_of(data.get(AGENT_FIELD)),
         upstream=_clean_upstream(data.get(UPSTREAM_FIELD)),
     )
+
+
+#: 中继写进请求体的来源字段名。**刻意带前缀**——同 ``UPSTREAM_FIELD``：
+#: 请求体是 Claude Code / Codex 的，将来它加一个叫 ``agent`` 的字段，
+#: 不带前缀的我们就会把它的值当成归因显示给用户。
+AGENT_FIELD = "deskmate_agent"
+
+#: 合法的 agent id。**只认形状，不认名单**：认不出显示名时 ``agent_display``
+#: 原样印 id（那是事实），所以这里不必维护一张"哪些 Agent 存在"的表——
+#: 那张表一定会过期，而过期的后果是把新 Agent 静默归成 claude-code。
+#:
+#: **首字符必须是字母**：纯数字（``"7"``）也是"形状合法"的，但没有任何
+#: Agent 叫那个名字——那种值只会来自串了线的请求或别人的字段，
+#: 而它是一个**归因**，印在用户做判断的那张卡上。
+_AGENT_ID_RE = re.compile(r"^[a-z][a-z0-9._-]{0,31}$")
+
+
+def _agent_of(raw: Any) -> str:
+    """请求体里的来源字段 → agent id。形状不对就按 claude-code。
+
+    **不猜、不补**：空的、超长的、带空格的都退回默认值。归因是给用户做
+    判断用的依据之一，编一个比没有更危险。
+    """
+    text = str(raw or "").strip()
+    return text if _AGENT_ID_RE.match(text) else AGENT_CLAUDE_CODE
 
 
 def _clean_upstream(raw: Any) -> list[dict[str, str]]:
@@ -967,7 +1045,8 @@ def hook_response(behavior: str, *, message: str = "") -> dict:
     }
 
 
-def no_decision_response(*, reason: str, timeout_seconds: float) -> dict:
+def no_decision_response(*, reason: str, timeout_seconds: float,
+                         agent: str = AGENT_CLAUDE_CODE) -> dict:
     """到期时的响应体：**不含任何 decision**。
 
     配 503 一起用。宿主看到"插件没给决定"就按它自己的流程办
@@ -979,7 +1058,12 @@ def no_decision_response(*, reason: str, timeout_seconds: float) -> dict:
     "hook 服务挂了"，反过来建议用户去查端口——用户白担心一场。所以补一句
     人话说明"这是在等你，不是它坏了"。刻意不出现端口号、地址、
     ``onFailure`` 这类内部词：那是给我们排查用的，写进给 CC 看的话里只会添乱。
+
+    ``agent`` 只影响那句话里点谁的名。中继把 503 翻成空对象、**不转交这段
+    文案**，所以它只出现在直接打 ``/hook/permission`` 的集成方与我们的日志里；
+    仍然按来源写对，是因为那句话一旦被人看见，写错宿主名就是错归因。
     """
+    who = agent_display(agent)
     return {
         "ok": False,
         "submitted": False,
@@ -988,7 +1072,7 @@ def no_decision_response(*, reason: str, timeout_seconds: float) -> dict:
             f"同桌猫：{timeout_seconds:g} 秒内无人决定。"
             "宿主已自行处理本次调用，本插件未做判断。"
             "（这不是故障——同桌猫一直在等你做决定，没有代替你作答；"
-            "超时后由 Claude Code 自己接手这次权限请求。）"
+            f"超时后由 {who} 自己接手这次权限请求。）"
         ),
     }
 
@@ -1625,7 +1709,8 @@ def explain_request(*, tool_name: str, tool_summary: str,
                     verbosity: str = DEFAULT_VERBOSITY,
                     subject: str = "", upstream: Any = (),
                     conclusion: str = "",
-                    advice_state: str = ADVICE_STATE_FALLBACK) -> dict[str, str]:
+                    advice_state: str = ADVICE_STATE_FALLBACK,
+                    agent: str = AGENT_CLAUDE_CODE) -> dict[str, str]:
     """「这是什么」按钮的落点：解释，只说事实，不猜意图。
 
     主卡的正文只有四行（规格 P3），所以**会话 id、工作目录、超时说明、
@@ -1637,6 +1722,10 @@ def explain_request(*, tool_name: str, tool_summary: str,
     **全文人话，不出现内部词**（2026-11-22 真机反馈：解释卡上出现过
     ``L0`` / ``critical`` / ``L2`` / ``onFailure``——那是 C5 同类缺陷，
     用户不知道那是什么）。风险档只用来分支措辞，**不把档位名印出来**。
+
+    ``agent`` 决定卡片上那句「谁请求执行」。2026-11-29 E 批：接 Codex 的
+    hooks 之后同一张卡会替 Codex 出现，那时还写着 Claude Code 就是错归因
+    ——用户按"这是 Claude Code 的那一步"去判断要不要放行。
     """
     # ``command`` 与 ``full_command`` 在真实调用方（``__init__.approval_explain``）
     # 里是同一个值。但**只传一个是完全合理的**——而 tail 与三句人话都吃
@@ -1645,6 +1734,7 @@ def explain_request(*, tool_name: str, tool_summary: str,
     # 所以这儿合一：有一个就用它。``full_command`` 的定位是"给显示的那份"，
     # 拿它当事实来源不比拿 command 差。
     command = command or full_command
+    who = agent_display(agent)
 
     if rule == "delete":
         # 2026-11-24 真机验收 §5.1/§5.2：原文「这是一次删除文件的操作，属于高风险。」
@@ -1666,7 +1756,7 @@ def explain_request(*, tool_name: str, tool_summary: str,
     else:
         verdict = "本地规则没有命中，按低风险处理。"
         extra = ("即使风险低，只要没开自动决定，插件仍然只转发、不代判；"
-                 "你一直不决定的话，到期后由 Claude Code 自己接手。")
+                 f"你一直不决定的话，到期后由 {who} 自己接手。")
 
     # 主卡上原来那段"允许后…/拒绝则…/约 N 分钟后…"整块搬到这里
     # （规格 Q2：卡片上不重复免责说明）。**到期不等于拒绝**——
@@ -1677,9 +1767,9 @@ def explain_request(*, tool_name: str, tool_summary: str,
     # 同会话随后仍能执行别的命令；到期：目标文件未被执行），可以写死。
     # 无头会话那条也实测过：没有确认框，等价于不执行。
     timeout_line = (
-        f"允许后 Claude Code 继续执行；拒绝则中止这次调用"
+        f"允许后 {who} 继续执行；拒绝则中止这次调用"
         f"（不会掐掉整个回合）。{_minutes(timeout_seconds)}后仍无人决定，"
-        "这条视为未决定，会交还给 Claude Code 原本的确认流程——插件不代你判断，"
+        f"这条视为未决定，会交还给 {who} 原本的确认流程——插件不代你判断，"
         "也不把「一直没点」记成拒绝。无头会话（-p）不会弹确认框，"
         "那种情况下等于不执行。")
 
@@ -1693,7 +1783,7 @@ def explain_request(*, tool_name: str, tool_summary: str,
         # ``tool_summary`` 本身已经是「Bash: rm -rf build/」这种形状，
         # 再把 tool_name 拼一遍就是「请求执行 Bash：Bash: rm -rf build/」——
         # 工具名出现两次，看着像插件复读。所以摘要已经有前缀就不重复。
-        "what": (f"Claude Code 请求执行 "
+        "what": (f"{who} 请求执行 "
                  f"{tool_summary or tool_name or '某个工具'}"),
         "verdict": verdict,
         "extra": extra,
@@ -3189,7 +3279,13 @@ class _HookHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            self.gateway.submit(payload, respond=self._deliver)
+            # 来源先在这儿取一次、绑进回调：``submit`` 的回调只收结果，
+            # 而 503 那段文案要点谁的名（E 批）。用默认参数而不是闭包变量——
+            # 这个 handler 每个请求一个线程，闭包变量会互相串。
+            agent = _agent_of(payload.get(AGENT_FIELD)
+                              if isinstance(payload, dict) else None)
+            self.gateway.submit(
+                payload, respond=lambda result, _a=agent: self._deliver(result, _a))
         except Exception as exc:  # noqa: BLE001  handler 崩了会带走整个服务
             self.gateway._logger.warning(  # noqa: SLF001  同类，允许
                 "审批处理异常（{}）：{}", type(exc).__name__, exc,
@@ -3197,12 +3293,13 @@ class _HookHandler(BaseHTTPRequestHandler):
             self._respond(500, {"ok": False, "reason": "internal_error"})
             return
 
-    def _deliver(self, result: dict | None) -> None:
+    def _deliver(self, result: dict | None, agent: str = "") -> None:
         """把回填结果写回连接。``None`` = 插件没有决定 → 503 + 无 decision。"""
         if result is None:
             self._respond(503, no_decision_response(
                 reason="no_decision",
                 timeout_seconds=self.gateway.timeout_seconds,
+                agent=agent,
             ))
             return
         self._respond(200, result)
