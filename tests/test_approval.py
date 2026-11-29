@@ -50,18 +50,24 @@ from plugin.plugins.agent_deskmate.approval import (
     DECIDED_BY_EXPIRED,
     DECIDED_BY_HOST_TIMEOUT,
     DECIDED_BY_USER,
+    DEFAULT_ACTION_CLASS,
+    DEFAULT_RISK_SEVERITY,
     ENTRY_AUTHORIZE,
     ENTRY_DECIDE,
     ENTRY_EXPLAIN,
     HOOK_PATH,
+    TIER_EXTREME,
+    TIER_UNKNOWN,
     WARNING_BANNER,
     ApprovalGateway,
     ApprovalRequest,
     AuthorizationRecord,
     PendingApproval,
+    _command_of,
     advice_state,
     advice_text,
     assess_risk,
+    assess_tier,
     auto_decide_gate,
     build_authorize_actions,
     build_authorize_html,
@@ -310,6 +316,86 @@ def test_assess_risk_marks_delete_as_critical() -> None:
     assert rule == "delete"
     # 类别才是门控认的那一维；规则名会随规则库变，类别不会（规格 §16.3 C3）
     assert action_class == ACTION_CLASS_IRREVERSIBLE
+
+
+# ── Codex 的 argv 数组：真机探针抓到的静默放行 ──────────────────────────
+#
+# 2026-11-29 夜，真机探针实录（audit.jsonl 第 99 行）：
+#
+#     rule="-"  severity="notice"  action_class="recoverable"
+#     decided_by="ai"  decision="allow"
+#     reason="目标文件不存在，删除操作无实际效果，不破坏任何对象"
+#
+# 一条 `rm -f D:\deskmate-probe\throwaway.txt` 被**模型**放行了，
+# L0 规则层压根没参与。根因两处，都在下面钉着。
+
+def test_an_argv_command_is_classified_like_a_string_command() -> None:
+    """第一处漏：``_command_of`` 只认字符串。
+
+    Codex 的 shell 工具入参是 ``{"command": ["rm","-f","x"]}``（argv 数组），
+    老实现 ``isinstance(raw, str)`` 直接返回空串。
+    """
+    assert _command_of({"command": ["rm", "-rf", "D:/other/x"]}) == \
+        "rm -rf D:/other/x"
+    # 字符串那条路一个字节都没变
+    assert _command_of({"command": "rm -rf D:/other/x"}) == "rm -rf D:/other/x"
+    # 没有 command 键、或形状不对 → 空串（不猜）
+    assert _command_of({"file_path": "x"}) == ""
+    assert _command_of({"command": ["ok", ["嵌套", "数组"]]}) == "ok"
+    assert _command_of(None) == ""
+
+
+def test_a_codex_shell_request_is_classified_as_a_delete() -> None:
+    """第二处漏：门是 ``tool_name == "Bash"``，不是命令在不在。
+
+    Codex 的 shell 工具叫 ``shell``（上游 ``HookToolName``，本机 0.162.1），
+    于是整条请求退回 notice / 无规则 / recoverable。**而 notice 正是
+    ``auto_decide`` 授权下会被自动放行的那一档**——用户以为自己给
+    codex 装了审批，实际上 `rm -rf /` 一张卡都不弹。
+    """
+    for tool_name in ("shell", "Shell", "Bash", "execute", ""):
+        severity, rule, action_class = assess_risk(
+            tool_name, {"command": ["rm", "-rf", "D:/other/x"]},
+            r"D:\workspace\proj")
+        assert severity == "critical", f"{tool_name!r} 没被判成 critical"
+        assert rule == "delete", f"{tool_name!r} 没命中删除规则"
+        assert action_class == ACTION_CLASS_IRREVERSIBLE
+        assert assess_tier(tool_name, {"command": ["rm", "-rf", "D:/other/x"]},
+                           r"D:\workspace\proj") == TIER_EXTREME
+
+
+def test_a_tool_without_a_command_still_falls_back_to_default() -> None:
+    """Claude Code 侧一个字节都没变：Read / Write / Edit / Grep 入参里
+    没有 ``command`` 键，照旧走 DEFAULT，不该被新门放过。"""
+    for tool_name, payload in (
+            ("Read", {"file_path": "D:/x.txt"}),
+            ("Write", {"file_path": "D:/x.txt", "content": "hi"}),
+            ("Edit", {"file_path": "D:/x.txt", "old_string": "a",
+                      "new_string": "b"}),
+            ("Grep", {"pattern": "rm -rf", "path": "D:/x"}),
+            ("Bash", {}),                       # 有工具名但没有命令
+            ("Bash", {"command": "   "}),
+    ):
+        assert assess_risk(tool_name, payload, r"D:\workspace") == (
+            DEFAULT_RISK_SEVERITY, "", DEFAULT_ACTION_CLASS), tool_name
+
+
+def test_the_two_views_never_disagree() -> None:
+    """严重度与档位同一个门：门不一致会出现"critical 而档位 unknown"，
+    而警示计数与闸门各信一边。"""
+    payloads = [
+        {"command": ["rm", "-rf", "D:/other/x"]},
+        {"command": "rm -rf D:/other/x"},
+        {"file_path": "D:/x.txt"},
+    ]
+    for payload in payloads:
+        severity, rule, action_class = assess_risk("shell", payload,
+                                                   r"D:\workspace\proj")
+        tier = assess_tier("shell", payload, r"D:\workspace\proj")
+        if severity == "critical":
+            assert tier == TIER_EXTREME, f"{payload} 严重度与档位不一致"
+        else:
+            assert tier == TIER_UNKNOWN, f"{payload} 非 critical 却给了档位 {tier}"
 
 
 def test_assess_risk_without_cwd_is_scope_unknown_not_critical() -> None:

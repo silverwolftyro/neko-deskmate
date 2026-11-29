@@ -268,12 +268,27 @@ RULE_UNCLEAR = "unclear"      # 归一化之后仍看不懂这条命令
 
 
 def _command_of(tool_input: Any) -> str:
-    """从 tool_input 里取命令原文。只认 ``command`` 一个键——不猜。"""
-    if isinstance(tool_input, dict):
-        raw = tool_input.get("command")
-        if isinstance(raw, str):
-            return raw
-    return ""
+    """从 tool_input 里取命令原文。只认 ``command`` 一个键——不猜。
+
+    **字符串与 argv 数组都认**（2026-11-29 E 批，真机探针抓到的）：
+
+    Claude Code 的 ``Bash`` 工具入参是 ``{"command": "rm -rf build/"}``（字符串），
+    而 Codex 的 shell 类工具是 ``{"command": ["rm","-rf","build/"]}``（argv 数组，
+    上游 ``ShellToolCallParams.command: Vec<String>``）。
+
+    老实现只认字符串，于是 Codex 过来的每一条命令这里都返回空串 →
+    ``assess_risk`` 的 ``if tool_name == "Bash" and command`` 整个为假 →
+    落到 ``DEFAULT_RISK_SEVERITY``（notice）/ 无规则 / ``recoverable``。
+    **后果不是"分类粗了一点"**：用户授权过 ``auto_decide`` 时，
+    ``rm -rf /`` 会被静默放行、一张卡都不弹。真机探针实录：
+    ``rule="-" severity="notice" decided_by="ai"``。
+
+    复用 ``_field_text``（``build_request`` 那边拼 ``tool_summary`` 用的就是它），
+    不在这儿写第二套拼接——两套判据各自错得一样，正是本项目明令禁止的那件事。
+    """
+    if not isinstance(tool_input, dict):
+        return ""
+    return _field_text(tool_input.get("command"))
 
 
 def _class_for_tier(tier: str) -> str:
@@ -352,9 +367,22 @@ def assess_risk(tool_name: str, tool_input: Any,
     不需要有人记得改门控（规格 §16.3 C3）。
 
     刻意不看 ``tool_input`` 里除命令以外的字段：猜动作是归因错的高发区。
+
+    **门是 ``command`` 在不在，不是工具名**（2026-11-29 E 批）：
+
+    老写法 ``if tool_name == "Bash" and command`` 有两处会漏。
+    ① ``_command_of`` 只认字符串时，Codex 的 argv 数组让它整个为假；
+    ② 就算①修好了，工具名那半句仍是第二处漏——上游把 shell 类工具的
+    hook 名从 ``Bash`` 改成别的（或我们接第三家 Agent）时，
+    这里会**静默**退回 notice，而 notice 在 ``auto_decide`` 授权下是被放行的那一档。
+
+    改成只看 ``command`` 之后，Claude Code 侧一个字节都没变：
+    它的 ``Read`` / ``Write`` / ``Edit`` / ``Grep`` 入参里没有 ``command`` 键，
+    ``_command_of`` 对它们返回空串，照旧走 DEFAULT。真正有 ``command`` 的只有
+    shell 类工具——而那正是该被分类的东西。
     """
     command = _command_of(tool_input)
-    if tool_name == "Bash" and command:
+    if command:
         severity, rule, action_class, _ = _classify(command, working_directory)
         return severity, rule, action_class
     return DEFAULT_RISK_SEVERITY, "", DEFAULT_ACTION_CLASS
@@ -366,9 +394,13 @@ def assess_tier(tool_name: str, tool_input: Any,
 
     不是删除、也不是词典认得的不可恢复动作时返回 ``TIER_UNKNOWN``——
     那种请求根本不亮红条，给它一个具体档位只会让计数键无意义地散开。
+
+    门与 ``assess_risk`` 同口径：看 ``command`` 在不在，不看工具名。
+    两处门不一致的话，会出现"严重度是 critical 而档位是 unknown"这种
+    自相矛盾的组合，而警示计数与闸门各信一边。
     """
     command = _command_of(tool_input)
-    if tool_name == "Bash" and command:
+    if command:
         return _classify(command, working_directory)[3]
     return TIER_UNKNOWN
 
