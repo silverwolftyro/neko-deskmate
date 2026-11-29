@@ -247,7 +247,11 @@ def _emit(payload: dict) -> None:
 def _read_stdin() -> bytes:
     try:
         return sys.stdin.buffer.read()
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError) as exc:
+        # **不能静默**：读失败和"本来就没载荷"在 main() 里长得一模一样，
+        # 都是输出空对象、交还原生弹窗。不留痕迹的话，事后只剩
+        # "怎么又弹原生框了"这一个症状，分不出是 hook 没给载荷还是 stdin 坏了。
+        _warn(f"读 stdin 失败（{type(exc).__name__}）：{exc}")
         return b""
 
 
@@ -255,6 +259,29 @@ def _warn(message: str) -> None:
     """往 stderr 写一行诊断。**不往 stdout 写**——stdout 是给宿主的应答。"""
     sys.stderr.write(f"deskmate-relay: {message}\n")
     sys.stderr.flush()
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """重定向一律不当成功（``redirect_request`` 返回 None → urllib 抛 HTTPError）。
+
+    **为什么必须禁**：中继的整个威胁模型就是"端口上住的可能不是我们的插件"
+    （``_alive`` 的 docstring 自己写的）。而 ``urlopen`` 用默认 opener，
+    **会跟随 301/302/303/307/308**——于是占着 48921 的那个进程只要回一个
+    ``302 Location: http://别处/``，"应答"就来自任意主机，甚至 ``file://``。
+    那时这条 command hook 不再是"本地回环对话"，而是把完整命令与审批权
+    交给一个能回 HTTP 的东西。宁可多弹一次原生权限框。
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+#: 探活与转发共用：不跟重定向，且 127.0.0.1 不过任何代理。
+#: 代理那条是顺带——``ProxyHandler`` 默认读环境变量，本机回环不该走出去。
+_OPENER = urllib.request.build_opener(
+    _NoRedirect,
+    urllib.request.ProxyHandler({}),
+)
 
 
 def _alive(port: str) -> bool:
@@ -266,7 +293,7 @@ def _alive(port: str) -> bool:
     只答 ``{"ok": true}`` 是不够的：那证明不了对面不会把命令送给别人。
     """
     try:
-        with urllib.request.urlopen(
+        with _OPENER.open(
             f"http://127.0.0.1:{port}{HEALTH_PATH}", timeout=HEALTH_TIMEOUT
         ) as response:
             if response.status != 200:
@@ -362,7 +389,7 @@ def _forward(port: str, body: bytes) -> None:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=FORWARD_TIMEOUT) as response:
+        with _OPENER.open(request, timeout=FORWARD_TIMEOUT) as response:
             if response.status != 200:
                 _emit({})
                 return
@@ -382,13 +409,11 @@ def _forward(port: str, body: bytes) -> None:
         # 已经打过 warning 了。**不把原始应答交出去**——那正是要防的那件事。
         _emit({})
         return
-    # 同 ``_emit``：**纯 ASCII**。拒绝理由整段走这一行出去，
-    # 写成 locale 编码（中文 Windows = GBK）的话，Claude Code 按 UTF-8
-    # 读出来就是乱码，而拒绝理由是"这次不让跑"的唯一载体——
-    # 对方看不懂它就会自己瞎猜（0.6.0 真机：连发 6 次编码实验 +
-    # 去读宿主和插件内部目录）。写 ASCII 与 locale 彻底无关。
-    sys.stdout.write(json.dumps(decision, ensure_ascii=True))
-    sys.stdout.flush()
+    # 走 ``_emit`` 而不是自己写 stdout：那段"必须纯 ASCII"的理由
+    # （0.6.0 真机 P0'，locale=GBK 把拒绝理由写成乱码，模型转而自己
+    # 排查宿主内部）写在 ``_emit`` 的 docstring 里。写成两处实现的话，
+    # 改一处漏一处，而漏的那处正是拒绝理由出去的唯一通道。
+    _emit(decision)
 
 
 def main(argv: list[str]) -> int:

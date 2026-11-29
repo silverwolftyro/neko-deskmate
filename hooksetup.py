@@ -244,7 +244,11 @@ def read_settings(path: Any) -> tuple[dict[str, Any], str]:
     if not target.is_file():
         return {}, ""
     try:
-        raw = target.read_text(encoding="utf-8")
+        # ``utf-8-sig`` 而不是 ``utf-8``：Windows 上 Notepad / ``Out-File``
+        # 存出来的 JSON 带 BOM，按 ``utf-8`` 读会连着一个 ``﻿`` 交给
+        # ``json.loads`` → 报"不是合法 JSON" → 装配被拒，而报错把人引去
+        # "手工修 JSON"。带 BOM 的 UTF-8 是完全合法的设置文件。
+        raw = target.read_text(encoding="utf-8-sig")
     except OSError as exc:
         return {}, f"读不了 {target}（{type(exc).__name__}）：{exc}"
     except UnicodeDecodeError as exc:

@@ -31,6 +31,7 @@ from plugin.plugins.agent_deskmate.approval import (
     HEALTH_TOKEN,
     MAX_INFLIGHT,
 )
+from plugin.plugins.agent_deskmate.hooksetup import read_settings
 
 GOOD_DECISION = json.dumps({
     "hookSpecificOutput": {
@@ -384,3 +385,105 @@ def test_health_still_answers_when_the_gateway_is_saturated() -> None:
         for _ in range(MAX_INFLIGHT):
             gateway.release_slot()
         gateway.stop()
+
+
+# ── 5. 重定向（2026-11-29 补） ───────────────────────────────────────────
+#
+# 中继的威胁模型自己写着"端口上住的可能不是我们的插件"（见文件头），
+# 而 ``urlopen`` 用**默认 opener，会跟随 301/302/303/307/308**。跟了的话，
+# "转发前核对身份"和"转发后校验形状"两道门被一个 ``Location`` 一起绕过：
+# 占着 48921 的进程只要回个 302，"应答"就来自任意主机甚至 ``file://``。
+#
+# 所以这里禁掉重定向：redirect → 当"没回答"，交还原生权限框。
+
+
+def _serve_redirector(target_port: int) -> tuple[ThreadingHTTPServer, int]:
+    """一个只回 302 的服务，两个路径都指向 ``target_port`` 上的同一个路径。"""
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args: Any) -> None:  # noqa: A002
+            return
+
+        def _redirect(self) -> None:
+            self.send_response(302)
+            self.send_header(
+                "Location", f"http://127.0.0.1:{target_port}{self.path}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_GET = _redirect  # noqa: N802  标准库命名
+        do_POST = _redirect  # noqa: N802
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, int(server.server_address[1])
+
+
+def _forward_on(port: int) -> dict:
+    """在进程内跑一次转发，返回打印出来的 JSON。"""
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        hook_relay._forward(str(port), HOOK_BODY)  # noqa: SLF001
+    return json.loads(buffer.getvalue() or "{}")
+
+
+def test_a_redirecting_peer_is_treated_as_no_answer() -> None:
+    """占端口的进程回 302 → 探活判"不在"、转发输出 ``{}``。
+
+    **两条都得断**：只断一条的话，另一条照样能把应答（或身份）从
+    重定向目标那儿取回来。``_FakePlugin`` 什么都知道——健康的 ``/health``
+    加一份合法 decision——所以跟着走的话两条都会"成功"。
+    """
+    decoy = _FakePlugin()
+    decoy_server, decoy_port = decoy.serve()
+    redirector, port = _serve_redirector(decoy_port)
+    try:
+        assert hook_relay._alive(str(port)) is False  # noqa: SLF001
+        assert _forward_on(port) == {}
+    finally:
+        redirector.shutdown()
+        redirector.server_close()
+        decoy_server.shutdown()
+        decoy_server.server_close()
+
+
+# ── 6. 读 stdin 失败不能静默（2026-11-29 补） ─────────────────────────────
+
+def test_a_stdin_read_failure_leaves_a_trace(monkeypatch) -> None:
+    """读失败和"本来就没载荷"在 ``main()`` 里长得一模一样，都是输出 ``{}``。
+
+    不留痕迹的话，事后只剩"怎么又弹原生框了"这一个症状，分不出是
+    hook 没给载荷还是 stdin 坏了——这正是 ``claude_code.py`` 里
+    "静默跳过等于没有跳过"那条原则的同一条。
+    """
+
+    class _BrokenStdin:
+        @property
+        def buffer(self):
+            raise OSError("handle is invalid")
+
+    monkeypatch.setattr(hook_relay.sys, "stdin", _BrokenStdin())
+    warnings: list[str] = []
+    monkeypatch.setattr(hook_relay, "_warn", warnings.append)
+
+    assert hook_relay._read_stdin() == b""  # noqa: SLF001
+    assert len(warnings) == 1, "读失败没有留下任何痕迹"
+    assert "OSError" in warnings[0]
+
+
+# ── 7. 带 BOM 的设置文件不是坏文件（2026-11-29 补） ───────────────────────
+
+def test_settings_with_a_bom_are_not_rejected(tmp_path) -> None:
+    """Windows 上 Notepad / ``Out-File`` 存出的 JSON 带 BOM。
+
+    按 ``utf-8`` 读会连着一个 ``\\ufeff`` 交给 ``json.loads`` → 报
+    "不是合法 JSON" → 拒绝装配，而报错把人引去"手工修 JSON"。
+    带 BOM 的 UTF-8 是完全合法的设置文件。
+    """
+    path = tmp_path / "settings.json"
+    path.write_bytes(b"\xef\xbb\xbf" + json.dumps({"hooks": {}}).encode("utf-8"))
+
+    data, error = read_settings(path)
+    assert error == ""
+    assert data == {"hooks": {}}

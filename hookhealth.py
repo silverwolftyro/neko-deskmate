@@ -37,8 +37,13 @@ NEEDS_INSTALL = frozenset({
 
 
 class HookHealth:
-    """一次分类的结果。不可变；``log_method`` / ``log_message`` / ``log_args``
-    是给调用方直接喂 logger 的，避免两处文案漂移。"""
+    """一次分类的结果。``log_method`` / ``log_message`` / ``log_args``
+    是给调用方直接喂 logger 的，避免两处文案漂移。
+
+    **不保证不可变**（原 docstring 写"不可变"是假的——``__slots__`` 只省内存，
+    不妨碍赋值）。它是一次性分类出来的值对象，没有并发写，所以不需要锁；
+    但别指望它冻得住，真要多线程共用就得自己加保护。
+    """
 
     __slots__ = ("state", "tone", "title", "detail", "action", "log_method",
                  "log_message", "log_args")
