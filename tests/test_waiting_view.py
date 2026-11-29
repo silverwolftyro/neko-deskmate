@@ -167,7 +167,11 @@ def test_every_button_id_carries_its_own_request_id() -> None:
     actions = build_waiting_actions(_state(cards))
     assert set(actions) == {
         "always_r1", "session_r1", "once_r1", "deny_r1",
+        # 2026-11-29 起每条都带「这是什么」——四个变五个，但高危那条
+        # 反而从两个变三个（见 test_a_high_risk_row_keeps_explain…）。
+        "explain_r1",
         "always_r2", "session_r2", "once_r2", "deny_r2",
+        "explain_r2",
     }, sorted(actions)
 
 
@@ -181,8 +185,11 @@ def test_button_args_point_at_the_right_request_and_scope() -> None:
         "request_id": "r9", "decision": "allow", "scope": "once"}
     assert actions["deny_r9"]["args"] == {
         "request_id": "r9", "decision": "deny"}
-    # 全部指向同一个入口——不是第二个写入方
-    assert {a["entry"] for a in actions.values()} == {"approval_decide"}
+    # 决定类的全部指向同一个入口——不是第二个写入方。
+    # 「这是什么」指向 approval_explain，那是**只读**的（另发一条说明卡，
+    # 不碰审批状态），所以它在这儿不算第二个写入方。
+    assert {a["entry"] for a in actions.values()} == {
+        "approval_decide", "approval_explain"}
 
 
 def test_html_buttons_match_the_actions_dict() -> None:
@@ -355,9 +362,11 @@ def test_a_long_command_says_so_on_the_hud() -> None:
     html_text = build_waiting_html(_state(cards))
     assert "命令共 316 字" in html_text
     assert "尾部未显示" in html_text
-    # 面板自己那一行就是入口说明，不许指向不存在的地方
-    assert "审批卡" in html_text
-    assert "这是什么" not in html_text
+    # 2026-11-29 起这句改指向本面板上真实存在的入口。改之前写的是
+    # 「全文在审批卡里」，而本面板没有那个入口——指向不存在的地方
+    # 比不指更糟。现在每条都带「这是什么」，解释卡带完整命令原文，
+    # 所以这句话指的是真东西。
+    assert "全文在「这是什么」里" in html_text
 
 
 def test_a_short_command_gets_no_note() -> None:
@@ -384,27 +393,33 @@ def test_no_risk_means_no_badge() -> None:
 
 @pytest.mark.parametrize("risk", ["warn", "critical"])
 def test_a_risky_request_loses_the_two_one_click_buttons(risk: str) -> None:
-    """``risk >= warn`` 时只留「只这一次 / 拒绝」。
+    """``risk >= warn`` 时只留「只这一次 / 拒绝」+「这是什么」。
 
     要建"以后别再问"的规则，去审批卡那儿看全文再点——这个面板上
-    用户看不见命令的后半截。
+    用户看不见命令的后半截。但**解释不收走**：把两个放行按钮藏掉
+    是为了安全，连解释一起藏，用户面对剩下的按钮时仍然不知道
+    自己在决定什么（2026-11-29 补「这是什么」的理由）。
     """
     cards = _cards(approvals=[_approval("r1", risk=risk)],
                    sessions=[_session()])
     actions = build_waiting_actions(_state(cards))
-    assert set(actions) == {"once_r1", "deny_r1"}, sorted(actions)
+    assert set(actions) == {"once_r1", "deny_r1", "explain_r1"}, sorted(actions)
     html_text = build_waiting_html(_state(cards))
     assert "始终允许" not in html_text
     assert "这件事里都允许" not in html_text
+    # 解释必须在：高危时它是最该显眼的那个
+    assert "这是什么" in html_text
     assert "只这一次" in html_text and "拒绝" in html_text
 
 
 @pytest.mark.parametrize("risk", ["notice", "info"])
 def test_a_low_risk_request_keeps_all_four(risk: str) -> None:
+    """低危四条 + 「这是什么」一条。函数名不改——它守的是
+    "一键放行那两个不许在低危时消失"，不是"总共几个"。"""
     cards = _cards(approvals=[_approval("r1", risk=risk)],
                    sessions=[_session()])
     assert set(build_waiting_actions(_state(cards))) == {
-        "always_r1", "session_r1", "once_r1", "deny_r1"}
+        "always_r1", "session_r1", "once_r1", "deny_r1", "explain_r1"}
 
 
 def test_html_and_actions_agree_when_buttons_are_hidden() -> None:
@@ -430,7 +445,8 @@ def test_an_unknown_risk_defaults_to_no_one_click() -> None:
     """
     cards = _cards(approvals=[_approval("r1", risk=" brand-new ")],
                    sessions=[_session()])
-    assert set(build_waiting_actions(_state(cards))) == {"once_r1", "deny_r1"}
+    assert set(build_waiting_actions(_state(cards))) == {
+        "once_r1", "deny_r1", "explain_r1"}
 
 
 # ── 8. H 条漏掉的那半：年龄冻结（2026-11-28）─────────────────────────
@@ -581,3 +597,52 @@ def test_the_new_fields_participate_in_the_signature() -> None:
     moved = _cards(sessions=[_session(workspace=r"D:\other")])[0]
     assert _cards(sessions=[_session(workspace=r"D:\work\proj")])[0] \
         .signature() != moved.signature()
+
+
+# ── 「这是什么」按钮（2026-11-29 补） ────────────────────────────────────
+#
+# 这张 HUD 卡是**一键放行面**，而它从来只有四个决定按钮。聊天审批卡早有
+# 「这是什么」（approval.ACTION_EXPLAIN），这张没有——用户看着「critical」
+# 不知道那是什么，想解释没有入口，只能在不理解的情况下点或者拒。
+
+
+def test_every_row_carries_an_explain_button() -> None:
+    """**每条都带，不分风险档**——高危时最需要的正是它。"""
+    card = _cards(approvals=[_approval(risk="critical")])[0]
+    assert f"explain_{card.approvals[0].request_id}" in card.approvals[0].buttons
+    action = card.approvals[0].buttons[f"explain_{card.approvals[0].request_id}"]
+    assert action["entry"] == "approval_explain"
+    assert action["args"] == {"request_id": card.approvals[0].request_id}
+
+
+def test_a_low_risk_row_also_has_the_explain_button() -> None:
+    """低危也给：不是只有看不懂的才需要解释。"""
+    card = _cards(approvals=[_approval(risk="notice")])[0]
+    rid = card.approvals[0].request_id
+    assert f"explain_{rid}" in card.approvals[0].buttons
+
+
+def test_the_explain_button_shows_up_in_the_html() -> None:
+    """屏幕上有、actions 里也要有——两边同源才不会"点了没反应"。"""
+    cards = _cards(approvals=[_approval(risk="critical")])
+    actions = build_waiting_actions(_state(cards))
+    html = build_waiting_html(_state(cards))
+    assert "这是什么" in html
+    assert any(k.startswith("explain_") for k in actions), \
+        "HTML 上有按钮但 actions 里没有，点了会没反应"
+
+
+def test_a_high_risk_row_keeps_explain_while_hiding_one_click() -> None:
+    """高危时一键放行那两个照旧藏掉，但**解释不能被一起藏掉**。
+
+    这条钉的是这次补按钮的理由：把两个放行按钮收起来是为了安全，
+    但如果连解释一起收，用户面对「只这一次 / 拒绝」两个选项时
+    仍然不知道自己在决定什么。
+    """
+    row = _approval(risk="critical")
+    cards = _cards(approvals=[row])
+    keys = cards[0].approvals[0].buttons
+    assert not any(k.startswith(("always_", "session_")) for k in keys)
+    assert any(k.startswith("once_") for k in keys)
+    assert any(k.startswith("deny_") for k in keys)
+    assert any(k.startswith("explain_") for k in keys)

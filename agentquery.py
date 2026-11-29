@@ -394,10 +394,25 @@ def _audit_line(row: dict, home: str, workspace_mode: str,
     short = str(row.get("session_id") or "")[:8]
     if short:
         bit += f" 会话 {short}"
+    # **命令摘要（脱敏后）**——2026-11-29 补，原先这条不给。
+    #
+    # 为什么不给的写法是错的：同一份摘要里「**待决**」那段从 0.6.27 起一直在给
+    # 脱敏后的命令摘要（走同一个 ``_scrub``，密钥形状由 ``redact()`` 打成 ***）。
+    # 已决这段不给，并没有减少真实泄露——同一个模型、同一套脱敏、同一份摘要——
+    # 买到的只是不一致。后果用户当场撞到：问"刚才那条是什么"，
+    # Yui 答得出谁放的、什么档，答不出是什么命令。
+    #
+    # 大小姐当时的原话是「命令摘要照走现有脱敏，不给原命令」。我读成了
+    # "不要命令"——但"照走脱敏"这句话只在**包含**摘要时才有意义，
+    # 不然何必提脱敏。所以补齐，口径与待决段一致。
+    command = _scrub(str(row.get("tool_summary") or ""), home,
+                     workspace_mode=workspace_mode, labels=labels)
+    if command:
+        bit += f"：{command}"
     reason = _scrub(str(row.get("reason") or ""), home,
                     workspace_mode=workspace_mode, labels=labels)
     if reason:
-        bit += f"：{reason}"
+        bit += f" —— {reason}"
     return _clip_line(bit, LINE_MAX)
 
 

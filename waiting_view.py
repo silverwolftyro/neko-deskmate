@@ -127,6 +127,9 @@ section { padding: 12px; font-size: 13px; line-height: 1.5; }
 .row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .row button { font-size: 12px; padding: 4px 10px; cursor: pointer; }
 .row button.deny { color: #be123c; }
+/* 「这是什么」用中性色：它不是决定，是"先看明白再决定"。
+   高危时一键放行那两个被藏掉，剩下的按钮里最该显眼的就是它。 */
+.row button.explain { color: #3f3f46; border-color: #a1a1aa; }
 .log { color: #52525b; font-size: 12px; margin: 8px 0 0; }
 .log ul { margin: 4px 0 0; padding-left: 18px; }
 .log li { margin: 0 0 2px; }
@@ -193,6 +196,19 @@ class ApprovalRow:
         out[f"deny_{rid}"] = {"entry": "approval_decide",
                               "args": {"request_id": rid,
                                        "decision": "deny"}}
+        # 「这是什么」——**每条都带，不分风险档**（2026-11-29 补）。
+        #
+        # 为什么必须补：这张 HUD 卡是**一键放行面**，而它从来只有四个决定按钮。
+        # 聊天审批卡早有「这是什么」（``approval.ACTION_EXPLAIN``），这张没有——
+        # 用户看着「critical」不知道那是什么，想解释没有入口，只能在不理解
+        # 的情况下点或者拒。高危时一键放行那两个被藏掉（``_ONE_CLICK_ALLOW_RISKS``），
+        # 剩下的「只这一次 / 拒绝」同样需要解释才敢点。
+        #
+        # 入口用 ``approval_explain``：它**另发一条**说明卡而不替换原卡
+        # （2026-11-22 两轮真机反馈的结论），所以从视图上下文调也安全。
+        out[f"explain_{rid}"] = {
+            "entry": "approval_explain",
+            "args": {"request_id": rid}}
         return out
 
 
@@ -388,12 +404,16 @@ def _truncation_note(row: ApprovalRow) -> str:
     同一件事换了位置复发，所以这条也要有。
 
     **不直接复用 ``command_display_note``**：它那句"完整命令在『这是什么』里"
-    指的是审批卡的解释卡，这个面板上没有那个入口。指向不存在的地方比不指更糟。
+    指的是审批卡的解释卡，这个面板上没有那个入口——**2026-11-29 起有了**。
+    每条现在都带「这是什么」按钮（``ApprovalRow.buttons``），而解释卡本来
+    就带完整命令原文（``approval.py`` 的 A 批 A1：「主卡只显示前 80 字，
+    全文在这里」）。所以现在这句话在本面板上**指的是真东西**，
+    不再是"指向一个不存在的地方比不指更糟"。
     """
     if row.command_length <= COMMAND_DISPLAY_MAX:
         return ""
     return (f"命令共 {row.command_length} 字，只显示前 "
-            f"{COMMAND_DISPLAY_MAX} 字，尾部未显示；全文在审批卡里")
+            f"{COMMAND_DISPLAY_MAX} 字，尾部未显示；全文在「这是什么」里")
 
 
 def _doing_now(state: object) -> str:
@@ -522,7 +542,7 @@ def _ask_html(row: ApprovalRow) -> str:
     # 两边同源才不会出现"屏幕上有、点了没反应"。
     labels = {
         "always": "始终允许", "session": "这件事里都允许",
-        "once": "只这一次", "deny": "拒绝",
+        "once": "只这一次", "deny": "拒绝", "explain": "这是什么",
     }
     buttons = "".join(
         f'<button class="{kind}" data-neko-action="{action_id}">'

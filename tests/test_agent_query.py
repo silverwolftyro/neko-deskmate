@@ -486,17 +486,44 @@ def test_recent_decisions_show_up_in_the_summary() -> None:
     assert "warn/delete" in text
 
 
-def test_the_command_text_never_reaches_the_summary() -> None:
-    """**这条是本节的心脏。**
+def test_the_command_summary_is_scrubbed_not_dropped() -> None:
+    """命令摘要**给，但密钥形状必须被打掉**。
 
-    审计行里带着 ``tool_summary``（命令原文，可能含 ``export TOKEN=xxx``），
-    而这个工具的产出会进主对话模型的上下文。所以只回三样字段，
-    命令原文一律不带。
+    这条测试**改过一次口径**，把缘故记在这儿免得再改错：
+
+    2026-11-29 第一版断言"命令一个字都不许出现"，依据是大小姐那句
+    「只回谁决定的/什么档/凭什么，命令摘要照走现有脱敏，不给原命令」——
+    我把"不给原命令"读成了"不要命令"。
+
+    但"照走现有脱敏"这句话只在**包含**摘要时才有意义，不然何必提脱敏。
+    而且同一份摘要里「**待决**」那段从 0.6.27 起一直在给脱敏后的命令
+    （走同一个 ``_scrub``）。已决这段不给并没减少真实泄露——同一个模型、
+    同一套脱敏、同一份摘要——买到的只是不一致。用户当场撞到：
+    问"刚才那条是什么"，Yui 答不出命令。
+
+    所以现在钉的是：**命令在，密钥形状不在**。
     """
-    text = _run(audit=[_decision(summary='Bash: export TOKEN=sk-abc123')])
-    assert "sk-abc123" not in text
-    assert "export TOKEN" not in text
-    assert "rm -rf" not in text
+    text = _run(audit=[_decision(
+        summary='Bash: export TOKEN=sk-abc123 && rm -rf build/')])
+    assert "rm -rf build/" in text, "命令摘要没给"
+    assert "sk-abc123" not in text, "密钥形状漏出去了"
+    assert "***" in text, "脱敏标记没出现"
+
+
+def test_the_decided_line_matches_the_pending_lines_scrubbing() -> None:
+    """两段用同一套脱敏——别出现"待决给、已决不给"这种分裂。"""
+    from plugin.plugins.agent_deskmate.agentquery import _scrub
+    home = "C:\\Users\\alpha"
+    raw = 'Bash: export TOKEN=sk-abc123 && rm -rf build/'
+    scrubbed = _scrub(raw, home)
+    assert "sk-abc123" not in scrubbed
+    assert "rm -rf build/" in scrubbed
+    # 待决段与已决段调的是同一个函数，所以两者必然一致
+    pending_text = _run(approvals=[_approval(summary=raw)], home=home)
+    decided_text = _run(audit=[_decision(summary=raw)], home=home)
+    assert "rm -rf build/" in pending_text
+    assert "rm -rf build/" in decided_text
+    assert "sk-abc123" not in pending_text and "sk-abc123" not in decided_text
 
 
 def test_an_ai_allow_is_not_attributed_to_the_user() -> None:
