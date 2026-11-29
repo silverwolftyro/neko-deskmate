@@ -1072,6 +1072,60 @@ def _raw_tokens(text: str) -> list[str]:
     return [t for t in _SEPARATORS.split(str(text or "")) if t]
 
 
+def _join_quoted_newlines(text: str) -> str:
+    """把**引号内**的换行换成空格。
+
+    ## 为什么需要（2026-11-29 真机误报，本机实测 6 次以上）
+
+    ``_segments`` 按换行/分号切段，而它**不感知引号**——这一点是成文的
+    （``_REDIRECT_RE`` 的注释：「真要写一套引号感知的扫描器，复杂度比它防住的
+    问题大得多」）。heredoc 正文靠 ``strip_heredocs`` 整段剥掉，但
+    ``python -c "…"`` 不是 heredoc，它的多行字符串体活着：
+
+        python -c "
+        for cmd in ['rm -rf ~', 'rm -rf build/']:
+            print(cmd)
+        "
+
+    按行切开后第 2 段是 ``for cmd in ['rm -rf ~', 'rm -rf build/']:``，
+    里面有一个**裸的 ``rm`` token 落在命令位**，``delete_targets`` 于是把
+    ``~',`` 抽成删除目标 → 档位 irreversible → **【严重】+ 让 Yui 念出来**。
+    而这条命令什么都没删，它只是打印两个字符串。
+
+    本机实录：写测试夹具（``cat > tests/… <<'PYEOF'`` 与 ``python -c "…"``）
+    时会反复撞上，主转录里 ``rm -rf ~`` 作为**文本**出现 243 次。
+
+    ## 为什么是"换行→空格"而不是"引号感知扫描"
+
+    顺着项目已成文的方向走：**多剥，不是漏剥**。把引号内的换行折成空格后，
+    整个字符串体回到同一个段里，``rm`` 不再是任何一段的命令位首词，
+    ``delete_targets`` 自然抽不到它。不新造判据、不加状态机，
+    和 ``strip_heredocs`` / ``_REDIRECT_RE`` 是同一个手法。
+
+    ## 不会放过真删除
+
+    折的只是**引号内部**的换行。``;`` / ``&&`` / 裸换行照旧切段，
+    所以 ``echo a; rm -rf ~`` 这类照样判 irreversible（有回归钉着）。
+    """
+    out: list[str] = []
+    quote: str | None = None
+    for ch in text:
+        if quote is not None:
+            if ch == quote:
+                quote = None
+                out.append(ch)
+            elif ch == "\n":
+                out.append(" ")          # 引号内的换行：折成空格，不切段
+            else:
+                out.append(ch)
+        elif ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _segments(command: str) -> list[list[tuple[str, str]]]:
     """每段是 ``[(原文, 归一化), …]``。原文给展示层，归一化给判定层。
 
@@ -1085,6 +1139,9 @@ def _segments(command: str) -> list[list[tuple[str, str]]]:
     于是**任何带 ``> /dev/null`` 的 rm 都顶【严重】**。
     """
     text = strip_heredocs(str(command or ""))
+    # 折引号内换行**必须排在切段之前**：切段一旦发生，多行字符串体已经被
+    # 拆成"看起来像命令"的几段，再想救就得认引号——那正是上面避免的方向。
+    text = _join_quoted_newlines(text)
     text = _REDIRECT_RE.sub(" ", text)
     out: list[list[tuple[str, str]]] = []
     for part in _SIMPLE_SPLIT.split(text):
