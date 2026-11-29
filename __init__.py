@@ -65,6 +65,7 @@ from .adapters.sessions import (
     glance_gateway_sessions,
     glance_transcript_sessions,
 )
+from .agentquery import TOOL_DESCRIPTION, TOOL_NAME, TOOL_PARAMETERS, TOOL_TIMEOUT, empty_answer, summarize
 from .approval import (
     ADVICE_STATE_FALLBACK,
     ADVICE_STATE_READY,
@@ -150,8 +151,7 @@ from .model_advice import (
     ModelAdvisor,
 )
 from .panel_state import build_panel_state
-from .progress import (ROLE_BOUNDARY, ROLE_OUTCOME, ROLE_WAITING, Light,
-                       signal_from_event)
+from .progress import ROLE_BOUNDARY, ROLE_OUTCOME, ROLE_WAITING, Light, signal_from_event
 from .rules import (
     Coalescer,
     RuleHit,
@@ -162,25 +162,7 @@ from .rules import (
     merge_multi_delete,
 )
 from .tracker import DEFAULT_CONFIG, Notice, ProgressTracker, TrackerConfig
-from .agentquery import (TOOL_DESCRIPTION, TOOL_NAME,
-                         TOOL_PARAMETERS, TOOL_TIMEOUT,
-                         empty_answer, summarize)
-from .allowrules import (SCOPE_ALWAYS, SCOPE_SESSION, AllowRules,
-                         rule_key)
-from .waiting_view import (
-    TITLE,
-    WAITING_RETRY_SECONDS,
-    WaitingState,
-    WAITING_CSS,
-    build_waiting_actions,
-    build_waiting_html,
-    build_waiting_summary,
-    session_cards,
-)
 from .viewcard import (
-    ACTION_ALLOW,
-    ACTION_CLOSE,
-    ACTION_DENY,
     ENTRY_VIEW_CLOSE,
     ENTRY_VIEW_DECIDE,
     ENTRY_VIEW_PROBE,
@@ -190,6 +172,16 @@ from .viewcard import (
     build_view_actions,
     build_view_html,
     new_probe_id,
+)
+from .waiting_view import (
+    TITLE,
+    WAITING_CSS,
+    WAITING_RETRY_SECONDS,
+    WaitingState,
+    build_waiting_actions,
+    build_waiting_html,
+    build_waiting_summary,
+    session_cards,
 )
 from .warncount import COUNTS_FILENAME
 
@@ -977,10 +969,6 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # ``_waiting_view_id`` 是当前那个视图的 id；None 表示没有。
         self._waiting_signature: tuple | None = None
         self._waiting_view_id: str | None = None
-        # 「这件事里都允许」/「始终允许」的规则表（0.6.26）。**内存，不落盘**：
-        # "永远不再问"是安全决策，让它跨会话活得走用户签字那套，而这个按钮没有。
-        # 重启即丢 = 重启后重新问一遍，那是安全的失败方向。
-        self._allow_rules = AllowRules()
         # 最近几条通知，喂 AgentHUD 任务卡的"最近发生"那一块。
         # **只存 Notice**（detail 本来就是类别级、不含命令行），不存命令原文。
         self._recent_notices: deque = deque(maxlen=5)

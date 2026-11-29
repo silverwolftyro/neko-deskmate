@@ -389,6 +389,30 @@ def test_a_file_that_existed_at_startup_still_starts_at_the_end(
     assert [event.command for event in events] == ["rm -rf fresh"]
 
 
+def test_an_empty_file_at_startup_is_not_permanently_skipped(
+        tmp_path: Path) -> None:
+    """L 条②的专项：**启动时就在、且 size 为 0** 的文件，后来写的内容必须读得到。
+
+    老实现拿 ``offset == 0`` 当"跳过历史没有"的标记，而空文件跳完 offset
+    还是 0，于是下一轮又被判成"第一次见到"→ 再跳一次末尾 → **这段内容
+    永久读不到**。不是只吞首批，是永远从当前末尾开始。现在另立
+    ``_initialized`` 集合记账（`claude_code.py:173`），不再拿 0 顶替。
+    """
+    target = tmp_path / "projects" / "proj.jsonl"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("", encoding="utf-8")  # 启动时就在，而且是空的
+
+    adapter = ClaudeCodeAdapter(tmp_path / "projects")
+    assert adapter.poll() == []
+    # **关键的第二轮**：空文件 offset 仍是 0，但不能再进"跳末尾"分支
+    assert adapter.poll() == []
+
+    with target.open("a", encoding="utf-8") as handle:
+        handle.write(_tool_line("rm -rf build/") + "\n")
+    events = adapter.poll()
+    assert [event.command for event in events] == ["rm -rf build/"]
+
+
 def test_a_runtime_file_that_grows_is_read_incrementally(tmp_path: Path) -> None:
     """新文件也不是每轮全量重读：offset 照常前移。"""
     _transcript(tmp_path, ["ls -la"])
