@@ -260,10 +260,16 @@ def test_conclusion_for_falls_back_to_unsure(suggestion: object) -> None:
 # ── 词典不做判断 ──────────────────────────────────────────────────────────
 
 def test_facts_carry_no_verdict() -> None:
-    """CommandFacts 里没有任何"该不该放行"的字段。"""
+    """CommandFacts 里没有任何"该不该放行"的字段。
+
+    ``raw_targets`` 是 2026-11-29 加的**没截过的目标**（``targets`` 是
+    给人看的展示版，被截到 80 字）。它只是同一个事实的另一个精度，
+    不是判断——判"要不要放行"的字段仍然一个都没有。
+    """
     facts = translate("rm -rf /")
     assert set(vars(facts)) == {"action", "consequence", "targets",
-                               "known", "irreversible", "scope"}
+                               "known", "irreversible", "scope",
+                               "raw_targets"}
 
 
 def test_irreversible_is_a_fact_not_a_verdict() -> None:

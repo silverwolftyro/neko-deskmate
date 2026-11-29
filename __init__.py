@@ -53,7 +53,6 @@ from plugin.sdk.plugin import (
 
 from . import hookhealth
 from .adapters import (
-    DEFAULT_SESSIONS_DIR,
     ClaudeCodeAdapter,
     CodexAdapter,
     GatewayAdapter,

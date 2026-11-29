@@ -104,10 +104,20 @@ class CommandFacts:
 
     action: str                     # 它要做什么
     consequence: str                # 最坏结果
-    targets: tuple[str, ...] = ()   # 从命令里抽出来的路径/目标
+    targets: tuple[str, ...] = ()   # 从命令里抽出来的路径/目标（**已截到展示上限**）
     known: bool = False             # 词典认不认这条命令
     irreversible: bool = False      # 词典认定它不可恢复（事实，不是结论）
     scope: str = ""                 # 影响面；空 = 由 scope_line 从目标推
+    #: **没截过的**目标。``targets`` 给人看，``raw_targets`` 给要碰磁盘的
+    #: 调用方（``approval.file_facts`` 的 stat）。
+    #:
+    #: 2026-11-29 加：``targets`` 被 ``_clean_target`` 截到
+    #: ``COMMAND_DISPLAY_MAX`` 字（80），而 Windows 上一条 79 字以上的路径
+    #: 遍地都是（``C:\\Users\\<名>\\AppData\\Local\\Temp\\...``）。拿截过的
+    #: 路径去 stat，结果必然是"目标不存在"——于是卡片第一行会说出
+    #: **「这个目标现在不存在，真跑起来也删不掉东西」**，而文件明明在。
+    #: 那不是排版问题，是在一张高危审批卡上给用户假安慰。
+    raw_targets: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -262,6 +272,10 @@ def _rm_facts(command: str) -> CommandFacts | None:
         return None
     target = _clean_target(parsed.target)
     targets = (target,) if target else ()
+    # 没截过的原始目标。截断只发生在 ``_clean_target`` 的最后一步，所以这边
+    # 拿的是分词原文——``approval.file_facts`` 靠它 stat，见
+    # ``CommandFacts.raw_targets`` 的说明（截过的路径 stat 必然"不存在"）。
+    raw = (_bare_target(parsed.target),) if parsed.target else ()
     if parsed.is_disk_root:
         return CommandFacts(action="清空整个磁盘",
                             consequence="盘上所有文件一起没了，不可恢复",
@@ -272,23 +286,35 @@ def _rm_facts(command: str) -> CommandFacts | None:
             action="删除目录及其全部内容",
             consequence="连子目录和里面的文件一起删，不可恢复",
             targets=targets, known=True, irreversible=True,
-            scope="这个目录里的所有内容，含子目录")
+            scope="这个目录里的所有内容，含子目录",
+            raw_targets=raw)
     return CommandFacts(
         action="删除文件",
         consequence="不进回收站，删了就找不回来",
-        targets=targets, known=True, irreversible=True)
+        targets=targets, known=True, irreversible=True,
+        raw_targets=raw)
 
 
 def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def _clean_target(raw: str) -> str:
-    """把命令里抠出来的目标收拾成能看的一小段。"""
+def _bare_target(raw: str) -> str:
+    """把命令里抠出来的目标收拾成**原样**的一小段：只去空白和包裹引号。
+
+    与 ``_clean_target`` 的区别只有一步——**不截断**。截断是展示层的决定
+    （卡片一行放不下 200 字），而 stat / 分档 / 播报要的是真路径。
+    两件事分开，才不会出现"给人看的路径"和"拿去用的路径"不是同一个。
+    """
     text = " ".join(str(raw or "").split()).strip().strip("'\"").strip()
     if not text:
         return ""
-    head = text.split()[0]
+    return text.split()[0]
+
+
+def _clean_target(raw: str) -> str:
+    """把命令里抠出来的目标收拾成能看的一小段。"""
+    head = _bare_target(raw)
     # 上限与整条命令的展示上限取同一个数：卡片上从命令里搬出来的字
     # 不许比"直接显示命令"还多，否则"只显示前 N 字"就是句假话。
     return _clip(head, COMMAND_DISPLAY_MAX)
@@ -1929,9 +1955,24 @@ def consequence_is_specific(consequence: str) -> bool:
 
 
 def scope_line(facts: CommandFacts, working_directory: str | None) -> str:
+    """影响面。**判据用没截过的目标**（``raw_targets``）。
+
+    2026-11-29：这里原来拿 ``targets[0]``，而它是被截到
+    ``COMMAND_DISPLAY_MAX``（80 字）的展示版。拿截过的路径判
+    「在不在工作目录内」「是不是系统目录」，两条都会判错，而方向都是
+    往松的方向错：
+
+    * ``_under`` 判成"之外" → 档位抬到极高危（这条是往严的方向错，
+      但卡片上会写着"它不在你的项目里"，而它明明在——**假的严重**）；
+    * ``_is_system_path`` 判不出来 → 一条 79 字以上的
+      ``C:\\Windows\\...`` 不再顶极高危，红条变黄条（**真的漏**）。
+
+    截断是展示层的决定，判据要的是真路径，所以分开。
+    """
     if not facts.known:
         return "看不出它会影响哪些文件"
-    target = facts.targets[0] if facts.targets else ""
+    target = (facts.raw_targets or facts.targets)[0] \
+        if (facts.raw_targets or facts.targets) else ""
     if not target:
         return facts.scope or "影响范围不止一个文件"
     if _is_system_path(target):

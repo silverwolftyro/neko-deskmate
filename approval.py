@@ -1219,6 +1219,22 @@ CARD_CSS = (
     # 结论行：独立成行、加粗、置上（规格 P2）
     ".verdict { font-size: 15px; margin: 8px 0 2px; }"
     ".verdict strong { display: inline; font-size: 15px; }"
+    # ── 「这是什么」四行的层次（2026-11-29）────────────────────────────
+    # 这四条 class 在 build_explain_html 里用了很久却一直**没有样式**，
+    # 于是整张卡是同一号灰字、同一个 13px——用户跳读时抓不到主次，
+    # 真机反馈"看不懂"里有一部分是这个，不是文字写得不好。
+    # 层次按"越能帮你做决定的越显眼"排，与渲染顺序一致。
+    # lead：最要紧的那句事实。加粗、稍大、留白隔开。
+    ".lead { font-size: 14px; font-weight: 600; margin: 10px 0 6px; }"
+    # why：为什么拦你。红色（与 .risk 同色）——它是抬高风险的那几项。
+    ".why { color: #c0392b; margin: 6px 0; }"
+    # also：让人安心的那几项（"不递归"、文件大小）。**弱化**——
+    # 它跟 why 说的是两回事，混在一起读会自相矛盾，所以另起一行 + 灰。
+    ".also { color: #888; font-size: 12px; margin: 6px 0; }"
+    # ask：你只需要想什么。这张卡的核心一句——答完它就能决定了，
+    # 所以最显眼：加粗 + 浅底色框起来，跟上面的事实行分开。
+    ".ask { font-size: 14px; font-weight: 600; background: #f7f7f8;"
+    " border-radius: 6px; padding: 8px 10px; margin: 10px 0 6px; }"
     ".risk { color: #c0392b; font-size: 13px; margin: 6px 0; }"
     # 徽标：红字递减之后的形态。单行、小号、不占正文——用户在第二次之后
     # 就不再逐字读它，但它得一直在（安全提示不能因为看腻了就消失）。
@@ -1263,10 +1279,19 @@ def file_facts(command: str) -> str:
     **任何异常都返回空串**：目标可能是通配符（``*.log``）、可能已经被删了、
     可能是 Agent 编造出来的路径。报不出来就不报——卡片上少一项没关系，
     把 stat 的异常冒到卡片渲染会让整张卡消失，那才是事故。
+
+    **stat 用没截过的目标**（``CommandFacts.raw_targets``，2026-11-29）：
+    ``targets`` 是给人看的，被截到 80 字，而 Windows 上超过 79 字的路径
+    遍地都是。拿截过的路径去 stat 必然"不存在"，于是卡片第一行会说出
+    「这个目标现在不存在，真跑起来也删不掉东西」——文件明明在，
+    那是在一张高危审批卡上给用户假安慰。
     """
     try:
         facts = translate_segments(command)
-        target = facts[0].targets[0] if facts and facts[0].targets else ""
+        if not facts:
+            return ""
+        target = ((facts[0].raw_targets or facts[0].targets)[0]
+                  if (facts[0].raw_targets or facts[0].targets) else "")
         if not target:
             return ""
         path = Path(target)
@@ -1520,10 +1545,33 @@ def _bottom_line(file_fact: str, qualifiers: list[str]) -> str:
     if "目标不存在" in file_fact:
         return "这个目标现在不存在，真跑起来也删不掉东西。"
     if "不可恢复" in qualifiers:
-        return "删了找不回来，没有回收站。"
+        # 只说"找不回来"——"没有回收站"由第二行 does 说，这儿重复一遍
+        # 就是让用户读同一件事两次（真机截图：两行都带"不进回收站"）。
+        return "删了就找不回来。"
     if "工作目录之外" in qualifiers:
-        return "目标在工作目录之外，删的不是你这个项目里的东西。"
+        return "它不在你的项目里。"
     return ""
+
+
+#: 文件大小——``file_facts`` 的产物（``13 B`` / ``8.1 KiB`` / ``1.4 MiB``）。
+_SIZE_QUALIFIER = re.compile(r"^\d+(?:\.\d+)?\s*(?:B|KiB|MiB|GiB|TiB)$")
+
+#: **让人安心**的限定语。只有明确列在这儿（或是个文件大小）的才算安心，
+#: 其余一律进「为什么拦你」。这个默认方向是刻意的：反向默认（认不出来就
+#: 当安心话）会在以后新增风险判据时把它静默降级成安慰——那是安全方向的错，
+#: 而"多一条红字"只是难看。
+_REASSURING_QUALIFIERS = ("本会话工作目录内", "不递归", "目标不存在")
+
+
+def _is_reassuring(qualifier: str) -> bool:
+    """这条限定语是抬高风险，还是让人安心。
+
+    「目标不存在」算安心：``_bottom_line`` 已经把它升级成第一行那句
+    「真跑起来也删不掉东西」，在「为什么拦你」里再出现一次只是重复，
+    还跟第一行抢注意力。
+    """
+    return (qualifier in _REASSURING_QUALIFIERS
+            or bool(_SIZE_QUALIFIER.match(qualifier)))
 
 
 def plain_lines(*, command: str, action: str, target: str,
@@ -1669,7 +1717,13 @@ def explain_request(*, tool_name: str, tool_summary: str,
     )
     explanation.update(lines)
     # 「为什么拦你」：就是 verdict 括号里那几条，单独一行才能跳读。
-    explanation["why"] = "；".join(qualifiers)
+    # 2026-11-29 真机：`不递归` 和 `8.1 KiB` 曾和「工作目录之外」并列在这行里，
+    # 一条抬高风险、一条让人安心，混着读自相矛盾（用户原话"看不懂"）。
+    # 拆成两行：抬高的进 why，安心的进 also（没有就不出这一行）。
+    reassuring = [q for q in qualifiers if _is_reassuring(q)]
+    lifted = [q for q in qualifiers if q not in reassuring]
+    explanation["why"] = "；".join(lifted)
+    explanation["also"] = "；".join(reassuring)
     # **最要紧的事实放第一行**（Opus 5.5 第 1 条）。这次就是
     # 「这个目录现在不存在，真跑也删不掉东西」——它比"要删什么"更该先被看到。
     explanation["bottom_line"] = _bottom_line(
@@ -1775,8 +1829,21 @@ def build_explain_html(explanation: dict[str, str]) -> str:
     if explanation.get("why"):
         parts.append(
             f"<p class=\"why\">为什么拦你：{_escape(explanation['why'])}</p>")
+    # 让人安心的那几项（"不递归"、文件大小）。**单独一行、弱化**——
+    # 混在"为什么拦你"里读起来自相矛盾（真机那条把"不递归"和
+    # "工作目录之外"并列，用户原话"看不懂"）。
+    if explanation.get("also"):
+        parts.append(
+            f"<p class=\"also\">另外：{_escape(explanation['also'])}</p>")
     # 你只需要想什么。单独一段 + 最显眼——这句答完用户就能决定了。
     parts.append(f"<p class=\"ask\">{_escape(explanation['ask'])}</p>")
+    # 模型的判断**排在 ask 之后、细节之前**。2026-11-29 从 details 里挪出来：
+    # 折在折叠块里等于几乎看不到，而它可能恰恰是用户最想看的那句。
+    # 仍然排在"你自己要判断什么"之后——0.6.24 的理由（"结论是别人的判断，
+    # 不该排在用户自己的依据前面"）不变，只是不再藏起来。
+    if explanation.get("conclusion"):
+        parts.append(
+            f"<p class=\"verdict\">{_escape(explanation['conclusion'])}</p>")
 
     detail: list[str] = []
     if explanation.get("tail"):
@@ -1791,9 +1858,6 @@ def build_explain_html(explanation: dict[str, str]) -> str:
             f"{_escape(explanation['all_actions'])}</p>")
     if explanation.get("model_note"):
         detail.append(f"<p class=\"src\">{_escape(explanation['model_note'])}</p>")
-    if explanation.get("conclusion"):
-        detail.append(
-            f"<p class=\"verdict\">{_escape(explanation['conclusion'])}</p>")
     if explanation.get("model_reason"):
         detail.append(
             f"<p><strong>{_escape(explanation['model_reason'])}</strong></p>")
@@ -1806,7 +1870,6 @@ def build_explain_html(explanation: dict[str, str]) -> str:
                      + "</details>")
     parts.append(f"<p class=\"hint\">{_escape(explanation['note'])}</p>")
     return "<section>" + "".join(parts) + "</section>"
-
 
 
 def build_card_actions(request_id: str) -> dict[str, dict[str, Any]]:

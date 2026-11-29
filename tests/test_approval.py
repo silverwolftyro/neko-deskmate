@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import re
 import socket
 import threading
 import time
@@ -31,6 +32,7 @@ from plugin.plugins.agent_deskmate.approval import (
     ACTION_CLASS_RECOVERABLE,
     ACTION_DENY,
     ACTION_EXPLAIN,
+    ADVICE_STATE_FALLBACK,
     ADVICE_STATE_READY,
     ADVICE_TEXT,
     APPROVE_ALLOW,
@@ -42,6 +44,7 @@ from plugin.plugins.agent_deskmate.approval import (
     AUTHORIZATION_HEADLINE,
     AUTO_LOW_RISK_ONLY,
     AUTO_OFF,
+    CARD_CSS,
     DECIDED_BY_AI,
     DECIDED_BY_AUTHORIZATION,
     DECIDED_BY_EXPIRED,
@@ -1663,6 +1666,167 @@ def test_explain_html_escapes() -> None:
                                   working_directory=None, rule="", severity="notice")
     html = build_explain_html(explanation)
     assert "<script>" not in html
+
+
+# ── 「这是什么」的层次（2026-11-29 真机截图 + Opus 5.5 五条） ────────────────
+#
+# 用户原话：「你说这样的解释有意义吗？前半段没有用，中间半段看不懂，
+# 后半段更没有什么用……他看得懂吗？他敢点吗？」
+# 下面是那次的三条具体缺陷，逐条钉住。
+
+def test_reassuring_facts_are_split_out_of_why(tmp_path: Path) -> None:
+    """缺陷一：「不递归」和文件大小曾排在「为什么拦你」里。
+
+    真机那条是「工作目录之外；不递归；不可恢复；8.1 KiB」——一条抬高风险、
+    一条让人安心，并列在一行里读起来自相矛盾。现在拆成两行。
+    """
+    target = tmp_path / "activity.xlsx"
+    target.write_text("x" * 8294, encoding="utf-8")
+    explanation = explain_request(
+        tool_name="Bash", tool_summary=f"Bash: rm -f {target}",
+        working_directory=str(tmp_path), rule="delete", severity="critical",
+        command=f"rm -f {target}")
+    # 抬高风险的那几条留在 why
+    assert "不可恢复" in explanation["why"]
+    # 安心的那几条单独一行，且**不在** why 里
+    assert "不递归" in explanation["also"]
+    assert "不递归" not in explanation["why"]
+    assert "KiB" in explanation["also"]
+    assert "KiB" not in explanation["why"]
+    # 在工作目录内是好事，不是拦你的理由
+    assert "本会话工作目录内" in explanation["also"]
+
+
+def test_being_inside_the_working_directory_is_not_a_reason_to_stop(
+        tmp_path: Path) -> None:
+    """同上的单点版：工作目录内 ≠ 拦你的理由。
+
+    这条单独拎出来，是因为它是**安全方向**的：默认未列出的限定语进
+    ``why``（见 ``_is_reassuring`` 的默认方向），所以只有明确登记为
+    安心的才会被挪走。以后新增判据忘记登记，最多是多一条红字，
+    不会把风险信息静默降级成安慰话。
+    """
+    target = tmp_path / "a.txt"
+    target.write_text("hello", encoding="utf-8")
+    explanation = explain_request(
+        tool_name="Bash", tool_summary=f"Bash: rm -f {target}",
+        working_directory=str(tmp_path), rule="delete", severity="critical",
+        command=f"rm -f {target}")
+    assert "本会话工作目录内" not in explanation["why"]
+    assert explanation["why"], "没有抬高风险的判据时 why 该是空的"
+
+
+def test_the_verdict_is_not_hidden_inside_details() -> None:
+    """缺陷二：「模型的判断」曾折在折叠块里，等于几乎看不到。
+
+    它可能恰恰是用户最想看的那句。现在渲染在 ask 之后、细节之前——
+    仍然排在"你自己要判断什么"后面（0.6.24：结论是别人的判断，
+    不该排在用户自己的依据前面），只是不再藏起来。
+    """
+    explanation = explain_request(
+        tool_name="Bash", tool_summary="Bash: rm -rf build/",
+        working_directory=r"D:\workspace", rule="delete", severity="critical",
+        command="rm -rf build/", model_reason="只读命令，无副作用",
+        conclusion=CONCLUSION_DENY, advice_state=ADVICE_STATE_READY)
+    assert explanation["conclusion"], "这条用例没产出模型的判断，测试没意义"
+    html = build_explain_html(explanation)
+    head, _, details = html.partition("<details>")
+    assert explanation["conclusion"] in head, "结论被折进 details 了"
+    assert explanation["conclusion"] not in details
+    # 顺序：用户自己的判断依据（ask）在前，别人的判断（conclusion）在后
+    assert head.index(explanation["ask"]) < head.index(explanation["conclusion"])
+
+
+def test_no_advice_means_no_verdict_line() -> None:
+    """没拿到模型建议时，「模型的判断」整行不出现。
+
+    建议层降级（没 key / 没签字 / 调用失败 / 状态未知）时说"建议允许"
+    是替用户省掉最不该省的那一步。这条守着新位置没把闸门绕过去。
+    """
+    for state in (ADVICE_STATE_FALLBACK, "unauthorized", "no_key",
+                  "pending_backend", ""):
+        explanation = explain_request(
+            tool_name="Bash", tool_summary="Bash: rm -rf build/",
+            working_directory=r"D:\workspace", rule="delete", severity="critical",
+            command="rm -rf build/", conclusion=CONCLUSION_ALLOW,
+            advice_state=state)
+        assert "conclusion" not in explanation, f"{state} 下仍然给出了结论"
+
+
+def test_the_bottom_line_does_not_repeat_no_recycle_bin(tmp_path: Path) -> None:
+    """缺陷三：「没有回收站」在同一张卡上说了两遍。
+
+    第一行说"删了找不回来，没有回收站"，第二行又说"而且不进回收站"——
+    让用户把同一件事读两次。现在第一行只说"找不回来"。
+    """
+    # 目标必须真的存在，否则第一行说的是另一件事（"目标不存在"优先）
+    target = tmp_path / "x.txt"
+    target.write_text("x", encoding="utf-8")
+    outside = tmp_path.parent / "elsewhere" / "x.txt"
+    outside.parent.mkdir(parents=True, exist_ok=True)
+    outside.write_text("x", encoding="utf-8")
+    explanation = explain_request(
+        tool_name="Bash", tool_summary=f"Bash: rm -f {outside}",
+        working_directory=str(tmp_path), rule="delete", severity="critical",
+        command=f"rm -f {outside}")
+    assert "回收站" not in explanation["bottom_line"]
+    assert "回收站" in explanation["does"]
+    # 不可恢复那条优先于"不在项目里"（_bottom_line 的顺序即优先级），
+    # 但两种情况下第一行都不该出现"没有回收站"——does 那一行已经说了。
+    assert explanation["bottom_line"] in (
+        "删了就找不回来。", "它不在你的项目里。")
+    assert "工作目录之外" in explanation["why"]
+
+
+def test_a_long_path_is_not_reported_as_missing(tmp_path: Path) -> None:
+    """2026-11-29 发现的**假安慰**：路径超过 80 字时 stat 的是截断版。
+
+    ``CommandFacts.targets`` 给人看，被截到 ``COMMAND_DISPLAY_MAX`` 字；
+    ``file_facts`` 原来拿它去 stat，Windows 上一条 79 字以上的路径
+    遍地都是，于是必然返回「目标不存在」→ 第一行变成
+    「这个目标现在不存在，真跑起来也删不掉东西」——**文件明明在**。
+
+    这不是排版问题：在一张高危审批卡上告诉用户"删不掉东西"，
+    是往"敢点允许"的方向推。所以 stat 改用 ``raw_targets``。
+    """
+    deep = tmp_path
+    for level in ("a-fairly-deep-directory-name", "another-fairly-deep-one",
+                  "and-a-third-one-for-good-measure"):
+        deep = deep / level
+    deep.mkdir(parents=True, exist_ok=True)
+    target = deep / "activity-signup-optimized.xlsx"
+    target.write_text("x" * 8294, encoding="utf-8")
+    assert len(str(target)) > 80, "这条用例要的是一条超过展示上限的路径"
+
+    explanation = explain_request(
+        tool_name="Bash", tool_summary=f"Bash: rm -f {target}",
+        working_directory=str(tmp_path), rule="delete", severity="critical",
+        command=f"rm -f {target}")
+    assert "目标不存在" not in explanation["also"]
+    assert "目标不存在" not in explanation["why"]
+    assert explanation["bottom_line"] != "这个目标现在不存在，真跑起来也删不掉东西。"
+    # 大小照样报得出来（走 also 那一行）
+    assert "KiB" in explanation["also"]
+
+
+def test_every_class_the_explain_card_uses_has_a_style() -> None:
+    """不变式：卡片用了 class 就必须有样式。
+
+    2026-11-29 发现 ``.lead`` / ``.why`` / ``.ask`` 用了很久却一条样式都
+    没有——整张卡是同号灰字同一个 13px，用户跳读时抓不到主次。
+    "看不懂"里有一部分是这个，不是文字写得不好。所以这条盯住：
+    以后再加 class 忘了写 CSS，测试当场红。
+    """
+    explanation = explain_request(
+        tool_name="Bash", tool_summary="Bash: rm -rf build/",
+        working_directory=r"D:\workspace", rule="delete", severity="critical",
+        command="rm -rf build/", model_reason="只读命令，无副作用")
+    html = build_explain_html(explanation)
+    used = set(re.findall(r'class="([^"]+)"', html))
+    assert used, "一条 class 都没用到，正则或卡片坏了"
+    missing = [name for name in sorted(used) if f".{name} " not in CARD_CSS
+               and f".{name}{{" not in CARD_CSS]
+    assert not missing, f"这些 class 没有样式：{missing}"
 
 
 # ── 显式授权（规格 §2 硬规则 2） ───────────────────────────────────────────
