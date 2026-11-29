@@ -62,6 +62,7 @@ from .adapters.claude_code import (
     iter_transcript_files,
     read_new_transcript_events,
 )
+from .adapters.codex import DEFAULT_SESSIONS_DIR
 from .adapters.discovery import discover_agents
 from .adapters.gateway import GatewayReadError, current_watermark, read_new_gateway_events
 from .adapters.sessions import (
@@ -1336,12 +1337,44 @@ class AgentDeskmatePlugin(NekoPluginBase):
             "自己接手，插件不代你判断，也不把「一直没点」记成拒绝。"
             "卡片上点「这是什么」可以看到这段说明、会话与工作目录。"
         )
+        self._log_codex_source_hint(config)
         # P2：「怎么关」**不在这里说**——搬到 _log_auto_allow_setting_line()，
         # 由 on_startup 在 _start_approval_service() 之后调。
         # 原来它就写在本方法里，而 on_startup 的顺序是"先 _log_first_run_hint、
         # 后 _start_approval_service"，于是 self._approval 恒为 None，
         # 那一行一次都没打印过（B12 P0-3）。死代码比没有代码更坏：
         # 它让人以为"怎么关"已经告诉过用户了。
+
+    def _log_codex_source_hint(self, config: dict[str, Any]) -> None:
+        """本机有 Codex 会话记录、但没配观测源时，提示一次。
+
+        **为什么值得单独一句**：`codex_sessions_dir` 默认不生效
+        （D 批的决定：没有配置就没有适配器，不在代码里硬编码兜底路径）。
+        于是本机明明有 `~/.codex/sessions`、也装了 codex，三角色播报却一条都没有——
+        而用户从界面上看到的只是"暂无数据源"，不知道差一行配置。
+
+        **只打日志，不播报**（同 `_log_first_run_hint`：这是配置建议，
+        按红线 1 不能走 push_message）。也**不自动开**：观测源要用户自己选，
+        替他打开一个他没要的观测源，比不提示更糟。
+
+        **只在目录里真有 rollout 时才说**：光有个空目录不说明用户在跑 codex。
+        """
+        watch = _watch_section(config)
+        if str(watch.get("codex_sessions_dir") or "").strip():
+            return                      # 配了（哪怕配错）——那不是本条提示的事
+        default = Path(DEFAULT_SESSIONS_DIR.replace("~", str(Path.home())))
+        try:
+            if not default.is_dir() or not any(default.rglob("rollout-*.jsonl")):
+                return
+        except OSError:
+            return                      # 读不了就不猜：本机装没装 codex 说不清
+        self.logger.info(
+            "提示：检测到本机有 Codex 会话记录（{}），但未配置 "
+            "[agent_deskmate.watch] codex_sessions_dir，这一路暂时不观测。"
+            "想看到 Codex 的动作/结果/轮次，在配置里加一行 "
+            "codex_sessions_dir = \"~/.codex/sessions\"（详见 config.example.toml）。",
+            default,
+        )
 
     def _log_auto_allow_setting_line(self) -> None:
         """设置页常驻那一行的日志版：自动放行开着没有、怎么关（P2）。
