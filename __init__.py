@@ -114,6 +114,11 @@ from .broadcast import (
     render_text,
     speak,
 )
+from .codex_hooksetup import (
+    CODEX_RELAY_SCRIPT_NAME,
+    codex_hooks_path,
+    codex_relay_script,
+)
 from .commands import (
     COMMAND_DISPLAY_MAX,
     CONCLUSION_UNSURE,
@@ -1197,6 +1202,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
             self._approval = None
             return
         self._check_installed_hook_port(port)
+        self._check_codex_relay()
         if timeout >= HOOK_TIMEOUT_SECONDS:
             self.logger.error(
                 "approval.timeout_mark_expired={}s 不小于 hooks.json 的 hook 超时 {}s，"
@@ -1244,6 +1250,67 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # 用方法名而不是数字级别：测试桩的 logger 只有 info/warning/error。
         getattr(self.logger, health.log_method)(
             health.log_message, *health.log_args)
+
+    def _check_codex_relay(self) -> None:
+        """启动自检 · Codex 那条中继：副本在不在、过不过期。
+
+        **为什么单独一个方法而不并进 ``_check_installed_hook_port``**：
+        那边判的是 Claude Code 的 `settings.json`，用的是 `hookhealth.classify_hook`
+        那一整套判据；Codex 这边只有一件事——「`~/.codex/hooks.json` 里写着的那份
+        中继脚本还在不在、是不是当前版本」。两件事的判据不同，合成一个方法
+        就是两套判据共用一个名字（B8 同类缺陷）。
+
+        **为什么必须在启动时修**：数据目录里的中继副本不会自己更新。
+        插件升级改了中继协议、而 codex 的 hook 还指向旧副本时，症状是
+        「Codex 那边什么都不弹」——而 `~/.codex/hooks.json` 是用户全局配置，
+        我们看不见它坏了。所以每次启动都对一次，坏了当场重写 + 告警。
+
+        **hooks.json 不存在就什么都不做**：没配 codex 观测源是本机的常态，
+        不该为一个不存在的配置刷日志。
+        """
+        try:
+            config = codex_hooks_path()
+        except OSError as exc:
+            self.logger.warning("读不到 Codex 的 hooks 配置路径（{}）：{}",
+                                type(exc).__name__, exc)
+            return
+        if not config.is_file():
+            return
+        try:
+            referenced = codex_relay_script(config)
+        except (OSError, ValueError) as exc:
+            # 解析不出路径 ≠ 没装。**不许静默**：那是用户装了但装歪了，
+            # 而他看到的症状同样是"Codex 那边什么都不弹"。
+            self.logger.warning(
+                "Codex 的 hooks 配置（{}）解析不出中继脚本路径（{}）：{}。"
+                "同桌猫对 Codex 的审批不会生效", config, type(exc).__name__, exc)
+            return
+        if referenced is None:
+            self.logger.info(
+                "Codex 的 hooks 配置（{}）里没有同桌猫的审批中继，跳过", config)
+            return
+        source = self.plugin_dir / CODEX_RELAY_SCRIPT_NAME
+        if not source.is_file():
+            self.logger.error(
+                "Codex 审批中继的源码不在插件目录里（{}），无法同步", source)
+            return
+        try:
+            ok, why = sync_relay(source, referenced)
+        except OSError as exc:
+            self.logger.error(
+                "同步 Codex 审批中继到 {} 失败（{}）：{}",
+                referenced, type(exc).__name__, exc)
+            return
+        if ok:
+            if why:
+                self.logger.warning(
+                    "Codex 审批中继副本（{}）与插件里的版本不一致，已自动重写。"
+                    "codex 的 hook 指向的就是它，所以下一次审批起就用上新版",
+                    referenced)
+            return
+        self.logger.error(
+            "Codex 审批中继副本写不进 {}：{}。Codex 的审批请求会全部落空",
+            referenced, why)
 
     def _log_first_run_hint(self, config: dict[str, Any]) -> None:
         """首启引导：没声明 mine roots 就在日志里提示一次。
