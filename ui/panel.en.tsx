@@ -23,7 +23,9 @@ import {
   Text,
   Textarea,
   useConfirm,
+  useEffect,
   useLocalState,
+  useState,
   useToast,
 } from "@neko/plugin-ui"
 import type { PluginSurfaceProps, Tone } from "@neko/plugin-ui"
@@ -46,6 +48,41 @@ type AttentionItem = {
 
 type LogItem = { ts?: number; tone?: string; text?: string }
 
+/** What the ``codex_hook_status`` entry returns. Fields follow the entry
+ *  contract. ``state`` has exactly seven values — branch on the **name**,
+ *  never on a number: a new backend value must get copy here on purpose
+ *  instead of silently falling into "unknown". */
+type CodexHookStatus = {
+  state?: string
+  config_file?: string
+  script?: string
+  reason?: string
+}
+
+/** What ``codex_hook_install`` returns. ``needs_trust`` means one step is
+ *  still left (the trust grant inside Codex itself). */
+type CodexInstallResult = {
+  installed?: boolean
+  config_file?: string
+  backup?: string | null
+  relay_file?: string
+  port?: number
+  needs_trust?: boolean
+  message?: string
+}
+
+/** The seven states → tone. One entry per value returned by
+ *  ``codex_hooksetup.status``. */
+const CODEX_TONE: Record<string, Tone> = {
+  ready: "success",
+  not_configured: "warning",
+  unreadable: "danger",
+  missing_script: "danger",
+  missing_source: "warning",
+  outdated: "warning",
+  selfcheck_failed: "danger",
+}
+
 type SessionRow = {
   agent?: string
   short?: string
@@ -64,6 +101,12 @@ type AgentRow = {
   session_total?: number
   session_live?: number
   sessions?: SessionGlance[]
+  // Where this agent's local data lives (``data_markers`` in the discovery
+  // registry). **When the backend does not forward them these are empty and
+  // the panel renders nothing** — never pass "visible via the gateway" off
+  // as a local path.
+  home?: string
+  data?: string
 }
 
 /** 一个会话的一瞥。字段与 ``adapters/sessions.py`` 的 ``as_dict`` 对齐。 */
@@ -200,6 +243,46 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       (a: any) => a.id === id || a.entry_id === id,
     )
 
+  // ── Codex approval hook ────────────────────────────────────────────────
+  // Why the panel asks for this itself instead of waiting for panel_state:
+  // the checkup is read-only, and folding it into state would make every
+  // refresh touch two files; what the user wants is "the change shows up
+  // the moment I click install". No guessing: when the answer does not
+  // arrive (plugin stopped / entry not exposed) treat it as "not known
+  // yet", grey the button by the same rule as the Claude Code one, and
+  // never paint a fake "installed" on the screen.
+  const [codexStatus, setCodexStatus] = useState<CodexHookStatus | null>(null)
+  // The trust step has to stay on screen across panel remounts: installing
+  // the hook only writes files, the trust grant happens inside the Codex
+  // TUI, and the plugin can neither click it nor probe for it.
+  const [codexTrustPending, setCodexTrustPending] = useLocalState(
+    "codex_trust_pending",
+    false,
+  )
+  const [installingCodex, setInstallingCodex] = useLocalState(
+    "installing_codex",
+    false,
+  )
+
+  const loadCodexStatus = async () => {
+    if (!hasAction("codex_hook_status")) return
+    try {
+      const res = await props.api.call("codex_hook_status", {}, {})
+      if (res && typeof res === "object") {
+        setCodexStatus(res as CodexHookStatus)
+      }
+    } catch (err) {
+      setCodexStatus(null)
+    }
+  }
+
+  // ``running`` is in the deps: the panel is usually mounted before the
+  // plugin starts, so that first ask fails; ask again once it is up,
+  // otherwise this card waits for a manual refresh to show up.
+  useEffect(() => {
+    loadCodexStatus()
+  }, [running])
+
   const onInstallHook = async () => {
     const ok = await confirm({
       title: t("panel.action.install", { defaultValue: "装配" }) + " hook",
@@ -224,6 +307,47 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       toast.success(msg)
     } catch (err: any) {
       toast.error(installErrorText(err, running))
+    }
+  }
+
+  // Codex gets its own button next to the Claude Code one: two agents, two
+  // files, two separate trust gates. Splitting them means the user never has
+  // to guess which one "install" refers to.
+  const onInstallCodex = async () => {
+    const ok = await confirm({
+      title:
+        t("panel.action.install", { defaultValue: "装配" }) +
+        " Codex hook",
+      message:
+        "Writes Codex's ~/.codex/hooks.json (your current one is backed up first) "
+        + "and puts the relay script in the plugin data directory. One step is "
+        + "left after that: open Codex, type /hooks, press t to trust it — that "
+        + "is Codex's own safety gate, the plugin cannot press it for you, and "
+        + "whether to grant it is your call.",
+      confirmLabel: t("panel.action.install", { defaultValue: "装配" }),
+    })
+    if (!ok) return
+    setInstallingCodex(true)
+    try {
+      const res: any = await props.api.call(
+        "codex_hook_install",
+        {},
+        { userInitiated: true },
+      )
+      await props.api.refresh()
+      await loadCodexStatus()
+      if (res && typeof res === "object" && res.needs_trust) {
+        setCodexTrustPending(true)
+      }
+      const msg =
+        res && typeof res === "object" && "message" in res
+          ? String(res.message)
+          : "Installed. One step left: open Codex, type /hooks, press t to trust it."
+      toast.success(msg)
+    } catch (err: any) {
+      toast.error(installErrorText(err, running))
+    } finally {
+      setInstallingCodex(false)
     }
   }
 
@@ -348,6 +472,13 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   )
 
   const hookTone: Tone = hook.state === "ok" ? "success" : toneOf(hook.tone)
+  // The Codex checkup arrives asynchronously; with no answer yet this card is
+  // not rendered at all — parking a "needs install" badge there would be
+  // passing a guess off as a fact (same reasoning as red line 3).
+  const codexState = codexStatus ? codexStatus.state || "" : ""
+  const codexTone: Tone = codexStatus
+    ? CODEX_TONE[codexState] || "default"
+    : "default"
   const cards = (
     <Grid cols={2}>
       <StatCard
@@ -363,6 +494,22 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
           />
         }
       />
+      {/* The card above is Claude Code's. Each agent has its own approval
+          path; putting them side by side stops anyone from reading that one
+          tile as covering both. */}
+      {hasAction("codex_hook_status") && codexStatus ? (
+        <StatCard
+          label={t("panel.codex.card", { defaultValue: "Codex 审批" })}
+          value={
+            <StatusBadge
+              tone={codexTone}
+              label={t("panel.codex.state." + codexState, {
+                defaultValue: "还没查到",
+              })}
+            />
+          }
+        />
+      ) : null}
       <StatCard
         label={t("panel.card.roots", { defaultValue: "高危归因" })}
         value={
@@ -394,6 +541,22 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
           {t("panel.action.install", { defaultValue: "装配" })} hook
         </Button>
       ) : null}
+      {/* The Codex one sits next to it: each agent writes its own file and
+          has its own trust gate, so two buttons mean the user never has to
+          guess which one "install" means. When the checkup has not answered
+          yet (status empty) the button still shows — what greys it out is
+          the plugin being stopped, the same rule as the Claude Code one. */}
+      {hasAction("codex_hook_install") && codexState !== "ready" ? (
+        <Button
+          tone="primary"
+          onClick={onInstallCodex}
+          disabled={!running || installingCodex}
+        >
+          {installingCodex
+            ? t("panel.codex.installing", { defaultValue: "装配中…" })
+            : t("panel.codex.install", { defaultValue: "装配 Codex hook" })}
+        </Button>
+      ) : null}
       {roots.length === 0 ? (
         <Button
           tone="primary"
@@ -410,11 +573,111 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     </Inline>
   )
 
+  // One line per state. **Every line has to be actionable**: say where to
+  // click and what clicking does, instead of "state abnormal", which only
+  // leaves the user staring at it.
+  const codexHint = (): string => {
+    switch (codexState) {
+      case "ready":
+        return t("panel.codex.hint.ready", {
+          defaultValue:
+            "Installed: Codex approval requests now come to you first, and you click allow or deny.",
+        })
+      case "not_configured":
+        return t("panel.codex.hint.not_configured", {
+          defaultValue:
+            "Codex approvals currently only use its own dialog — the plugin can neither see nor block them. Click \"Install Codex hook\" above and we write the file; you do not have to create anything yourself.",
+        })
+      case "unreadable":
+        return t("panel.codex.hint.unreadable", {
+          defaultValue:
+            "The config file yields no relay path, most likely hand-edited into something broken. Click \"Install Codex hook\" to write a fresh one — your current file is backed up first.",
+        })
+      case "missing_script":
+        return t("panel.codex.hint.missing_script", {
+          defaultValue:
+            "The relay script the config points at is gone (a cleanup tool may have removed it). Click \"Install Codex hook\" to write it again — nothing to do by hand.",
+        })
+      case "missing_source":
+        return t("panel.codex.hint.missing_source", {
+          defaultValue:
+            "The plugin directory has no relay source, so this install is incomplete. Reinstall or update the plugin, then click \"Install Codex hook\".",
+        })
+      case "outdated":
+        return t("panel.codex.hint.outdated", {
+          defaultValue:
+            "The config points at an older relay, so the next approval would speak the old protocol. Click \"Install Codex hook\" to update it to the current one.",
+        })
+      case "selfcheck_failed":
+        return t("panel.codex.hint.selfcheck_failed", {
+          defaultValue:
+            "The relay is there but does not pass its own self-check. Check the Log tab for which line failed; if that does not settle it, click \"Install Codex hook\" to rewrite it.",
+        })
+      default:
+        return t("panel.codex.hint.unknown", {
+          defaultValue:
+            "The Codex approval status is not known yet. Take another look once the plugin is running; if it stays unknown, check the Log tab.",
+        })
+    }
+  }
+
+  const codexCard = hasAction("codex_hook_status") && codexStatus ? (
+    <Card title={t("panel.codex.title", { defaultValue: "Codex 审批 hook" })}>
+      <Stack gap="sm">
+        <Inline gap="sm">
+          <StatusBadge
+            tone={codexTone}
+            label={t("panel.codex.state." + codexState, {
+              defaultValue: "还没查到",
+            })}
+          />
+        </Inline>
+        <Text>{codexHint()}</Text>
+        {codexState !== "ready" ? (
+          <Text>
+            {t("panel.codex.badge_caveat", {
+              defaultValue:
+                "Until this is installed, the \"fully observed\" badge on the Codex row above only covers its session records — approvals reach you once the hook is in place.",
+            })}
+          </Text>
+        ) : null}
+        {codexStatus.config_file ? (
+          <Text>
+            {t("panel.codex.config_file", {
+              defaultValue: "Config file: {path}",
+              path: String(codexStatus.config_file),
+            })}
+          </Text>
+        ) : null}
+        {/* The trust step has to stay on screen rather than live one second
+            inside the success toast: it happens inside Codex's own UI, the
+            plugin can neither click nor probe it, and "not trusted" looks
+            exactly like "not installed". */}
+        {codexTrustPending && codexState !== "ready" ? (
+          <Alert
+            tone="info"
+            message={t("panel.codex.needs_trust", {
+              defaultValue:
+                "One step left: open Codex, type /hooks, press t to trust it. That is Codex's own safety gate — the plugin cannot press it for you, and granting it is your decision. Until you do, approvals keep going through Codex's native dialog.",
+            })}
+          />
+        ) : null}
+        <Text>
+          {t("panel.codex.no_retro", {
+            defaultValue:
+              "Sessions already running when you install will not get approvals backfilled — the hook only catches requests that happen afterwards. That is deliberate, not broken.",
+          })}
+        </Text>
+      </Stack>
+    </Card>
+  ) : null
+
   const statusTab = (
     <Stack gap="md">
       {statusStrip}
       {cards}
       {actionRow}
+      {codexCard}
       {agents.length > 0 ? (
         <Card title={t("panel.card.agents", { defaultValue: "本机 Agent" })}>
           <Stack gap="sm">
@@ -436,6 +699,19 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
                 blind: String(summary.blind || 0),
               })}
             </Text>
+            {/* The summary line describes badges, and a badge describes "what
+                can be read". Codex's "fully observed" only connects to
+                approvals once the hook is installed — without it that badge
+                does not mean the same thing as everyone else's. This line is
+                what keeps the summary from overclaiming. */}
+            {summary.full > 0 && hasAction("codex_hook_status") ? (
+              <Text>
+                {t("panel.agents.summary_caveat", {
+                  defaultValue:
+                    "\"Fully observed\" only means this agent's records are readable and structured enough for approval cards; for Codex, approvals also need the hook installed — see \"Codex approval hook\" above.",
+                })}
+              </Text>
+            ) : null}
             {agents.map((a: AgentRow, i: number) => (
               <Stack key={i} gap="sm">
                 <Inline gap="sm">
@@ -448,6 +724,27 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
                   <Text>{a.label || "agent"}</Text>
                 </Inline>
                 {a.detail ? <Text>{a.detail}</Text> : null}
+                {/* Where the data lives. Discovery already found it on its own
+                    (the user should not have to know paths like
+                    ~/.codex/sessions); when the backend does not forward
+                    these, neither line renders — never pass "visible via the
+                    gateway" off as a local path. */}
+                {a.data ? (
+                  <Text>
+                    {t("panel.agents.data_at", {
+                      defaultValue: "数据在 {path}",
+                      path: String(a.data),
+                    })}
+                  </Text>
+                ) : null}
+                {a.home ? (
+                  <Text>
+                    {t("panel.agents.home_at", {
+                      defaultValue: "家目录在 {path}",
+                      path: String(a.home),
+                    })}
+                  </Text>
+                ) : null}
                 {a.session_total ? (
                   <Text>
                     {t("panel.agents.session_count", {
@@ -862,19 +1159,15 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
                   + "nothing you click affects Claude Code.",
               })}
             </Text>
-            <Button
-              onClick={onViewProbe}
-              disabled={probing}
-              label={
-                probing
-                  ? t("panel.settings.view_probe_running", {
-                      defaultValue: "Popping…",
-                    })
-                  : t("panel.settings.view_probe_go", {
-                      defaultValue: "Pop a probe view",
-                    })
-              }
-            />
+            <Button onClick={onViewProbe} disabled={probing}>
+              {probing
+                ? t("panel.settings.view_probe_running", {
+                    defaultValue: "Popping…",
+                  })
+                : t("panel.settings.view_probe_go", {
+                    defaultValue: "Pop a probe view",
+                  })}
+            </Button>
           </Stack>
         </Card>
       ) : null}

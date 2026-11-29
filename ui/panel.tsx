@@ -15,7 +15,9 @@ import {
   Text,
   Textarea,
   useConfirm,
+  useEffect,
   useLocalState,
+  useState,
   useToast,
 } from "@neko/plugin-ui"
 import type { PluginSurfaceProps, Tone } from "@neko/plugin-ui"
@@ -38,6 +40,38 @@ type AttentionItem = {
 
 type LogItem = { ts?: number; tone?: string; text?: string }
 
+/** ``codex_hook_status`` 的返回。字段与入口契约对齐。
+ *  ``state`` 只有七个取值，**按名字分支，不按数字**——
+ *  后端加新取值时要显式补文案，别让它落进"未知"里假装没事。 */
+type CodexHookStatus = {
+  state?: string
+  config_file?: string
+  script?: string
+  reason?: string
+}
+
+/** ``codex_hook_install`` 的返回。``needs_trust`` 为真时还剩授信那一步。 */
+type CodexInstallResult = {
+  installed?: boolean
+  config_file?: string
+  backup?: string | null
+  relay_file?: string
+  port?: number
+  needs_trust?: boolean
+  message?: string
+}
+
+/** 七个 state → 色调。与 ``codex_hooksetup.status`` 的返回值一一对应。 */
+const CODEX_TONE: Record<string, Tone> = {
+  ready: "success",
+  not_configured: "warning",
+  unreadable: "danger",
+  missing_script: "danger",
+  missing_source: "warning",
+  outdated: "warning",
+  selfcheck_failed: "danger",
+}
+
 type SessionRow = {
   agent?: string
   short?: string
@@ -56,6 +90,10 @@ type AgentRow = {
   session_total?: number
   session_live?: number
   sessions?: SessionGlance[]
+  // 本地数据落在哪（发现层登记表里的 ``data_markers``）。**后端没转发时
+  // 这两个字段是空的，面板就什么都不显示**——不拿"经网关可见"冒充本机路径。
+  home?: string
+  data?: string
 }
 
 /** 一个会话的一瞥。字段与 ``adapters/sessions.py`` 的 ``as_dict`` 对齐。 */
@@ -191,6 +229,41 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       (a: any) => a.id === id || a.entry_id === id,
     )
 
+  // ── Codex 审批 hook ────────────────────────────────────────────────────
+  // 为什么面板自己问一次而不等 panel_state：体检是**只读**的，塞进 state
+  // 会让每次刷新都顺带盘两个文件；而用户要的是"点完装配立刻看得出变化"。
+  // 状态不猜：问不到（插件没跑 / 入口没暴露）就当"还不知道"，
+  // 按钮按 CC 那条的规矩置灰，不摆一个假的"已装配"在脸上。
+  const [codexStatus, setCodexStatus] = useState<CodexHookStatus | null>(null)
+  // 授信那一步跨面板重开也要留着说：装完 hook 只是写完文件，
+  // 授信发生在 Codex TUI 里，插件既点不了也探不到。
+  const [codexTrustPending, setCodexTrustPending] = useLocalState(
+    "codex_trust_pending",
+    false,
+  )
+  const [installingCodex, setInstallingCodex] = useLocalState(
+    "installing_codex",
+    false,
+  )
+
+  const loadCodexStatus = async () => {
+    if (!hasAction("codex_hook_status")) return
+    try {
+      const res = await props.api.call("codex_hook_status", {}, {})
+      if (res && typeof res === "object") {
+        setCodexStatus(res as CodexHookStatus)
+      }
+    } catch (err) {
+      setCodexStatus(null)
+    }
+  }
+
+  // ``running`` 进 deps：面板常在插件启动前就挂上了，那一次问不到；
+  // 插件起来了要再问一遍，否则这张卡要等手动刷新才出现。
+  useEffect(() => {
+    loadCodexStatus()
+  }, [running])
+
   const onInstallHook = async () => {
     const ok = await confirm({
       title: t("panel.action.install", { defaultValue: "装配" }) + " hook",
@@ -215,6 +288,45 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       toast.success(msg)
     } catch (err: any) {
       toast.error(installErrorText(err, running))
+    }
+  }
+
+  // Codex 那条与 CC 那条是两套文件、两套授信门，按钮并排放：
+  // 用户要同时开着两个 agent 时，不该猜"装配"到底装的是哪个。
+  const onInstallCodex = async () => {
+    const ok = await confirm({
+      title:
+        t("panel.action.install", { defaultValue: "装配" }) +
+        " Codex hook",
+      message:
+        "会写 Codex 的 ~/.codex/hooks.json（写之前先备份原来的），" +
+        "并把中继脚本放进插件数据目录。装完还差一步：打开 Codex 打 /hooks，" +
+        "按 t 授信——那是 Codex 自己的安全门，插件不能替你点，" +
+        "授不授由你定。",
+      confirmLabel: t("panel.action.install", { defaultValue: "装配" }),
+    })
+    if (!ok) return
+    setInstallingCodex(true)
+    try {
+      const res: any = await props.api.call(
+        "codex_hook_install",
+        {},
+        { userInitiated: true },
+      )
+      await props.api.refresh()
+      await loadCodexStatus()
+      if (res && typeof res === "object" && res.needs_trust) {
+        setCodexTrustPending(true)
+      }
+      const msg =
+        res && typeof res === "object" && "message" in res
+          ? String(res.message)
+          : "已装配。还差一步：打开 Codex 打 /hooks，按 t 授信。"
+      toast.success(msg)
+    } catch (err: any) {
+      toast.error(installErrorText(err, running))
+    } finally {
+      setInstallingCodex(false)
     }
   }
 
@@ -338,6 +450,12 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   )
 
   const hookTone: Tone = hook.state === "ok" ? "success" : toneOf(hook.tone)
+  // Codex 的体检是异步问来的，没问到就不渲染这张卡——
+  // 摆一个"需要装配"在那儿，等于拿猜测当事实（红线 3 的同一条理由）。
+  const codexState = codexStatus ? codexStatus.state || "" : ""
+  const codexTone: Tone = codexStatus
+    ? CODEX_TONE[codexState] || "default"
+    : "default"
   const cards = (
     <Grid cols={2}>
       <StatCard
@@ -353,6 +471,21 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
           />
         }
       />
+      {/* 上面那张是 Claude Code 的。两个 agent 各有一条审批路，
+          并排放才不会让人以为"审批功能"那一格把两个都代表了。 */}
+      {hasAction("codex_hook_status") && codexStatus ? (
+        <StatCard
+          label={t("panel.codex.card", { defaultValue: "Codex 审批" })}
+          value={
+            <StatusBadge
+              tone={codexTone}
+              label={t("panel.codex.state." + codexState, {
+                defaultValue: "还没查到",
+              })}
+            />
+          }
+        />
+      ) : null}
       <StatCard
         label={t("panel.card.roots", { defaultValue: "高危归因" })}
         value={
@@ -384,6 +517,21 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
           {t("panel.action.install", { defaultValue: "装配" })} hook
         </Button>
       ) : null}
+      {/* Codex 那条并排：两个 agent 各写一个文件、各有一道授信门，
+          分成两个按钮，用户才不用猜"装配"装的是哪一个。
+          体检还没问到（状态为空）时照样显示——置灰的理由是插件没在跑，
+          与 CC 那条同一条规矩。 */}
+      {hasAction("codex_hook_install") && codexState !== "ready" ? (
+        <Button
+          tone="primary"
+          onClick={onInstallCodex}
+          disabled={!running || installingCodex}
+        >
+          {installingCodex
+            ? t("panel.codex.installing", { defaultValue: "装配中…" })
+            : t("panel.codex.install", { defaultValue: "装配 Codex hook" })}
+        </Button>
+      ) : null}
       {roots.length === 0 ? (
         <Button
           tone="primary"
@@ -400,11 +548,120 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     </Inline>
   )
 
+  // 七个 state 的一句话。**每条都要能执行**：说清"点哪里、点了会发生什么"，
+  // 而不是"状态异常"这种只能让人干瞪着的话。
+  const codexHint = (): string => {
+    switch (codexState) {
+      case "ready":
+        return t("panel.codex.hint.ready", {
+          defaultValue:
+            "装好了：Codex 的审批请求会先送到你面前，由你点允许或拒绝。",
+        })
+      case "not_configured":
+        return t("panel.codex.hint.not_configured", {
+          defaultValue:
+            "Codex 的审批现在只用它自己的弹窗，插件看不见也拦不住。"
+            + "点上面的「装配 Codex hook」，文件我们写，你不用自己建。",
+        })
+      case "unreadable":
+        return t("panel.codex.hint.unreadable", {
+          defaultValue:
+            "配置文件读不出中继路径，多半是被手改坏了。点「装配 Codex hook」"
+            + "重写一份，改之前会备份你现在这份。",
+        })
+      case "missing_script":
+        return t("panel.codex.hint.missing_script", {
+          defaultValue:
+            "配置文件指着的中继脚本不在了（可能是清理工具删的）。"
+            + "点「装配 Codex hook」重新写一份，不用自己动手。",
+        })
+      case "missing_source":
+        return t("panel.codex.hint.missing_source", {
+          defaultValue:
+            "插件目录里没有中继源码，这次装得不完整。重装或更新插件，"
+            + "然后再点「装配 Codex hook」。",
+        })
+      case "outdated":
+        return t("panel.codex.hint.outdated", {
+          defaultValue:
+            "配置文件指着的中继还是旧版，下一次审批会拿旧协议说话。"
+            + "点「装配 Codex hook」更新成现在这份。",
+        })
+      case "selfcheck_failed":
+        return t("panel.codex.hint.selfcheck_failed", {
+          defaultValue:
+            "中继在，但它自己跑不过自检。先翻「日志」页看是哪一句；"
+            + "不行就点「装配 Codex hook」重写一份。",
+        })
+      default:
+        return t("panel.codex.hint.unknown", {
+          defaultValue:
+            "还没查到 Codex 审批的状态。插件启动之后再看一眼；"
+            + "一直查不到就翻「日志」页。",
+        })
+    }
+  }
+
+  const codexCard = hasAction("codex_hook_status") && codexStatus ? (
+    <Card title={t("panel.codex.title", { defaultValue: "Codex 审批 hook" })}>
+      <Stack gap="sm">
+        <Inline gap="sm">
+          <StatusBadge
+            tone={codexTone}
+            label={t("panel.codex.state." + codexState, {
+              defaultValue: "还没查到",
+            })}
+          />
+        </Inline>
+        <Text>{codexHint()}</Text>
+        {codexState !== "ready" ? (
+          <Text>
+            {t("panel.codex.badge_caveat", {
+              defaultValue:
+                "没装好之前，上面「本机 Agent」里 Codex 那一行的「完整观测」"
+                + "只到会话记录为止——审批要等 hook 装好才会送到你面前。",
+            })}
+          </Text>
+        ) : null}
+        {codexStatus.config_file ? (
+          <Text>
+            {t("panel.codex.config_file", {
+              defaultValue: "配置文件：{path}",
+              path: String(codexStatus.config_file),
+            })}
+          </Text>
+        ) : null}
+        {/* 授信那一步必须留在屏幕上，不能只在装配成功的那枚 toast 里
+            亮一秒——它发生在 Codex 自己的界面里，插件点不到也探不到，
+            而"没授信"看起来跟"没装配"一模一样。 */}
+        {codexTrustPending && codexState !== "ready" ? (
+          <Alert
+            tone="info"
+            message={t("panel.codex.needs_trust", {
+              defaultValue:
+                "还差最后一步：打开 Codex，打 /hooks，按 t 授信。"
+                + "那是 Codex 自己的安全门——插件不能替你点，"
+                + "授不授是你的决定。授完之前，审批还走 Codex 原生弹窗。",
+            })}
+          />
+        ) : null}
+        <Text>
+          {t("panel.codex.no_retro", {
+            defaultValue:
+              "装配之前就已经开着的会话不会补送审批——hook 只拦之后发生的"
+              + "请求。这是故意的，不是坏了。",
+          })}
+        </Text>
+      </Stack>
+    </Card>
+  ) : null
+
   const statusTab = (
     <Stack gap="md">
       {statusStrip}
       {cards}
       {actionRow}
+      {codexCard}
       {agents.length > 0 ? (
         <Card title={t("panel.card.agents", { defaultValue: "本机 Agent" })}>
           <Stack gap="sm">
@@ -426,6 +683,18 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
                 blind: String(summary.blind || 0),
               })}
             </Text>
+            {/* 汇总说的是徽标，徽标说的是"读得到什么"。
+                Codex 的「完整观测」要靠 hook 才连得上审批，没装的时候
+                它跟别家的 full 不是一回事——这句话就是防那句汇总说瞎话。 */}
+            {summary.full > 0 && hasAction("codex_hook_status") ? (
+              <Text>
+                {t("panel.agents.summary_caveat", {
+                  defaultValue:
+                    "「完整观测」只说明这个 agent 的记录读得到、结构也够出审批卡；"
+                    + "其中 Codex 的审批还要 hook 装好才连得上，见上面「Codex 审批 hook」。",
+                })}
+              </Text>
+            ) : null}
             {agents.map((a: AgentRow, i: number) => (
               <Stack key={i} gap="sm">
                 <Inline gap="sm">
@@ -438,6 +707,25 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
                   <Text>{a.label || "agent"}</Text>
                 </Inline>
                 {a.detail ? <Text>{a.detail}</Text> : null}
+                {/* 数据落在哪。发现层已经自己找过了（用户不必知道
+                    ~/.codex/sessions 这种路径），后端没转发时这两行
+                    整个不渲染——不拿"经网关可见"冒充本机路径。 */}
+                {a.data ? (
+                  <Text>
+                    {t("panel.agents.data_at", {
+                      defaultValue: "数据在 {path}",
+                      path: String(a.data),
+                    })}
+                  </Text>
+                ) : null}
+                {a.home ? (
+                  <Text>
+                    {t("panel.agents.home_at", {
+                      defaultValue: "家目录在 {path}",
+                      path: String(a.home),
+                    })}
+                  </Text>
+                ) : null}
                 {a.session_total ? (
                   <Text>
                     {t("panel.agents.session_count", {
@@ -836,19 +1124,15 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
                   + "并改卡片。它不对应任何真实请求，点哪个都不会影响 Claude Code。",
               })}
             </Text>
-            <Button
-              onClick={onViewProbe}
-              disabled={probing}
-              label={
-                probing
-                  ? t("panel.settings.view_probe_running", {
-                      defaultValue: "弹…",
-                    })
-                  : t("panel.settings.view_probe_go", {
-                      defaultValue: "弹一个探针视图",
-                    })
-              }
-            />
+            <Button onClick={onViewProbe} disabled={probing}>
+              {probing
+                ? t("panel.settings.view_probe_running", {
+                    defaultValue: "弹…",
+                  })
+                : t("panel.settings.view_probe_go", {
+                    defaultValue: "弹一个探针视图",
+                  })}
+            </Button>
           </Stack>
         </Card>
       ) : null}

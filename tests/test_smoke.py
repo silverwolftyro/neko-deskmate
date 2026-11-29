@@ -83,6 +83,11 @@ def test_events_registered() -> None:
         "startup", "shutdown", "config_change", "status", "dump_events", "scan_now",
         "watch", "approval", "approval_decide", "approval_explain",
         "approval_authorize", "hook_install", "hook_uninstall",
+        # Codex 的审批 hook（2026-11-30）。**与 CC 那对分开**：写的文件不同
+        # （`~/.codex/hooks.json` vs `~/.claude/settings.json`）、判据不同、
+        # 而且 Codex 多一道授信——合成一个入口就是两套判据共用一个名字。
+        # `codex_hook_status` 是只读体检，面板是消费者。
+        "codex_hook_install", "codex_hook_status",
         "model_test",
         "pending_list", "audit_list",
         "settings_set_roots", "settings_set_speak", "speak_test",

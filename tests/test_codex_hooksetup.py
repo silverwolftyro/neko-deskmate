@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 
 from plugin.plugins.agent_deskmate.codex_hooksetup import (
+    CC_RELAY_SCRIPT_NAME,
     CODEX_HOOK_EVENT,
     CODEX_RELAY_SCRIPT_NAME,
     build_config,
@@ -184,8 +185,14 @@ def test_status_ready_when_everything_matches(tmp_path: Path) -> None:
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     script = installed_codex_relay_path(data_dir)
-    script.write_bytes(
-        (plugin_dir / CODEX_RELAY_SCRIPT_NAME).read_bytes())
+    # **两份都要放**：`codex_hook_relay.py` 是个壳，它 `import hook_relay`
+    # 拿探活/转发/形状校验那一套。只放壳的话自检跑起来就 ImportError，
+    # `status` 会报 selfcheck_failed——2026-11-30 真机就是这么栽的
+    # （装配入口当时也只同步壳，从没装过 CC hook 的用户永远出不了 ready）。
+    # 按字节复制而不是 read_text/write_text：后者在 Windows 上会把 `\n`
+    # 写成 `\r\n`，于是两边永远"不一致"——那是测试自己的假故障。
+    for name in (CODEX_RELAY_SCRIPT_NAME, CC_RELAY_SCRIPT_NAME):
+        (data_dir / name).write_bytes((plugin_dir / name).read_bytes())
     path = tmp_path / "hooks.json"
     _write_config(path, build_config(script=script, port=PORT))
     result = status(config_path=path, data_dir=data_dir, plugin_dir=plugin_dir)

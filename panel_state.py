@@ -175,9 +175,16 @@ def build_panel_state(
     # 顺序按 badge 排：看得见内容的靠前，blind 靠后——用户第一眼该看到
     # "插件在干活"，而不是一列"不支持"。
     #
-    # **只转该转的字段**：badge / label / detail / state，加上会话。
-    # 早先也转过 home 与 data 的绝对路径，面板一个都没渲染——
-    # 白算白传，还把 `C:\Users\...` 透给一个不需要它的前端。
+    # **转 badge / label / detail / state + 会话，外加 home 与 data**。
+    # 后两样 2026-11-30 又加回来了：自动发现上线之后（用户没配
+    # `codex_sessions_dir` 时插件自己去发现），"数据在哪"从"用户的隐私"
+    # 变成"用户该知道的事"——他看得见自己机器上有什么，也才看得见
+    # 插件是不是真读到了那儿。用户原话是「他们不可能为此翻我自己都
+    # 不知道的地方的」，反过来说，插件发现了什么就该告诉他。
+    #
+    # 早先摘掉的理由（面板不渲染、白透绝对路径）也还成立，所以现在是
+    # **面板真的渲染了才传**（`ui/panel.tsx` 每行那两行小字），
+    # 不是先把路径塞回去等谁来用。
     #
     # **计数按 badge 不按 state**：observable 内部还要分 full / metadata，
     # 合成一个"正在观测 N"会把"只看得到请求记录"的那个也算进去，
@@ -202,6 +209,12 @@ def build_panel_state(
         # 计数用**全量**，展示只展示前几条：数字要真，列表要短。
         full = list((agent_sessions or {}).get(agent_id) or [])
         own = full[:AGENT_SESSION_LIMIT]
+        # 数据落点与家目录。`data` 为 None = 不知道读什么（blind / 纯网关）。
+        # **网关那个哨兵对象不透**——它是 `Path("<gateway>")`，
+        # 透到前端会显示成一个假路径，比不显示更糟。
+        data = row.get("data")
+        home = row.get("home")
+        gateway_marker = getattr(data, "name", "") == "<gateway>"
         agent_rows.append({
             "badge": badge,
             "label": str(row.get("label") or agent_id),
@@ -210,6 +223,8 @@ def build_panel_state(
             "session_total": len(full),
             "session_live": sum(1 for s in full if s.get("live")),
             "sessions": own,
+            "data_path": "" if gateway_marker or data is None else str(data),
+            "home_path": "" if home is None else str(home),
         })
     agent_rows.sort(key=lambda r: (_BADGE_ORDER.get(r["badge"], 9), r["label"]))
 

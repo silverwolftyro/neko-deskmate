@@ -169,13 +169,22 @@ _AGENTS: tuple[_Agent, ...] = (
         id="codex",
         label="Codex",
         markers=(".codex",),
-        # cc-switch 不在 codex 家目录下，但它是 codex 唯一的观测入口。
+        # **本地数据在这儿**（2026-11-30 补）。此前这一条是空的，于是
+        # ① 面板只能说"经网关可见"，明明本机就有 63 个会话可读；
+        # ② 适配器装配时没有可发现的路，要求用户自己知道
+        #   `~/.codex/sessions` 并手写一行配置——用户原话：
+        #   「他们不可能为此翻我自己都不知道的地方的」。
+        # 补上之后**面板和装配用同一份登记表**：面板显示数据在哪，
+        # 装配在用户没配时自动发现它。
+        data_markers=(".codex/sessions",),
         gateway_app_type="codex",
         wired=True,
-        # 只有请求级元数据：没有转录、没有思考、出不了审批卡。
-        # 所以徽标不能跟 Claude 一样写"正在观测"。
-        depth="metadata",
-        detail="只经 cc-switch 网关可见；没把 Agent 挂到网关时观测不到。",
+        # 从 metadata 升成 full：本机 0.162.1 实测 63 个 legacy rollout
+        # 在 SQLite 投影里（546 items / 67 turns），三角色齐全，
+        # 且审批有 hooks 的 PermissionRequest 拦截点。
+        depth="full",
+        detail=("本地会话记录可直接增量读（rollout / SQLite 历史投影）；"
+                "审批走 hooks 的 PermissionRequest。"),
     ),
     _Agent(
         id="mcode",
@@ -205,11 +214,17 @@ _AGENTS: tuple[_Agent, ...] = (
         id="opencode",
         label="OpenCode",
         markers=(".config/opencode", ".opencode"),
+        # 2026-11-29 勘查到本地落点了：`~/.local/share/opencode/opencode.db`
+        # （SQLite，只读）。补进来让面板与装配用同一份登记表。
+        # ⚠️ 那张库带 `credential` / `account` 两张**明文凭据表**——
+        # 适配器连那两张表都不进 SQL，隐私白名单由投毒测试钉着。
+        data_markers=(".local/share/opencode/opencode.db",),
         # 同为 2026-11-25 更正：网关里有 opencode 的请求。
         gateway_app_type="opencode",
         wired=True,
-        depth="metadata",
-        detail="经 cc-switch 网关可见（请求级元数据）；本地会话数据落点未勘查。",
+        depth="full",
+        detail=("本地 SQLite 库可增量读（会话开始/结束/成败 + token/花费）；"
+                "低于 v2.4.0 看不到工具调用。"),
     ),
     _Agent(
         id="workbuddy",
@@ -335,6 +350,33 @@ def discover_agents(home: Any = None,
     base = Path(home) if home is not None else Path(os.path.expanduser("~"))
     table = tuple(agents) if agents is not None else _AGENTS
     return [classify(base, agent, gateway) for agent in table]
+
+
+def observed_data_path(agent_id: str, home: Any = None) -> Path | None:
+    """某个 Agent 的**本地观测数据**在哪儿。找不到返回 ``None``。
+
+    **为什么有这一个函数**（2026-11-30，用户反馈）：适配器装配原先只认配置，
+    用户没配 `codex_sessions_dir` 就不建适配器——而用户原话是
+    「他们不可能为此翻我自己都不知道的地方的」。发现层本来就有家目录标记表，
+    只是没接到装配上。
+
+    现在**面板与装配用同一份登记表**：面板靠 `classify()` 显示数据在哪，
+    装配靠这个函数在用户没配时自动发现它。一份表两个消费者，
+    不会再出现"面板说看得见、装配说没配"。
+
+    **两条边界**：
+    1. 只走登记表里 `data_markers` 认过的路径，**不猜别的**；
+    2. **存在性门槛**——不在就返回 ``None``，没装那个 Agent 的机器
+       什么都多得不到。
+
+    ``home`` 默认取 ``~``；显式传入是为了测试——测试绝不碰真家目录。
+    """
+    base = Path(home) if home is not None else Path(os.path.expanduser("~"))
+    for agent in _AGENTS:
+        if agent.id != agent_id:
+            continue
+        return _first_existing(base, agent.data_markers)
+    return None
 
 
 def summarize(probes: Iterable[AgentProbe]) -> dict[str, int]:

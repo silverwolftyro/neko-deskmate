@@ -64,7 +64,7 @@ from .adapters.claude_code import (
     read_new_transcript_events,
 )
 from .adapters.codex import DEFAULT_SESSIONS_DIR
-from .adapters.discovery import discover_agents
+from .adapters.discovery import discover_agents, observed_data_path
 from .adapters.gateway import GatewayReadError, current_watermark, read_new_gateway_events
 from .adapters.opencode import OpenCodeReadError
 from .adapters.sessions import (
@@ -118,9 +118,16 @@ from .broadcast import (
     speak,
 )
 from .codex_hooksetup import (
+    CC_RELAY_SCRIPT_NAME,
     CODEX_RELAY_SCRIPT_NAME,
+    build_config,
     codex_hooks_path,
     codex_relay_script,
+    installed_codex_relay_path,
+    write_config,
+)
+from .codex_hooksetup import (
+    status as codex_hook_status_of,
 )
 from .commands import (
     COMMAND_DISPLAY_MAX,
@@ -150,6 +157,9 @@ from .hooksetup import (
     source_relay_path,
     sync_relay,
     uninstall_hook,
+)
+from .hooksetup import (
+    selfcheck as relay_selfcheck,
 )
 from .model_advice import (
     STATE_AUTH_FAILED,
@@ -1467,25 +1477,30 @@ class AgentDeskmatePlugin(NekoPluginBase):
         section = _watch_section(config)
         projects_dir = _expand(section.get("claude_projects_dir"))
         db_path = _expand(section.get("cc_switch_db"))
-        # Codex 的 rollout 根目录。**默认 `~/.codex/sessions`**，和另两个源一样
-        # 可配——不写死路径是本项目的一条（宿主装在哪不确定）。
-        # Codex 的 rollout 根目录。**刻意不给硬编码兜底**，和另两个源一致：
-        # 没配就是不建。兜底会让测试意外读到开发者真的 ~/.codex/sessions
-        # （第一版这么写，39 条测试红），也会让"用户没想开 codex"的机器上
-        # 多一个源。默认值写在 config.schema.json 与 config.example.toml 里，
-        # 要开的人自己加一行。
-        codex_dir = _expand(section.get("codex_sessions_dir"))
+        # Codex 的 rollout 根目录。**配了就用配的；没配就自己去发现。**
+        #
+        # 2026-11-30 改（用户反馈）：「他们不可能为此翻我自己都不知道的地方的」。
+        # 原口径是"没有配置就没有适配器、要开的人自己加一行"——那要求用户
+        # 先知道 `~/.codex/sessions` 在哪，而这个知识不该是门槛。
+        #
+        # 现在走发现层（`adapters/discovery.py` 的登记表）：**面板和装配用
+        # 同一份表**，不会再出现"面板说看得见、装配说没配"。
+        #
+        # 当初反对兜底的两条理由，逐条再看：
+        # ① "会让用户没想开 codex 的机器上多一个源"——不存在了，
+        #    `observed_data_path` 有**存在性门槛**，目录不在就返回 None；
+        # ② "测试会意外读到开发者的真数据"——那是测试隔离问题，
+        #    现在测试显式传 home（见 tests/test_discovery.py），
+        #    不再靠"代码不兜底"来间接实现隔离。
+        codex_dir = _expand(section.get("codex_sessions_dir"))             or observed_data_path("codex")
         transcript_ok = projects_dir is not None and projects_dir.is_dir()
         gateway_ok = db_path is not None and db_path.is_file()
         # **Codex 不算"两个观测源"之一**：它 absent 不代表插件没东西可看，
         # 所以不参与下面那个"两个都不可用就跳过"的判断——只在真配了时才建。
         codex_ok = codex_dir is not None and codex_dir.is_dir()
-        # opencode 的本地 SQLite。**刻意不给硬编码兜底**，和另两个源一致：
-        # 没配就是不建。兜底会让测试意外读到开发者真的
-        # ``~/.local/share/opencode/opencode.db``（本机 16 MB，且带
-        # ``credential`` / ``account`` 两张**明文凭据表**），也会让
-        # "用户没装 opencode"的机器上多一个源。
-        opencode_db = _expand(section.get("opencode_db"))
+        # opencode 的本地 SQLite。与 codex 同口径：配了用配的，没配自己发现
+        # （发现层有存在性门槛，没装就什么都不建）。
+        opencode_db = _expand(section.get("opencode_db"))             or observed_data_path("opencode")
         opencode_ok = opencode_db is not None and opencode_db.is_file()
         if not transcript_ok and not gateway_ok:
             self.logger.warning(
@@ -3517,6 +3532,106 @@ class AgentDeskmatePlugin(NekoPluginBase):
             "removed": result.get("removed", 0),
             "message": "已摘掉。Claude Code 恢复原生权限流程。",
         })
+
+    # ── 5a-2：Codex 的审批 hook ──────────────────────────────────────────
+    #
+    # **为什么单独一对入口而不并进 hook_install**：CC 那边写的是
+    # `~/.claude/settings.json`（TOML/JSON 混着、按事件分组），Codex 这边写的是
+    # `~/.codex/hooks.json`（纯 JSON、handler 带 command + commandWindows 两个字段），
+    # 判据、备份、自检全都不同。合成一个入口就是两套判据共用一个名字。
+    #
+    # **装配不替用户授信**：Codex 对非 managed hook 要求授信（信任绑内容哈希），
+    # 绕过它的 `--dangerously-bypass-hook-trust` 是 DANGEROUSLY_* 形状的全局开关。
+    # 我们能做的是把文件写对、把脚本同步好、把"还差哪一步"说清楚；
+    # 最后那一下 `t` 是用户的决定，不是插件的。
+
+    @ui.action(id="codex_hook_install",
+               label=tr("entry.codex_hook_install.name", default="装配 Codex 审批 hook"))
+    @plugin_entry(
+        id="codex_hook_install",
+        name=tr("entry.codex_hook_install.name", default="装配 Codex 审批 hook"),
+        description=tr(
+            "entry.codex_hook_install.description",
+            default="把审批中继装进 Codex 的 ~/.codex/hooks.json（写之前先备份）。"
+                    "装的是 command hook：插件没启动时中继输出空对象，"
+                    "Codex 回退它自己的权限框，不会卡住你。"
+                    "返回里会说明还差哪一步。",
+        ),
+    )
+    async def codex_hook_install(self, **_):
+        """写 `~/.codex/hooks.json` + 同步中继 + 自检。幂等：重复调用是替换。
+
+        **自检不过就不写文件**：装一条跑不起来的 command hook，等于让用户每次
+        审批都看一次报错，比不装更糟（`hooksetup.install_hook` 同一条理由）。
+        """
+        if self._approval is None:
+            return Err(SdkError("审批服务未运行，先启动插件再装 hook"))
+        port = self._approval.port
+        # **两份都要同步**：`codex_hook_relay.py` 是个壳，它
+        # `import hook_relay` 拿探活/转发/形状校验/纯 ASCII 输出那一套。
+        # 只同步壳的话，从没装过 Claude Code hook 的用户（数据目录里没有
+        # `hook_relay.py`）一跑就 ImportError——真机 2026-11-30 抓到：
+        # 面板上永远出不了 `ready`，而原因藏在一条没人看的日志里。
+        target = installed_codex_relay_path(self.data_path())
+        for name in (CODEX_RELAY_SCRIPT_NAME, CC_RELAY_SCRIPT_NAME):
+            source = self.plugin_dir / name
+            if not source.is_file():
+                return Err(SdkError(f"插件目录里没有中继脚本：{source}"))
+            ok, why = sync_relay(source, target.with_name(name))
+            if not ok:
+                self.logger.error("中继副本同步失败（{}）：{}", name, why)
+                return Err(SdkError(str(why or f"中继脚本 {name} 同步失败")))
+        ok, why = relay_selfcheck(target)
+        if not ok:
+            self.logger.error("Codex 中继自检不过：{}", why)
+            return Err(SdkError(str(why or "中继脚本自检失败")))
+        config = codex_hooks_path()
+        result = write_config(config, build_config(script=target, port=port),
+                              backup_dir=self.data_path("hook-backups"))
+        if not result.get("ok"):
+            self.logger.error("Codex hook 装配失败：{}", result.get("reason"))
+            return Err(SdkError(str(result.get("reason") or "装配失败")))
+        self.logger.info("Codex hook 已装配到 {}（端口 {}，备份 {}）",
+                         result["config_file"], port,
+                         result.get("backup") or "无（原本没有该文件）")
+        return Ok({
+            "installed": True,
+            "config_file": result["config_file"],
+            "backup": result.get("backup"),
+            "relay_file": str(target),
+            "port": port,
+            # **这一条是给面板的**：它还该提示用户去 Codex 里授信。
+            # 授信绑内容哈希，所以我们不承诺"改了配置也仍然有效"——
+            # 用户改了 hooks.json，这一行依然是 True，但他得重新授信。
+            "needs_trust": True,
+            "message": (
+                f"已写入 {result['config_file']}。"
+                "还差一步：打开 Codex 打 /hooks，按 t 授信——"
+                "那是 Codex 自己的安全门（信任绑文件内容哈希），"
+                "插件不能替你点。授信之后，Codex 需要审批的动作就会先问过你。"),
+        })
+
+    @ui.action(id="codex_hook_status",
+               label=tr("entry.codex_hook_status.name", default="Codex 审批 hook 状态"))
+    @plugin_entry(
+        id="codex_hook_status",
+        name=tr("entry.codex_hook_status.name", default="Codex 审批 hook 状态"),
+        description=tr(
+            "entry.codex_hook_status.description",
+            default="只看不写：Codex 的审批 hook 装没装、中继脚本在不在、"
+                    "版本一致不一致。",
+        ),
+    )
+    async def codex_hook_status(self, **_):
+        """只读体检。面板是消费者，修的事归 `codex_hook_install`。"""
+        if self._approval is None:
+            return Err(SdkError("审批服务未运行"))
+        result = codex_hook_status_of(
+            config_path=codex_hooks_path(),
+            data_dir=self.data_path(),
+            plugin_dir=self.plugin_dir,
+        )
+        return Ok(result)
 
     # ── 5b：模型建议 + 测试连接 ────────────────────────────────────────────
 

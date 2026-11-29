@@ -45,6 +45,10 @@ from .hooksetup import RELAY_MARKER, selfcheck
 #: 中继脚本在插件目录里的名字。与 `hook_relay.py` 并列——两者同目录，
 #: 所以壳里那句 `import hook_relay` 才解析得到。
 CODEX_RELAY_SCRIPT_NAME = "codex_hook_relay.py"
+#: 壳要 import 的那个本体。**装配时必须一起同步**：只同步壳的话，
+#: 从没装过 Claude Code hook 的用户（数据目录里没有这份）一跑就 ImportError。
+# 2026-11-30 真机抓到——症状是面板上永远出不了 `ready`。
+CC_RELAY_SCRIPT_NAME = "hook_relay.py"
 
 #: 我们挂的那个事件名。上游 `protocol/src/hooks.rs:10-37` 的 14 个事件里，
 #: 只有它跑在审批路径上（guardian 与用户审批 UI 之前）。
@@ -294,6 +298,7 @@ def status(*, config_path: Any, data_dir: Any,
 
 
 __all__ = [
+    "CC_RELAY_SCRIPT_NAME",
     "CODEX_HOOK_EVENT",
     "CODEX_RELAY_SCRIPT_NAME",
     "build_config",
