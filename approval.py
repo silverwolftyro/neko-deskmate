@@ -2123,6 +2123,20 @@ class AuditRecord(BaseModel):
     ts: float = Field(default_factory=time.time)
     request_id: str = ""
     session_id: str = ""
+    # 来源 Agent（2026-11-29 F 批）。**为什么必须有**：接 Codex 的 hooks 之后，
+    # 同一个 `/hook/permission` 会收到别家 Agent 的请求，而审计原来是唯一能
+    # 回答"刚才放行了什么"的地方——现在 CC 与 Codex 的记录混在一张表里，
+    # 分不清哪条是谁的，事后对账就断了。
+    #
+    # 注意这与 ``session_id`` 不是一回事：session_id 只在一家 Agent 内部唯一，
+    # 两家的 uuid 空间毫无关系。而 ``ProgressTracker`` 的桶键本来就是
+    # ``(agent, session)`` 两元组——审计少这一维，等于比状态机还粗。
+    #
+    # 默认 ``claude-code`` 而不是空：CC 那条路是老路径，历史行没有这个字段，
+    # 用默认值填空比留空串好读（空串会被 ``as_dict`` 显示成 "-"，
+    # 而"没有来源"和"来源是 CC"是两件不同的事）。
+    agent: str = Field(default=AGENT_CLAUDE_CODE,
+                       description="来源 Agent：claude-code / codex / …")
     tool_summary: str = ""
     decision: str | None = Field(default=None, description="allow / deny；None = 没发决定")
     decided_by: str = Field(description="user / ai / expired / host_timeout；授权行为 authorization")
@@ -2148,6 +2162,7 @@ class AuditRecord(BaseModel):
             "time": _iso(self.ts),
             "request_id": self.request_id,
             "session_id": self.session_id,
+            "agent": self.agent or AGENT_CLAUDE_CODE,
             # tool_summary 里带命令原文，**这里是原文**：审计列表是给用户
             # 自己对账看的，看不清当时放行了什么就没法对账（与卡片同理）。
             # 落盘那一份由 ``audit_row_for_disk`` 脱敏——两件事分开做，
@@ -2172,6 +2187,7 @@ class AuditRecord(BaseModel):
                 f"by={self.decided_by} | rule={self.rule or '-'} | "
                 f"class={self.action_class or '-'} | "
                 f"auth={self.authorization or '-'} | model={self.model or '-'} | "
+                f"agent={self.agent or AGENT_CLAUDE_CODE} | "
                 f"req={self.request_id or '-'} | "
                 f"session={self.session_id or '无'} | {self.tool_summary}"
                 f" | {self.reason}{note}")
@@ -2854,6 +2870,7 @@ class ApprovalGateway:
             kind="decision",
             request_id=record.request.request_id,
             session_id=record.request.session_id,
+            agent=record.request.agent,
             tool_summary=record.request.tool_summary,
             decision=record.decision,
             decided_by=record.decided_by or DECIDED_BY_EXPIRED,

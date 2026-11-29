@@ -35,6 +35,7 @@ from plugin.plugins.agent_deskmate.approval import (
     ADVICE_STATE_FALLBACK,
     ADVICE_STATE_READY,
     ADVICE_TEXT,
+    AGENT_FIELD,
     APPROVE_ALLOW,
     APPROVE_DENY,
     AUTH_SCOPE_ADVICE,
@@ -61,6 +62,7 @@ from plugin.plugins.agent_deskmate.approval import (
     WARNING_BANNER,
     ApprovalGateway,
     ApprovalRequest,
+    AuditRecord,
     AuthorizationRecord,
     PendingApproval,
     _command_of,
@@ -68,6 +70,7 @@ from plugin.plugins.agent_deskmate.approval import (
     advice_text,
     assess_risk,
     assess_tier,
+    audit_row_for_disk,
     auto_decide_gate,
     build_authorize_actions,
     build_authorize_html,
@@ -809,6 +812,74 @@ def test_the_disk_copy_is_redacted_even_though_the_memory_copy_is_not(
         assert secret in gateway.audit_rows()[0]["tool_summary"]
     finally:
         gateway.stop()
+
+
+# ── 审计记来源 Agent（2026-11-29 F 批） ─────────────────────────────────
+#
+# 为什么值得几条测试：接 Codex 的 hooks 之后，同一个 `/hook/permission`
+# 会收到别家 Agent 的请求。审计是唯一能回答"刚才放行了什么"的地方，
+# 而它原来**不记来源**——CC 与 Codex 的记录混在一张表里，事后分不清
+# 哪条是谁的。用户原话对应的场景：「刚才那个过期了之后的结果报一下」——
+# 那一问我能答上来是因为只有一家；两家同时在跑就答不上了。
+
+def test_the_audit_row_carries_the_agent() -> None:
+    """Codex 的请求 → 审计行带 `agent="codex"`。
+
+    ``session_id`` 只在**一家** Agent 内部唯一，两家的 uuid 空间毫无关系，
+    所以光有 session_id 不够——必须另有来源这一维。
+    """
+    request = build_request({
+        "tool_name": "Bash",
+        "tool_input": {"command": "rm -rf build/"},
+        "session_id": "01a2123f-a3db-7f52-b912-0be4b5b916d0",
+        "cwd": r"D:\workspace\proj",
+        AGENT_FIELD: "codex",
+    })
+    entry = AuditRecord(decided_by="user", decision="allow",
+                        session_id=request.session_id, agent=request.agent,
+                        request_id=request.request_id, ts=1.0)
+    assert entry.as_dict()["agent"] == "codex"
+    assert "agent=codex" in entry.as_text()
+
+
+def test_an_old_style_row_defaults_to_claude_code() -> None:
+    """没传 agent 的老行 → `claude-code`，不是空串。
+
+    空串会被 ``as_dict`` 显示成 "-"，而"没有来源"和"来源是 CC"
+    是两件不同的事——后者是老路径的既有事实。
+    """
+    entry = AuditRecord(decided_by="expired", request_id="r1", ts=1.0)
+    assert entry.agent == "claude-code"
+    assert entry.as_dict()["agent"] == "claude-code"
+    assert "agent=claude-code" in entry.as_text()
+
+
+def test_a_nonsense_agent_never_reaches_the_audit() -> None:
+    """形状不对的来源在 ``build_request`` 就被换掉，审计里不会出现怪值。
+
+    审计是给人对账看的，一个 `agent=7` 或 `agent=codex; rm -rf /`
+    会让人以为那是第四个 Agent。
+    """
+    for bad in ("", "Claude Code", "a" * 40, "codex; rm -rf /", 7, None):
+        request = build_request({"tool_name": "Bash", AGENT_FIELD: bad})
+        assert request.agent == "claude-code", f"{bad!r} 漏过去了"
+    # 而认得出的形状原样保留
+    assert build_request({"tool_name": "Bash",
+                          AGENT_FIELD: "codex"}).agent == "codex"
+
+
+def test_the_agent_survives_the_disk_redaction() -> None:
+    """落盘版只脱敏字符串字段的值，不删字段——`agent` 得活到磁盘上。
+
+    脱敏是防密钥，不是防元数据；把来源一起抹了，审计就白记了。
+    """
+    entry = AuditRecord(decided_by="user", decision="allow", agent="codex",
+                        request_id="r1", ts=1.0)
+    row = audit_row_for_disk(entry)
+    assert row["agent"] == "codex"
+
+
+# ── 显式授权（规格 §2 硬规则 2） ───────────────────────────────────────────
 
 
 # ── A 批 A2：高风险不显示「建议允许」 ──────────────────────────────────────
