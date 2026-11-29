@@ -95,6 +95,13 @@ def test_the_tool_registers_with_the_right_shape() -> None:
     # 描述必须把数据源点名，她才知道那够不够。
     assert "不要派任务" in TOOL_DESCRIPTION
     assert ".claude" in TOOL_DESCRIPTION, "没点名数据源"
+    # **必须点出"已决定的审批"这一格**（2026-11-29 真机补）。
+    # 装机后问「刚才那条怎么就让它跑了」，她去了 query_tasks，答
+    # "没有在办的任务啦"——3b 的能力加了、描述没改，她不知道这工具
+    # 也管已经放行/拒掉的那条。0.6.27 那条教训的反面：写窄能防误调，
+    # 但加了能力不补描述等于没加。
+    assert "放过/拒掉" in TOOL_DESCRIPTION or "为什么被放过" in TOOL_DESCRIPTION
+    assert "已决定" in TOOL_DESCRIPTION
     # 只收一句话，不收 id——主对话会话几轮就换一次，给它 id 它记不住
     assert set(TOOL_PARAMETERS["properties"]) == {"question"}
     assert TOOL_PARAMETERS["properties"]["question"]["type"] == "string"
