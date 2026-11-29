@@ -15,12 +15,14 @@ from plugin.plugins.agent_deskmate import hookhealth
 from plugin.plugins.agent_deskmate.hookhealth import (
     HTTP_STALE,
     MISSING,
+    NEEDS_INSTALL,
     NO_PORT,
     NO_SCRIPT,
     OK,
     OUTDATED,
     PORT_MISMATCH,
     SCRIPT_MISSING,
+    SERVICE_DOWN,
     classify_hook,
     refine_with_relay,
 )
@@ -212,3 +214,20 @@ def test_every_state_needing_install_points_at_the_entry(
     assert health.title
     assert health.detail
     assert health.log_method in ("info", "warning", "error")
+
+
+def test_service_down_is_not_an_install_problem() -> None:
+    """审批服务没起来 ≠ 去装一下 hook（2026-11-29）。
+
+    装/重装 hook 治不了服务起不来（最常见是端口被占）。把它算进
+    ``NEEDS_INSTALL`` 会把人引去错的方向——点了「安装」、按钮转一圈、
+    回来还是红的，而真正的原因在插件日志里。
+
+    **也刻意不是 ``OK``**：面板据 state 渲染颜色，报 ok 就是一块
+    绿色的「已装配」，而同一份 panel_context 里 running=False 又说
+    「插件已停止」——两个陈述互相矛盾。「假状态比没有状态更糟」。
+    """
+    assert SERVICE_DOWN not in NEEDS_INSTALL
+    assert SERVICE_DOWN != OK
+    # 面板对任何非 ok 状态都会着色，所以它必须有个能看的标题
+    assert SERVICE_DOWN

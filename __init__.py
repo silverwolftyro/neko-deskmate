@@ -129,7 +129,7 @@ from .gated import (
     MODE_DEGRADED,
     GatedFailureLog,
 )
-from .hookhealth import classify_hook, refine_with_relay
+from .hookhealth import SERVICE_DOWN, classify_hook, refine_with_relay
 from .hooksetup import (
     install_hook,
     installed_hook,
@@ -2777,8 +2777,22 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 self.logger.warning("面板取审批快照失败：{}", type(exc).__name__)
                 approvals = []
 
-        hook_health = {"state": "ok", "tone": "default", "title": "", "detail": "",
-                       "action": None}
+        # 审批服务没起来时**不猜 hook 的状态**（2026-11-29 修）。
+        # 原来是硬编码 {"state": "ok"}，面板于是渲染绿色「已装配」——
+        # 而同一份 panel_context 里 ``running=False`` 又显示「插件已停止」，
+        # 两个陈述互相矛盾，用户不知道该信哪个。
+        # 「假状态比没有状态更糟」：没有状态用户会去查，假状态用户会以为装好了。
+        # 服务起不来的常见原因是端口被占，那时既判不了 hook 装没装，
+        # 也根本收不到审批请求——说"查不了"才是事实。
+        hook_health = {
+            "state": SERVICE_DOWN,
+            "tone": "danger",
+            "title": "审批服务没起来，hook 状态查不了",
+            "detail": ("审批 HTTP 服务没启动（最常见是端口被别的程序占了）。"
+                       "这时候既判不了 hook 装没装，也收不到任何审批请求。"
+                       "先看插件日志里「审批服务」那几行。"),
+            "action": None,
+        }
         if self._approval is not None:
             installed = installed_hook(settings_path(), self.data_path())
             health = classify_hook(installed, target=settings_path(),
@@ -3313,22 +3327,41 @@ class AgentDeskmatePlugin(NekoPluginBase):
                                  _ctx: dict | None = None):
         """授权确认。``confirm=False`` 只弹卡片，``confirm=True`` 才签字。
 
-        这是整个插件里**唯一**能打开 L1/L2 的路径，而它只能由用户在卡片上点
-        按钮触发（``data-neko-action`` → 本入口 → ``grant_authorization``）。
-        没有定时任务、hook、配置变更会走到这里——单测盯着这一点。
+        这是整个插件里**唯一**能打开 L1/L2 的路径。设计上它只能由用户在
+        授权卡上点按钮触发（``data-neko-action`` → 本入口 →
+        ``grant_authorization``），卡片的两个按钮都用
+        ``build_authorize_actions`` 显式带上 ``scopes``。
+
+        ⚠️ **2026-11-29：原来这里有两处与设计不符，都已修 / 已写明。**
+
+        1. **空 ``scopes`` 原来等于"授全部三档"**（``wanted = AUTH_SCOPES``），
+           而同一个函数几行之上就写着"不许默认放成全部，那是静默扩权"——
+           那条只挡住了"传了但不合法"，没挡住"什么都没传"。
+           现在空 ``scopes`` 一律报错：**要授权就得说清授什么**。
+           卡片路不受影响，它的按钮总是带显式 ``scopes``。
+        2. ``confirm=True`` 时**不校验这次调用来自哪里**。``@ui.action``
+           意味着任何能调到入口的地方都能直接签字，而 ``_ctx['card_id']``
+           是 SDK 规定的"从卡片进来"的凭据。**没有硬拒**——这台宿主上
+           卡片调用是否百分之百带 ``card_id`` 我没能证死，而堵错了的代价是
+           授权功能整个不能用，比现状糟。改成**打警告**：真出过一次
+           非卡片签字，日志里会留下"这次不是从卡片上授权的"。
         """
         if self._approval is None:
             return Err(SdkError("审批服务未运行"))
         requested = [s for s in (scopes or "").replace(" ", ",").split(",") if s]
-        if requested:
-            wanted = tuple(s for s in requested if s in AUTH_SCOPES)
-            if not wanted:
-                # 传了却不合法：报错，**不许默认放成全部**——那会把没要求授权的
-                # 范围一起授出去，是静默扩权。
-                return Err(SdkError(
-                    f"没有可授权的范围（可用：{'、'.join(AUTH_SCOPES)}）"))
-        else:
-            wanted = AUTH_SCOPES
+        if not requested:
+            # 什么都不授就等于全都授——那正是几行之上禁止的那件事。
+            # 卡片路总是带显式 scopes（build_authorize_actions），
+            # 会走到这里的只有"没说要授什么就点了确认"的调用方。
+            return Err(SdkError(
+                f"要授权就得说清授什么（可用：{'、'.join(AUTH_SCOPES)}）。"
+                "不传范围不等于「全都授」。"))
+        wanted = tuple(s for s in requested if s in AUTH_SCOPES)
+        if not wanted:
+            # 传了却不合法：报错，**不许默认放成全部**——那会把没要求授权的
+            # 范围一起授出去，是静默扩权。
+            return Err(SdkError(
+                f"没有可授权的范围（可用：{'、'.join(AUTH_SCOPES)}）"))
 
         if not confirm:
             html = build_authorize_html(scopes=wanted)
@@ -3351,6 +3384,17 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 "headline": snapshot["headline"],
                 "scopes": list(wanted),
             })
+
+        # 签字前的最后一道痕迹：这次是不是从卡片上来的。
+        # ``_ctx['card_id']`` 是 SDK 规定的"从卡片进来"的凭据
+        # （``context.get_card`` 的 docstring 原话）。没有它有两种可能：
+        # 宿主这次没带（那我不能因此拒绝，堵错了授权就整个不能用），
+        # 或者有人没经过卡片直接调了入口。**两者都该在日志里留痕**——
+        # 「静默的扩权等于没有扩权」的反面：静默的签字查不出来。
+        if not (_ctx and _ctx.get("card_id")):
+            self.logger.warning(
+                "授权签字不是从卡片上来的（_ctx 里没有 card_id）："
+                "scopes={} ——若这不是宿主漏带，就是有人绕过了授权卡", ",".join(wanted))
 
         try:
             record = self._approval.grant_authorization(wanted)

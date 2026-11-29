@@ -28,6 +28,12 @@ SCRIPT_MISSING = "script_missing"  # 中继文件不在（被清理/手删）
 OUTDATED = "outdated"            # 副本与插件里的版本不一致
 NO_PORT = "no_port"              # 解析不出端口
 PORT_MISMATCH = "port_mismatch"  # 端口与配置不一致
+#: 审批服务没起来，**hook 状态无从判断**（2026-11-29 加）。
+#: 刻意**不放进** ``NEEDS_INSTALL``：装/重装 hook 治不了服务起不来，
+#: 把它算进"去装一下就好"会把人引去错的方向。
+#: 也刻意不是 "ok"——面板据此渲染绿色「已装配」，那是假状态
+#: （项目自己的原话：「假状态比没有状态更糟」）。
+SERVICE_DOWN = "service_down"
 
 # 需要用户去调 hook_install 才能解决的状态。
 NEEDS_INSTALL = frozenset({
