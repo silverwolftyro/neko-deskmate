@@ -49,8 +49,11 @@ class _StatusHost:
 def test_adapter_status_is_not_hardcoded_ready() -> None:
     """没建起来就不能说 ready。"""
     host = _StatusHost({})
+    # 2026-11-29 D 批加了第三个源 codex_rollout。**三个都要在**——
+    # 少一个就意味着那个源的状态在面板上根本看不见，用户无法区分
+    # "没开这个 Agent"和"这个源的适配器坏了"（B6 的老问题换了个位置）。
     assert set(host._adapter_status()) == {  # noqa: SLF001
-        "claude_code_transcript", "gateway_metadata"}
+        "claude_code_transcript", "gateway_metadata", "codex_rollout"}
     assert all(value == "not_started"
                for value in host._adapter_status().values())  # noqa: SLF001
 

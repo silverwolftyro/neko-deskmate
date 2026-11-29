@@ -116,6 +116,20 @@
               },
               "default": "~/.claude/projects"
             },
+            "codex_sessions_dir": {
+              "type": "string",
+              "title": "Codex sessions directory",
+              "description": "Where Codex CLI keeps its rollout logs. Leave the default unless Codex lives elsewhere. This source covers running / finished / failed only — approvals are not intercepted through it.",
+              "x-title-i18n": {
+                "en": "Codex sessions directory",
+                "zh-CN": "Codex 会话目录"
+              },
+              "x-description-i18n": {
+                "en": "Where Codex CLI keeps its rollout logs. Leave the default unless Codex lives elsewhere. This source covers running / finished / failed only — approvals are not intercepted through it.",
+                "zh-CN": "Codex CLI 的 rollout 记录目录（`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`）。留着默认就行；只有把 Codex 装到别处才需要改。这个源只覆盖\"在跑/跑完了/失败了\"三类，审批拦截不走它。"
+              },
+              "default": "~/.codex/sessions"
+            },
             "cc_switch_db": {
               "type": "string",
               "title": "Gateway ledger file",

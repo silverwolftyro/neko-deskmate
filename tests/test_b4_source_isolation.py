@@ -114,6 +114,9 @@ class WatcherHost:
         self._broadcaster = None
         self._transcript_adapter = None
         self._gateway_adapter = None
+        # D 批：Codex 是第三源。桩不给就是 None（不开 codex），
+        # _poll_once 会跳过它——别让桩漏一个属性就 AttributeError。
+        self._codex_adapter = None
         self._source_error_at: dict[str, float] = {}
         self._source_state: dict[str, str] = {}
         # C 批 §三：真插件这两个字段由 _reset_watch_state 建，这里手搭一份，

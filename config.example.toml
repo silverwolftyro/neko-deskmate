@@ -30,6 +30,10 @@ log_commands = false
 [agent_deskmate.watch]
 # Claude Code 转录目录（**/*.jsonl，一行一条记录）
 claude_projects_dir = "~/.claude/projects"
+# Codex CLI 的 rollout 记录目录（sessions/YYYY/MM/DD/rollout-*.jsonl）。
+# **默认就是这个，不用改**；只有把 Codex 装到别处才需要动它。
+# 这个源只覆盖「在跑 / 跑完了 / 失败了」三类，审批拦截不走它。
+codex_sessions_dir = "~/.codex/sessions"
 # cc-switch 网关账本（SQLite，proxy_request_logs 表，只读打开）
 cc_switch_db = "~/.cc-switch/cc-switch.db"
 

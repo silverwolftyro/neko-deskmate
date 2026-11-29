@@ -1,0 +1,371 @@
+"""Codex CLI 适配器：rollout tail → 统一事件。
+
+## 它覆盖哪三个角色，第四个今天拿不到
+
+| 角色 | rollout 来源 | 实测条数（59 个文件） |
+|---|---|---|
+| `action` | `response_item / function_call`、`custom_tool_call` | 178 + 24 |
+| `outcome` | `event_msg / item_completed`（`item.type` 为 `CommandExecution` / `FileChange`） | 170 |
+| `boundary` | `event_msg / task_started` / `task_complete` / `turn_aborted` | 62 + 49 + 1 |
+| `waiting` | **无** | 0 |
+
+`waiting` 拿不到的原因见 `06-随手笔记/Codex适配-接口侦查-2026-11-23.md` §8.3：
+审批事件只在 **app-server**（experimental）或 **stdin 中继**里出现，rollout 不落。
+所以本适配器**不做审批中继**——那是另一条工作线，要交互式终端才能验。
+
+## 配对是真的（不是猜的）
+
+跨全部 59 个文件实测：
+
+    function_call.call_id          202
+    function_call_output.call_id   193   与 action 交集 193
+    item_completed.item.id         170   与 call_id 交集 170  ← item.id 就是 call_id
+
+所以 `item.id` 直接当 `tool_use_id` 用，action ↔ outcome 配得上。
+
+## 隐私红线：只读白名单字段
+
+rollout 里存着用户的代码和 prompt。实测含内容的字段：
+`item.changes.<路径>.content` / `.unified_diff` / `item.stderr` / `item.stdout` /
+`function_call.arguments` / `function_call_output.output` / `reasoning.content` /
+`raw_content` / `summary_text` / `agent_message.message`。
+
+**本适配器只取这些键**：`name` / `call_id` / `id` / `status` / `exit_code` /
+`duration` / `cwd` / `turn_id` / `session_id` / 外层 `timestamp`。
+其余一律不碰——这条由 `tests/test_codex_adapter.py` 的投毒用例钉着，不是注释。
+
+## 已知限制：删除类规则看不见 codex 的命令
+
+`UnifiedEvent.command` 本适配器**不填**（那要读 `function_call.arguments`，
+在白名单外）。后果：codex 跑的 `rm -rf …` 不会被删除类规则定档、不会弹卡。
+CC 那条路是填的（读 `tool_input.command`），所以两边能力不对称。
+
+**这是有意的第一步**：先拿到"谁在跑、跑完了没有、有没有失败"，
+命令内容那条要单独拍板（codex 的 `arguments` 是任意工具的入参，不只是 shell）。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from ..events import (
+    EVENT_TOOL_RESULT,
+    EVENT_TOOL_USE,
+    EVENT_TURN_END,
+    UnifiedEvent,
+)
+
+#: 规范 agent id。与网关账本的 ``app_type = "codex"`` 对齐——
+#: 不对齐的话 ``ProgressTracker`` 的 (agent, session) 桶会把同一个会话劈成两半。
+AGENT_CODEX = "codex"
+
+#: rollout 根目录。``~/.codex/sessions/YYYY/MM/DD/rollout-<ISO>-<uuid>.jsonl``
+DEFAULT_SESSIONS_DIR = "~/.codex/sessions"
+
+#: 一次 poll 最多读几个文件。与 CC 适配器同值——这是"看一眼现在什么情况"，
+#: 不是监控墙；真有人同时开几十个会话，他需要的是另一个工具。
+MAX_FILES = 20
+
+#: 哪些 ``item.type`` 算一次工具执行的结果。其余（Reasoning / AgentMessage /
+#: UserMessage）是对话内容，不是动作，读了也没有 role 可落。
+_OUTCOME_ITEM_TYPES = frozenset({"CommandExecution", "FileChange"})
+
+#: rollout 记录的外层类型 → 我们关心的事件类型。
+_OUTER_TYPES = frozenset({
+    "session_meta", "response_item", "event_msg", "turn_context",
+})
+
+
+def iter_rollout_files(sessions_dir: Any) -> list[Path]:
+    """列出所有 rollout 文件，按修改时间从新到旧。"""
+    root = Path(str(sessions_dir or "").replace("~", str(Path.home())))
+    if not root.is_dir():
+        return []
+    files = [p for p in root.rglob("rollout-*.jsonl") if p.is_file()]
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return files
+
+
+def _text(value: Any) -> str:
+    return str(value or "").strip()
+
+
+def _ts_of(record: dict[str, Any]) -> str:
+    """外层 ``timestamp`` 是 ISO8601 带 ``Z``，原样可用。"""
+    return _text(record.get("timestamp"))
+
+
+def read_new_rollout_events(path: Any, offset: int = 0,
+                            cwd_cache: Any = None) -> tuple[list[UnifiedEvent], int]:
+    """从 ``offset`` 起读一个 rollout 文件，返回 (事件, 新 offset)。
+
+    **按行读、按字节推进 offset**：rollout 是 append-only 的 jsonl，
+    与 CC 的转录同构。任何一行解析失败都**跳过该行**——一行坏不该让
+    整个文件后面的都读不到（那是"少播一条"最常见的形态）。
+    """
+    path = Path(path)
+    events: list[UnifiedEvent] = []
+    with path.open("rb") as handle:
+        handle.seek(offset)
+        for raw in handle:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            events.extend(_events_of(record, cwd_cache))
+        new_offset = handle.tell()
+    return events, new_offset
+
+
+def _events_of(record: dict[str, Any],
+               cwd_cache: Any = None) -> list[UnifiedEvent]:
+    """一条 rollout 记录 → 0..n 个统一事件。**纯函数**，便于单测。"""
+    outer = _text(record.get("type"))
+    if outer not in _OUTER_TYPES:
+        return []
+    payload = record.get("payload")
+    if not isinstance(payload, dict):
+        return []
+    ts = _ts_of(record)
+
+    if outer == "session_meta":
+        # 会话身份 + 工作目录。**cwd 是「指名道姓」要用的那个字段**——
+        # 比一串 UUID 可读（侦查笔记 §2）。
+        session = _text(payload.get("session_id"))
+        cwd = _text(payload.get("cwd"))
+        if session and cwd and cwd_cache is not None:
+            cwd_cache.remember(session, cwd)
+        return []
+
+    if outer == "turn_context":
+        # 只用来补 cwd（session_meta 之后的轮次可能换目录）。
+        # 审批策略、沙箱、reviewer 这些**不读**——它们不产生 role。
+        cwd = _text(payload.get("cwd"))
+        if cwd and cwd_cache is not None:
+            cwd_cache.remember_last(cwd)
+        return []
+
+    inner = _text(payload.get("type"))
+    if outer != "event_msg":
+        return _events_of_response_item(outer, inner, payload, ts, cwd_cache)
+    return _events_of_event_msg(inner, payload, ts, cwd_cache)
+
+
+def _events_of_response_item(outer: str, inner: str, payload: dict[str, Any],
+                             ts: str, cwd_cache: Any) -> list[UnifiedEvent]:
+    """``response_item`` → action。"""
+    if inner not in ("function_call", "custom_tool_call"):
+        return []
+    call_id = _text(payload.get("call_id"))
+    if not call_id:
+        return []
+    name = _text(payload.get("name"))
+    return [UnifiedEvent(
+        agent=AGENT_CODEX,
+        session=_session_of(cwd_cache, payload),
+        event=EVENT_TOOL_USE,
+        tool=name or None,
+        # summary 只说"哪个工具"，**不说参数**——参数是内容。
+        summary=f"工具 {name or '?'} 被调用",
+        ts=ts,
+        source_type=f"{outer}/{inner}",
+        tool_use_id=call_id,
+    )]
+
+
+def _events_of_event_msg(inner: str, payload: dict[str, Any], ts: str,
+                         cwd_cache: Any) -> list[UnifiedEvent]:
+    """``event_msg`` → outcome 或 boundary。"""
+    if inner == "item_completed":
+        return _outcome_of(payload, ts, cwd_cache)
+    if inner in ("task_started", "task_complete", "turn_aborted"):
+        return [_UnifiedEvent_boundary(inner, payload, ts, cwd_cache)]
+    return []
+
+
+def _outcome_of(payload: dict[str, Any], ts: str,
+                cwd_cache: Any) -> list[UnifiedEvent]:
+    """``item_completed`` → outcome。**只取白名单里的那几个键。**"""
+    item = payload.get("item")
+    if not isinstance(item, dict):
+        return []
+    if _text(item.get("type")) not in _OUTCOME_ITEM_TYPES:
+        return []
+    call_id = _text(item.get("id"))
+    if not call_id:
+        return []
+    status = _text(item.get("status"))
+    # 只有 completed / failed 两种能判；其余（理论上的中间态）留 None，
+    # 让上层按"推不出就丢"处理——猜 True 会压掉真失败，猜 False 会造假警报。
+    is_error = True if status == "failed" else (
+        False if status == "completed" else None)
+    code = item.get("exit_code")
+    try:
+        status_code = int(code) if code is not None else None
+    except (TypeError, ValueError):
+        status_code = None
+    duration = item.get("duration")
+    detail = f"{status or '状态未知'}"
+    if status_code is not None:
+        detail += f"（退出码 {status_code}）"
+    if isinstance(duration, (int, float)) and duration:
+        detail += f" {int(duration)}ms"
+    return [UnifiedEvent(
+        agent=AGENT_CODEX,
+        session=_session_of(cwd_cache, item),
+        event=EVENT_TOOL_RESULT,
+        tool=None,
+        summary=f"工具执行{detail}",
+        ts=ts,
+        source_type="event_msg/item_completed",
+        tool_use_id=call_id,
+        is_error=is_error,
+        status_code=status_code,
+    )]
+
+
+def _UnifiedEvent_boundary(inner: str, payload: dict[str, Any], ts: str,
+                           cwd_cache: Any) -> UnifiedEvent:
+    """轮次边界。`turn_aborted` 是异常结束，但**不读 `reason`**（那是内容）。"""
+    what = {"task_started": "开始", "task_complete": "结束",
+            "turn_aborted": "中止"}.get(inner, inner)
+    return UnifiedEvent(
+        agent=AGENT_CODEX,
+        session=_session_of(cwd_cache, payload),
+        event=EVENT_TURN_END,
+        tool=None,
+        summary=f"一轮{what}",
+        ts=ts,
+        source_type=f"event_msg/{inner}",
+    )
+
+
+def _session_of(cwd_cache: Any, payload: dict[str, Any]) -> str:
+    """会话 id。**只用会话级标识，不用 ``turn_id``**。
+
+    ⚠️ 2026-11-29 修：第一版把 ``turn_id`` 也当备选，而 rollout 里
+    ``session_meta.session_id`` 是会话、``task_started.turn_id`` 是**轮次**，
+    两者不是一个东西（实测同一文件里 turn_id 每条 boundary 都不同）。
+    拿 turn_id 当会话 id，``ProgressTracker`` 的 (agent, session) 桶会把
+    一个会话劈成 N 个——轮次计数、失败链、「兜圈子」的连续次数全部作废，
+    和 CC 那边 2026-11-24 修过的「app_type 不归一把会话劈成两半」同一类事故。
+
+    所以顺序是：``session_id`` → ``thread_id`` → 适配器记住的当前会话。
+    """
+    for key in ("session_id", "thread_id"):
+        value = _text(payload.get(key))
+        if value:
+            return value
+    if cwd_cache is not None:
+        return cwd_cache.last_session() or ""
+    return ""
+
+
+class CwdCache:
+    """会话 → cwd。放在适配器里而不是全局：它是"这一批观测源"的状态，
+    跟 offset 一样重启即失效。与 CC 适配器那个同名类**同构不同实现**——
+    那边从事件继承，这边从 ``session_meta`` 显式记。
+    """
+
+    def __init__(self) -> None:
+        self._by_session: dict[str, str] = {}
+        self._last: str = ""
+        self._last_session: str = ""
+
+    def remember(self, session: str, cwd: str) -> None:
+        if session and cwd:
+            self._by_session[session] = cwd
+            self._last = cwd
+            self._last_session = session
+
+    def remember_last(self, cwd: str) -> None:
+        if cwd:
+            self._last = cwd
+
+    def last_session(self) -> str:
+        return self._last_session
+
+    def fill(self, events: list[UnifiedEvent]) -> list[UnifiedEvent]:
+        """给没有 cwd 的事件补上。补不上就原样——不猜。"""
+        out: list[UnifiedEvent] = []
+        for event in events:
+            if event.working_directory or not event.session:
+                out.append(event)
+                continue
+            inherited = self._by_session.get(event.session)
+            if not inherited:
+                out.append(event)
+                continue
+            out.append(event.model_copy(
+                update={"working_directory": inherited}))
+        return out
+
+
+class CodexAdapter:
+    """一次会话一个 offset 的 tail 器。offset 存在内存里，重启后从末尾开始。
+
+    **启动时已存在的文件从末尾开始**（不把几个月历史倒进来播），
+    **运行期新出现的文件从 0 开始读**——否则新会话的头几条事件会被
+    "首次见到就当历史"整段吃掉。
+
+    "跳过历史没有"记在 ``_initialized`` 里，**不拿 ``offset == 0`` 顶替**：
+    空文件跳完 offset 仍是 0，会被下一轮误判成"还没跳过"，从此永久读不到。
+    （2026-11-28 L 条②，CC 那边踩过。）
+    """
+
+    def __init__(self, sessions_dir: Any = DEFAULT_SESSIONS_DIR,
+                 logger: Any = None) -> None:
+        self.sessions_dir = Path(
+            str(sessions_dir or DEFAULT_SESSIONS_DIR).replace(
+                "~", str(Path.home())))
+        self._offsets: dict[str, int] = {}
+        self._seen_at_startup: frozenset[str] = frozenset(
+            str(p) for p in iter_rollout_files(self.sessions_dir))
+        self._initialized: set[str] = set()
+        self._cwd = CwdCache()
+        self._logger = logger
+
+    def available(self) -> bool:
+        return self.sessions_dir.is_dir()
+
+    def poll(self, max_files: int = MAX_FILES) -> list[UnifiedEvent]:
+        events: list[UnifiedEvent] = []
+        for path in iter_rollout_files(self.sessions_dir)[:max_files]:
+            key = str(path)
+            try:
+                offset = self._offsets.get(key, 0)
+                if offset == 0 and key not in self._initialized:
+                    if key in self._seen_at_startup:
+                        self._offsets[key] = path.stat().st_size
+                        self._initialized.add(key)
+                        continue
+                new_events, new_offset = read_new_rollout_events(
+                    path, offset, self._cwd)
+                self._offsets[key] = new_offset
+                events.extend(new_events)
+            except OSError as exc:
+                # 被删/被移走/被锁：只跳过这一个文件，其余照常读。
+                # 静默跳过等于没有跳过——真出事了连从哪个文件开始查都不知道。
+                if self._logger is not None:
+                    self._logger.warning(
+                        "rollout 文件读取失败（{}），已跳过：{}",
+                        type(exc).__name__, exc)
+        return self._cwd.fill(events)
+
+
+# 兼容旧导入名（CC 适配器那边叫 AGENT_CLAUDE_CODE，这边给个对称的）
+__all__ = [
+    "AGENT_CODEX",
+    "CodexAdapter",
+    "CwdCache",
+    "DEFAULT_SESSIONS_DIR",
+    "iter_rollout_files",
+    "read_new_rollout_events",
+]

@@ -52,7 +52,12 @@ from plugin.sdk.plugin import (
 )
 
 from . import hookhealth
-from .adapters import ClaudeCodeAdapter, GatewayAdapter
+from .adapters import (
+    DEFAULT_SESSIONS_DIR,
+    ClaudeCodeAdapter,
+    CodexAdapter,
+    GatewayAdapter,
+)
 from .adapters.claude_code import (
     CwdCache,
     iter_transcript_files,
@@ -1049,6 +1054,9 @@ class AgentDeskmatePlugin(NekoPluginBase):
         self._watch_paths = None
         self._transcript_adapter = None
         self._gateway_adapter = None
+        # Codex 的 rollout tail（2026-11-29 D 批）。**只覆盖三角色**——
+        # `waiting` 拿不到，审批事件只在 app-server / stdin 中继里，rollout 不落。
+        self._codex_adapter = None
         self._broadcaster = None
         # B4：各观测源上一次报错的时间，用于限频（见 ``_poll_source``）。
         self._source_error_at: dict[str, float] = {}
@@ -1347,8 +1355,19 @@ class AgentDeskmatePlugin(NekoPluginBase):
         section = _watch_section(config)
         projects_dir = _expand(section.get("claude_projects_dir"))
         db_path = _expand(section.get("cc_switch_db"))
+        # Codex 的 rollout 根目录。**默认 `~/.codex/sessions`**，和另两个源一样
+        # 可配——不写死路径是本项目的一条（宿主装在哪不确定）。
+        # Codex 的 rollout 根目录。**刻意不给硬编码兜底**，和另两个源一致：
+        # 没配就是不建。兜底会让测试意外读到开发者真的 ~/.codex/sessions
+        # （第一版这么写，39 条测试红），也会让"用户没想开 codex"的机器上
+        # 多一个源。默认值写在 config.schema.json 与 config.example.toml 里，
+        # 要开的人自己加一行。
+        codex_dir = _expand(section.get("codex_sessions_dir"))
         transcript_ok = projects_dir is not None and projects_dir.is_dir()
         gateway_ok = db_path is not None and db_path.is_file()
+        # **Codex 不算"两个观测源"之一**：它 absent 不代表插件没东西可看，
+        # 所以不参与下面那个"两个都不可用就跳过"的判断——只在真配了时才建。
+        codex_ok = codex_dir is not None and codex_dir.is_dir()
         if not transcript_ok and not gateway_ok:
             self.logger.warning(
                 "两个观测源都不可用（transcript={} gateway={}），本轮跳过",
@@ -1386,6 +1405,21 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 self._source_state["gateway_metadata"] = "init_failed"
                 self.logger.warning(
                     "网关观测源建不起来（{}），本轮起只有转录生效：{}",
+                    type(exc).__name__, exc)
+        # D 批：Codex 的 rollout tail。**第三源，单独兜**——和网关同一个理由：
+        # 它建不起来不该让另两个源也塌。absent 是常态（本机没装 codex），
+        # 所以只在真配了且目录存在时才建，否则记 unconfigured 但不告警。
+        self._codex_adapter = None
+        self._source_state["codex_rollout"] = (
+            "ready" if codex_ok else
+            ("path_missing" if codex_dir is not None else "unconfigured"))
+        if codex_ok:
+            try:
+                self._codex_adapter = CodexAdapter(codex_dir, logger=self.logger)
+            except OSError as exc:
+                self._source_state["codex_rollout"] = "init_failed"
+                self.logger.warning(
+                    "Codex 观测源建不起来（{}），本轮起只有转录与网关生效：{}",
                     type(exc).__name__, exc)
         self._broadcaster = Broadcaster(
             self.push_message, self.logger, source=SOURCE,
@@ -1663,6 +1697,9 @@ class AgentDeskmatePlugin(NekoPluginBase):
             events.extend(self._poll_source("转录", self._transcript_adapter))
         if self._gateway_adapter is not None:
             events.extend(self._poll_source("网关", self._gateway_adapter))
+        # D 批：Codex rollout。第三源，同样单独兜——它炸了不该让删除播报消失。
+        if self._codex_adapter is not None:
+            events.extend(self._poll_source("Codex", self._codex_adapter))
 
         # C 批 §三：状态机的**状态推进先跑完**（喂事件 + tick 都是纯函数、
         # 不碰宿主），推送才和规则层合流进 jobs、共用一个条数上限。
@@ -3504,7 +3541,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
     # 而适配器可能压根没建起来（没配路径 / 路径不存在 / 库读不了）。
     # 排查时假状态比没有状态更糟——它让人从错的方向开始查。
     # 取值：not_started / unconfigured / path_missing / init_failed / ready。
-    _ADAPTER_SOURCES = ("claude_code_transcript", "gateway_metadata")
+    # 第三个源 codex_rollout（D 批，2026-11-29）：不配就是 unconfigured，
+    # 配了且目录存在才 ready。放在这里 status 入口才看得见它——不然用户在
+    # 面板上根本无法区分"没开 codex"和"codex 源坏了"。
+    _ADAPTER_SOURCES = ("claude_code_transcript", "gateway_metadata",
+                        "codex_rollout")
 
     def _adapter_status(self) -> dict[str, str]:
         """各观测源的当前状态。``_ensure_watchers`` 每次重建时刷新。"""

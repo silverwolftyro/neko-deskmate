@@ -187,6 +187,9 @@ class _Host:
         self.push_message = self._push
         self._transcript_adapter = _StubSource(events)
         self._gateway_adapter = None
+        # D 批：Codex 是第三源。桩不给就是 None（不开 codex），
+        # _poll_once 会跳过它——别让桩漏一个属性就 AttributeError。
+        self._codex_adapter = None
         self._source_error_at: dict[str, float] = {}
         self._source_state: dict[str, str] = {}
         # 「让猫娘说一说」总开关（``[agent_deskmate.approval].broadcast_speak``）。
