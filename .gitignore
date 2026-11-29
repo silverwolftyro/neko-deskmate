@@ -15,3 +15,9 @@ build/
 store.db
 .env
 .DS_Store
+
+# `uv run` 在插件目录下执行时会顺手生成一个 134 字节的 uv.lock 存根，
+# 而且它的 `requires-python` 是从**当时那个** Python 推出来的
+#（本机是 3.14，而宿主是 3.11）——真被提交了，日后 `uv` 会拿一份错的锁办事。
+# 插件自己没有依赖（pyproject 里 dependencies = []），不需要锁文件。
+uv.lock

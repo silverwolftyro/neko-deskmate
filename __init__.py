@@ -143,6 +143,7 @@ from .hookhealth import SERVICE_DOWN, classify_hook, refine_with_relay
 from .hooksetup import (
     install_hook,
     installed_hook,
+    relay_matches,
     settings_path,
     source_relay_path,
     sync_relay,
@@ -1295,23 +1296,29 @@ class AgentDeskmatePlugin(NekoPluginBase):
             self.logger.error(
                 "Codex 审批中继的源码不在插件目录里（{}），无法同步", source)
             return
+        # **先判断要不要重写，再重写**：``sync_relay`` 的返回值在
+        # "本来就一致"和"刚刚重写过"两种情况下是同一个 ``(True, "")``
+        # （`hooksetup.sync_relay` 的契约），光看它分不出是哪种。
+        # 而"刚刚重写过"值得说一句——用户该知道为什么行为变了
+        # （`hooksetup.relay_matches` 的 docstring 写的就是这件事）。
         try:
+            stale = not relay_matches(source, referenced)
             ok, why = sync_relay(source, referenced)
         except OSError as exc:
             self.logger.error(
                 "同步 Codex 审批中继到 {} 失败（{}）：{}",
                 referenced, type(exc).__name__, exc)
             return
-        if ok:
-            if why:
-                self.logger.warning(
-                    "Codex 审批中继副本（{}）与插件里的版本不一致，已自动重写。"
-                    "codex 的 hook 指向的就是它，所以下一次审批起就用上新版",
-                    referenced)
+        if not ok:
+            self.logger.error(
+                "Codex 审批中继副本写不进 {}：{}。Codex 的审批请求会全部落空",
+                referenced, why)
             return
-        self.logger.error(
-            "Codex 审批中继副本写不进 {}：{}。Codex 的审批请求会全部落空",
-            referenced, why)
+        if stale:
+            self.logger.warning(
+                "Codex 审批中继副本（{}）与插件里的版本不一致，已自动重写。"
+                "codex 的 hook 指向的就是它，所以下一次审批起就用上新版",
+                referenced)
 
     def _log_first_run_hint(self, config: dict[str, Any]) -> None:
         """首启引导：没声明 mine roots 就在日志里提示一次。
