@@ -259,7 +259,21 @@ def to_iso_utc(value: Any) -> str:
     if value is None:
         return ""
     if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(float(value), tz=timezone.utc).isoformat()
+        try:
+            return datetime.fromtimestamp(float(value), tz=timezone.utc).isoformat()
+        except (OverflowError, OSError, ValueError):
+            # **这一层 try 是 2026-11-29 补的，不能不补。**
+            # ``OverflowError`` / ``OSError`` 既不是 ``sqlite3.Error`` 也不是
+            # ``OSError`` 之外的什么可捕获类型——具体说，``OSError`` 上层会兜，
+            # 但 ``OverflowError`` 不会。``GatewayAdapter.poll`` 只兜
+            # ``sqlite3.Error``，``_poll_source`` 兜的是另一组，两个都漏它。
+            # 于是一条脏 row（实测 1e20 → OverflowError，
+            # 99999999999999999 → OSError）让异常冒出 ``watch_tick`` 的
+            # ``except Exception``，**整轮两个观测源的事件一起丢**——
+            # 正是 B4 声称已经修好的那个形状，只是换了个触发点。
+            # 而 ``created_at`` 在网关表里就是 integer，每个网关行都走这条。
+            # 退回头文本：至少这一行还显示得出时间，别让整轮陪葬。
+            return str(value)
     text = str(value).strip()
     if not text:
         return ""

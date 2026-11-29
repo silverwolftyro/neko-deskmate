@@ -1284,9 +1284,14 @@ def test_speak_logs_what_it_said_on_success():
 
     said = [line for _, line in log.lines if line.startswith("已念")]
     assert len(said) == 1, log.lines
-    assert "claude-code 这一轮跑完了" in said[0]
     assert "boundary" in said[0]
     assert "留底" in said[0]
+    # **刻意不再把原文写进日志**（2026-11-29 改）。原来这里断言
+    # 「claude-code 这一轮跑完了」必须出现在日志里——而 ``speak_test``
+    # 会把用户随手粘的文本推进同一条路径，那是全插件唯一能推任意文本的
+    # 口子，粘错了就是 token/key 直接落进宿主日志目录。
+    # 排查"语音线生没生效"只需要 tag 和字数，内容用户自己刚打过。
+    assert "claude-code 这一轮跑完了" not in said[0]
 
 
 def test_speak_logs_the_no_key_case_too():

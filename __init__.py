@@ -392,6 +392,29 @@ def _expand(path_value: object) -> Path | None:
     return Path(os.path.expanduser(os.path.expandvars(text)))
 
 
+def _normalize_root(text: str) -> str:
+    """把用户手敲的根目录归一成一种：``/`` → ``\\``，去末尾分隔符。
+
+    **盘根的尾巴必须留住**（2026-11-29 修）。``C:\\`` 去掉尾巴会变成 ``C:``，
+    而 ``os.path.abspath("C:")`` 的含义是"进程当前所在驱动器上的当前目录"，
+    不是 C 盘根——`events._under_any` 走的正是这条。于是同一份配置换个
+    启动目录就归到不同的盘里去：可能只匹配到一个子目录，也可能匹配整个 C:。
+    存一个用户没写过的路径，比不归一更糟。
+
+    ``"/"`` 也要归一成 ``"\\"``（原来它靠调用方的 ``or text`` 逃过归一化，
+    原样存成 ``/``，配置里于是有两种写法——正是这个函数要消灭的东西）。
+    """
+    normalized = text.replace("/", "\\")
+    while len(normalized) > 1 and normalized.endswith("\\"):
+        trimmed = normalized[:-1]
+        # ``C:\`` 的尾巴是路径的一部分；``\``（当前驱动器根）同理。
+        # 判据：去掉尾巴后只剩一个字符（盘根），或是两字符的驱动器名。
+        if len(trimmed) <= 1 or (len(trimmed) == 2 and trimmed[1] == ":"):
+            break
+        normalized = trimmed
+    return normalized
+
+
 def _to_number(value: object, default: float) -> float:
     """配置里的数值容错转换；坏值退回默认，不让观测循环崩。"""
     try:
@@ -2869,6 +2892,14 @@ class AgentDeskmatePlugin(NekoPluginBase):
 
         顺手把 ``/`` 归一成 ``\\``：Windows 上手敲两种都认，
         但存成一种，用户回来看配置时不用猜。
+
+        ⚠️ **盘根的尾巴不能去**（2026-11-29 修）。原来写成
+        ``text.replace("/", "\\").rstrip("\\")``，于是用户声明的 ``C:\\``
+        被静默存成 ``C:``——而 ``os.path.abspath("C:")`` 的含义是
+        "**进程当前所在驱动器上**的当前目录"，不是 C 盘根。
+        `events._under_any` 走的就是这条，结果同一份配置换个启动目录
+        就归到不同的盘里去（可能只匹配一个子目录，也可能匹配整个 C:）。
+        顺带 ``"/"`` 也因为后面的 ``or text`` 逃过归一化，原样存成 ``/``。
         """
         raw = roots if isinstance(roots, list) else []
         cleaned: list[str] = []
@@ -2876,7 +2907,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
             text = str(item or "").strip()
             if not text:
                 continue
-            path = text.replace("/", "\\").rstrip("\\") or text
+            path = _normalize_root(text)
             if path not in cleaned:
                 cleaned.append(path)
         # 不存在的目录也收：用户可能先声明、后建目录。

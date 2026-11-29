@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
 from dataclasses import replace
 from typing import Any, Callable
@@ -428,6 +429,11 @@ class Broadcaster:
         self.speak = bool(speak)
         # 上一条 respond 的时间戳。0 = 从来没让她说过话。
         self._last_respond_at = 0.0
+        # **冷却的 check-and-set 要加锁**（2026-11-29）。这个读-比-写跨线程：
+        # ``speak_test`` 跑在 entry / HTTP 服务线程，``_poll_once`` 跑在
+        # ``asyncio.to_thread`` 的线程里。``RESPOND_COOLDOWN`` 的存在理由是
+        # "宿主前端连发 respond 会弄坏音频"，那个保证不能靠一个非原子操作。
+        self._respond_lock = threading.Lock()
         self.sent = 0
         self.rejected = 0
         self.coalesced = 0
@@ -471,10 +477,11 @@ class Broadcaster:
         if not self.speak:
             return "blind"
         stamp = time.time() if now is None else float(now)
-        if stamp - self._last_respond_at < RESPOND_COOLDOWN:
-            return "blind"
-        self._last_respond_at = stamp
-        return "respond"
+        with self._respond_lock:
+            if stamp - self._last_respond_at < RESPOND_COOLDOWN:
+                return "blind"
+            self._last_respond_at = stamp
+            return "respond"
 
     def coalesce(self, hit: RuleHit) -> RuleHit | None:
         """只过合并器，不播。返回 None 表示窗口内重复，调用方该丢掉。
@@ -985,5 +992,10 @@ def speak(push: Callable[..., dict], text: str, *, source: str, logger: Any,
     # 后果：2026-11-27 真机上 Yui 确实开口说了"这一轮跑完了"，
     # 插件日志里却一个字都没有，"语音线到底生没生效"只能靠用户截图确认。
     if spoken == "sent":
-        logger.info("已念 [{}] {}（留底 {} 字）", tag, text, len(record))
+        # **刻意不把原文整句落盘**（2026-11-29）。``speak_test`` 会把用户
+        # 随手粘的文本推进这条路径，而那是全插件唯一能推任意文本的口子——
+        # 粘错了就是 token/key 直接进宿主日志目录，还会再进一次模型上下文。
+        # 排查"语音线到底生没生效"只需要 tag、多长、留底多少字，
+        # 不需要内容：内容用户自己刚打过，屏幕上也有。
+        logger.info("已念 [{}]，留底 {} 字", tag, len(record))
     return spoken, kept

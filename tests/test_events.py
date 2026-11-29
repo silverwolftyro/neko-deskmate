@@ -347,6 +347,20 @@ def test_to_iso_utc_normalizes_shapes() -> None:
     assert to_iso_utc("不是时间") == "不是时间"
 
 
+def test_to_iso_utc_survives_an_out_of_range_stamp() -> None:
+    """越界时间戳**不能冒出这个函数**（2026-11-29 修）。
+
+    ``OverflowError`` 既不是 ``sqlite3.Error`` 也不是上层兜得住的那一类，
+    所以它冒到 ``watch_tick`` 的 ``except Exception`` 就等于**整轮两个观测源
+    的事件一起丢**——正是 B4 声称修好的形状，只是换了个触发点。
+    实测：1e20 → OverflowError，99999999999999999 → OSError。
+    ``created_at`` 在网关表里就是 integer，每个网关行都走数值分支。
+    """
+    assert to_iso_utc(1e20) == "1e+20"
+    assert to_iso_utc(99999999999999999) == "99999999999999999"
+    assert to_iso_utc(-1e20) == "-1e+20"
+
+
 # ── 网关解析 ───────────────────────────────────────────────────────────────
 
 def test_gateway_ok_row_is_turn_end() -> None:
