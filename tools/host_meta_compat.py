@@ -35,11 +35,35 @@ schema 5 相对 4 的唯一新增作用是「让 `handlers` 也覆盖 `__routers
 那时 schema 4 会让宿主在首次启动时重扫并改写 meta（多一次启动开销），
 而更重要的是"该不该为一个旧宿主放弃新契约"要重新拍板。
 
-## 什么时候该撤掉它
+## 什么时候该撤掉它 —— 已经撤了（2026-11-29）
 
 宿主升级到认 schema 5 的版本之后。判据很干脆：**宿主日志不再出现
-`found=5, expected=4`**。那时把 `--target-schema` 改成 5（或者干脆不用本脚本），
-否则会反过来把新宿主不认识的旧结构塞给它。
+`found=5, expected=4`**。
+
+**2026-11-29：这个判据满足了，默认值已从 4 改成 5。**
+
+当时看到的证据（都在 `%LOCALAPPDATA%/N.E.K.O/logs/`）：
+
+    N.E.K.O_Plugin_20261122.log   found=5, expected=4   ×30
+    N.E.K.O_Plugin_20261123.log   found=5, expected=4   ×15
+    N.E.K.O_Plugin_20261124.log   found=5, expected=4   ×10
+    N.E.K.O_Plugin_20261125.log   found=5, expected=4   ×29
+    N.E.K.O_Plugin_20261126.log   found=5, expected=4   ×36
+    N.E.K.O_PluginServer_20261129.log   found=4, expected=5   ×32
+
+宿主源码也确认了：`plugin/core/packaged_metadata.py:35`
+`PACKAGED_METADATA_SCHEMA_VERSION = 5`。
+宿主逻辑（维护者 2026-11-29 原话）：**比 5 旧的就地升级成 5，比 5 新的不改、
+直接退回去读 toml**。所以打 5 不会再和宿主互相改来改去。
+
+⚠️ **为什么留着我而不删掉**：旧 Steam 版还在外面（期望 4）。默认值改成 5 之后
+本脚本对本品是**空转**（build 本来就产 5，目标也是 5，`status: noop`），
+但真要给旧宿主打包时，`--target-schema 4` 一句话就能用。留着的成本是零，
+删掉的成本是"将来得凭记忆重写一遍降级 + payload hash 重算"。
+
+⚠️ **历史误会记在这儿免得重犯**：曾经以为"11-24 认 4 是宿主旧版、后来自动更新了"。
+**不是更新，是手动换了构建**——本机从 Steam 旧版（期望 4）换成了源码新版
+（期望 5，即即将发行的版本）。两次日志方向相反是人换构建造成的，不是宿主自己变的。
 
 ## 它改了什么，以及为什么不会破坏包
 
@@ -264,8 +288,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--target-schema",
         type=int,
-        default=4,
-        help="目标 schema 版本，默认 4（本机 2026-10-31 宿主的实测期望）",
+        default=5,
+        help="目标 schema 版本，默认 5（2026-11-29 起；宿主源码 "
+             "PACKAGED_METADATA_SCHEMA_VERSION = 5）。给旧 Steam 宿主打包时传 4",
     )
     parser.add_argument("--dry-run", action="store_true", help="只报告，不写文件")
     args = parser.parse_args(argv)

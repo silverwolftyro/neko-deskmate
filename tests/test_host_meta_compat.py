@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import re
 import zipfile
@@ -22,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-from tools.host_meta_compat import _payload_hash, downgrade
+from tools.host_meta_compat import _payload_hash, downgrade, main
 
 META_REL = "payload/plugins/agent_deskmate/plugin.meta.json"
 
@@ -277,3 +279,23 @@ def test_cli_reports_failure_without_traceback(tmp_path: Path, capsys) -> None:
     code = main([str(tmp_path / "missing.neko-plugin")])
     assert code == 1
     assert "失败" in capsys.readouterr().err
+
+
+def test_the_default_target_is_five(capsys) -> None:
+    """默认靶版本是 **5**，不是 4（2026-11-29 翻的）。
+
+    为什么值得钉一条：这个默认值翻转过一次，而翻错方向的代价是
+    **所有卡片按钮 404**（0.4.0 那次）——宿主期望 4 时收到 5，
+    索引被扔、退回读 toml、零个 entry。反过来期望 5 时收到 4 也吵
+    （每天几十条 warning + 宿主就地改写）。
+
+    判据是宿主日志的方向，不是"我记得是几"。要改先去看
+    `%LOCALAPPDATA%/N.E.K.O/logs/` 里的 `found=N, expected=M`。
+
+    ``main()`` 里造的 parser 不外露，所以从 ``--help`` 的输出反读——
+    帮助文本里写着默认值，那是唯一不靠猜的入口。
+    """
+    with contextlib.redirect_stdout(io.StringIO()) as buffer:
+        with pytest.raises(SystemExit):
+            main(["--help"])
+    assert "默认 5" in buffer.getvalue()
