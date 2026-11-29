@@ -26,6 +26,7 @@ from types import SimpleNamespace
 from plugin.plugins.agent_deskmate import AgentDeskmatePlugin
 from plugin.plugins.agent_deskmate.__init__ import _workspace_mode_of
 from plugin.plugins.agent_deskmate.agentquery import (
+    AUDIT_MAX,
     TOOL_DESCRIPTION,
     TOOL_NAME,
     TOOL_PARAMETERS,
@@ -54,10 +55,20 @@ def _approval(rid="r1", session="s1", summary="Bash: rm -rf build/",
 
 
 def _run(sessions=(), approvals=(), notices=(), home=HOME,
-         workspace_mode="dirname"):
+         workspace_mode="dirname", audit=()):
     return summarize(sessions=list(sessions), approvals=list(approvals),
                      notices=list(notices), now=NOW, home=home,
-                     workspace_mode=workspace_mode)
+                     workspace_mode=workspace_mode,
+                     audit=list(audit))
+
+
+def _decision(by="ai", decision="allow", severity="warn", rule="delete",
+              reason="目标路径不存在，删除操作无实际影响，风险低",
+              session="7a75d333-d30a", summary='Bash: export TOKEN=sk-abc123'):
+    """一条审计行。**summary 是诱饵**——它绝不许出现在摘要里。"""
+    return {"decided_by": by, "decision": decision, "severity": severity,
+            "rule": rule, "reason": reason, "session_id": session,
+            "tool_summary": summary, "review_risk": "low"}
 
 
 # ── 1. 工具的自我描述（防误调的主杠杆）──────────────────────────────
@@ -451,3 +462,122 @@ def test_no_workspace_means_no_project_name() -> None:
     """拿不到工作目录就别提项目——不猜。"""
     text = _run(sessions=[_session_with_workspace("")], home=HOME)
     assert "· ·" not in text
+
+
+# ── 方向三 3b：最近的放行/拒绝决定（2026-11-29） ────────────────────────
+#
+# 回答"刚才那条怎么就让它跑了"。在此之前这个工具只能答"在跑/在等/刚发生"，
+# 事后追问没有入口。大小姐在群里补了两条约束，都在这儿钉着：
+#   ① 只回「谁决定的 / 什么档 / 凭什么」，**不给原命令**
+#   ② 主语必须是 decided_by——否则会把 AI/规则放行说成用户自己点的
+
+
+def test_recent_decisions_show_up_in_the_summary() -> None:
+    text = _run(audit=[_decision()])
+    assert "最近的放行/拒绝决定" in text
+    assert "自动审查档允许了" in text
+    assert "warn/delete" in text
+
+
+def test_the_command_text_never_reaches_the_summary() -> None:
+    """**这条是本节的心脏。**
+
+    审计行里带着 ``tool_summary``（命令原文，可能含 ``export TOKEN=xxx``），
+    而这个工具的产出会进主对话模型的上下文。所以只回三样字段，
+    命令原文一律不带。
+    """
+    text = _run(audit=[_decision(summary='Bash: export TOKEN=sk-abc123')])
+    assert "sk-abc123" not in text
+    assert "export TOKEN" not in text
+    assert "rm -rf" not in text
+
+
+def test_an_ai_allow_is_not_attributed_to_the_user() -> None:
+    """大小姐点名的那个坑：自动放行被写成「你」，Yui 就会照着答错。
+
+    G 条（0.6.31）在面板侧修过这件事；这里复用同一套判据，不另写一份。
+    """
+    text = _run(audit=[_decision(by="ai", decision="allow")])
+    assert "自动审查档允许了" in text
+    assert "你允许了" not in text
+
+
+def test_a_rule_allow_names_the_rule_not_the_user() -> None:
+    """规则放行的主语是「你之前点的规则」——那也是用户点的，但不是这一次。"""
+    text = _run(audit=[_decision(by="rule", decision="allow")])
+    assert "你之前点的规则允许了" in text
+
+
+def test_expiry_is_not_written_as_a_refusal() -> None:
+    """规格 §2 硬规则 1：到期只标记，不发任何决定、**不记成拒绝**。"""
+    text = _run(audit=[_decision(by="expired", decision=None,
+                                 reason="到期无人决定；宿主已自行处理")])
+    assert "到期未决定" in text
+    assert "你拒绝" not in text
+    assert "你未决定" not in text
+
+
+def test_the_expiry_line_is_not_doubled_up() -> None:
+    """**这条钉一个真机撞出来的病句。**
+
+    ``_DECIDED_BY_OUTCOME`` 那句本身就是结论（「到期未决定」），再接一个
+    动词会拼出「到期未决定没有决定了」。2026-11-29 拿真机审计数据跑一遍
+    当场撞见——而规格 §2 硬规则 1「到期不记成拒绝」也会被这句病句搅浑。
+    """
+    text = _run(audit=[_decision(by="expired", decision=None)])
+    assert "到期未决定没有决定" not in text
+    assert "到期未决定（" in text      # 结论后面直接跟档位，不夹动词
+
+
+def test_a_host_timeout_is_not_a_refusal_either() -> None:
+    """回填断开同理：它没送出任何决定，不是用户拒的。"""
+    text = _run(audit=[_decision(by="host_timeout", decision=None,
+                                 reason="回填时连接断开")])
+    assert "回填时连接断开，没送出去" in text
+    assert "没有决定了" not in text
+
+
+def test_a_deny_is_attributed_correctly() -> None:
+    text = _run(audit=[_decision(by="user", decision="deny",
+                                 reason="用户在 N.E.K.O 里点了按钮")])
+    assert "你拒绝了" in text
+
+
+def test_the_newest_decisions_are_the_ones_returned() -> None:
+    """``audit`` 是**最新在前**（``audit_rows()`` 的顺序），取前几条。
+
+    写成 ``[-N:]`` 会拿到最旧的 N 条——那正好是最不该看的。
+    构造：正好 ``AUDIT_MAX`` 条新的 + 1 条旧的，旧的必须被截掉。
+    """
+    rows = [_decision(session=f"n{i}", reason=f"新{i}")
+            for i in range(AUDIT_MAX)]
+    rows.append(_decision(session="o0", reason="旧0"))
+    text = _run(audit=rows)
+    # 第 AUDIT_MAX 新的那条仍在（它是名单最后一位）
+    assert f"新{AUDIT_MAX - 1}" in text
+    # 再旧的那条被截掉
+    assert "旧0" not in text
+
+
+def test_the_reason_is_scrubbed_like_everything_else() -> None:
+    """理由是模型生成的自由文本，可能带路径——照样过 ``_scrub``。
+
+    家目录换成 ``~`` 之后**分隔符原样保留**（``_scrub`` 只换前缀，
+    不改路径风格），所以这里是 ``~\\secret-project``。
+    """
+    text = _run(audit=[_decision(
+        reason=rf"要删的东西在 {HOME}\secret-project 里")])
+    assert r"~\secret-project" in text
+    assert HOME not in text
+
+
+def test_no_audit_means_no_section() -> None:
+    """没有审计就不编一段——空摘要比假摘要好。"""
+    text = _run()
+    assert "最近的放行/拒绝决定" not in text
+
+
+def test_rows_without_a_decider_are_skipped() -> None:
+    """没有 decided_by 的行答不了"谁决定的"，跳掉而不是猜一个主语。"""
+    text = _run(audit=[{"decision": "allow", "reason": "x"}])
+    assert "最近的放行/拒绝决定" not in text

@@ -48,6 +48,7 @@ import re
 from pathlib import Path
 
 from .broadcast import redact
+from .panel_state import _DECIDED_BY_OUTCOME, _DECIDED_BY_SUBJECT
 
 #: 工具名。``[A-Za-z0-9_.-]{1,64}`` 且不能全是点——拼进 callback URL 路径段。
 TOOL_NAME = "ask_coding_agents"
@@ -109,6 +110,7 @@ SUMMARY_MAX = 400
 PENDING_MAX = 5       # 待决审批最多列几条
 SESSIONS_MAX = 5      # 会话最多列几个
 NOTICES_MAX = 5       # 最近发生最多几条
+AUDIT_MAX = 4         # 最近的放行/拒绝决定最多回几条（2026-11-29 3b）
 LINE_MAX = 120        # 单行最多多少字
 
 #: 灯 → 人话。**不把枚举名送给模型**——它不认识，而且会照着念出来。
@@ -240,12 +242,15 @@ def _elapsed(seconds: float) -> str:
 
 def summarize(*, sessions: list, approvals: list, notices: list,
               now: float, home: str = "",
-              workspace_mode: str = "dirname") -> str:
-    """内存里的三样 → 一份几百字的摘要。**纯函数**，便于单测。
+              workspace_mode: str = "dirname",
+              audit: list | None = None) -> str:
+    """内存里的几样 → 一份几百字的摘要。**纯函数**，便于单测。
 
     ``sessions`` 是 ``ProgressTracker.sessions()``，
     ``approvals`` 是 ``ApprovalGateway.snapshot()``，
-    ``notices`` 是最近的 ``Notice.headline``。
+    ``notices`` 是最近的 ``Notice.headline``，
+    ``audit`` 是最近的审批决定（``ApprovalGateway.audit_rows()``，
+    **最新在前**；可省）。
 
     ``workspace_mode`` 见 ``_scrub``：``"dirname"``（默认）给末级目录名，
     ``"label"`` 只说「项目 A」。用户在问"我在弄哪个项目"，默认得答得出来。
@@ -325,10 +330,66 @@ def summarize(*, sessions: list, approvals: list, notices: list,
                            workspace_mode=workspace_mode, labels=labels)
             lines.append(f"- {_clip_line(clean, LINE_MAX)}")
 
+    # ── 最近的放行/拒绝决定（2026-11-29 方向三 3b）──
+    # 回答"刚才那条怎么就让它跑了"。在此之前这个工具只能答"在跑/在等/刚发生"，
+    # 事后追问没有入口——用户想问"凭什么放的"只能去翻 audit.jsonl。
+    #
+    # **刻意不列 tool_summary**：那是命令原文，而这个工具的产出会进主对话
+    # 模型的上下文。只回三样——谁决定的、什么档、凭什么。会话 id 仍给 8 位
+    # 短号，和上面会话段同一披露级别，不是新泄。
+    #
+    # 主语复用 ``panel_state._DECIDED_BY_SUBJECT``：那儿是 G 条（2026-11-28）
+    # 刚修好的"谁放行的"判据，原来写成"你"会把 AI/规则放行算到用户头上。
+    # **不另写一套**——两套判据必然漂移，而这个项目已经为"两套判据"付过学费。
+    #
+    # **``audit`` 是最新在前**（``ApprovalGateway.audit_rows()`` 的顺序），
+    # 所以取前几条而不是后几条——写成 ``[-N:]`` 会拿到最旧的 N 条，
+    # 那正好是最不该看的。
+    if audit:
+        decided = [row for row in audit if row.get("decided_by")]
+        if decided:
+            lines.append("")
+            lines.append("最近的放行/拒绝决定：")
+            for row in decided[:AUDIT_MAX]:
+                lines.append(
+                    f"- {_audit_line(row, home, workspace_mode, labels)}")
+
     text = "\n".join(lines)
     if len(text) > SUMMARY_MAX:
         text = text[:SUMMARY_MAX - 1] + "…"
     return text
+
+
+def _audit_line(row: dict, home: str, workspace_mode: str,
+                labels: dict[str, str]) -> str:
+    """一条审计 → 一行人话。**不含命令原文**（见 ``summarize`` 的说明）。"""
+    by = str(row.get("decided_by") or "")
+    decision = str(row.get("decision") or "")
+    verb = "允许" if decision == "allow" else (
+        "拒绝" if decision == "deny" else "没有决定")
+    severity = str(row.get("severity") or "")
+    rule = str(row.get("rule") or "")
+    grade = f"{severity}/{rule}" if severity and rule else (severity or rule)
+
+    if by in _DECIDED_BY_OUTCOME:
+        # 到期/回填断开：``_DECIDED_BY_OUTCOME`` 那句**本身就是结论**
+        # （「到期未决定」「回填时连接断开，没送出去」），**不再接动词**。
+        # 接了会拼出「到期未决定没有决定了」这种话——2026-11-29 真机数据
+        # 上一次就撞见了，规格 §2 硬规则 1 说的"到期不记成拒绝"也会被
+        # 这句病句搅浑。
+        bit = _DECIDED_BY_OUTCOME[by]
+    else:
+        bit = f"{_DECIDED_BY_SUBJECT.get(by, '有东西')}{verb}了"
+    if grade:
+        bit += f"（{grade}）"
+    short = str(row.get("session_id") or "")[:8]
+    if short:
+        bit += f" 会话 {short}"
+    reason = _scrub(str(row.get("reason") or ""), home,
+                    workspace_mode=workspace_mode, labels=labels)
+    if reason:
+        bit += f"：{reason}"
+    return _clip_line(bit, LINE_MAX)
 
 
 def _clip_line(text: str, limit: int) -> str:

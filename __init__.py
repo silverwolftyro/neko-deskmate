@@ -2356,6 +2356,31 @@ class AgentDeskmatePlugin(NekoPluginBase):
     # ``LLMSessionManager`` 的内存属性）。恢复靠重载插件——注册只在启动时
     # 做一次。文档原话：「插件没有合规的办法探测 main_server 是否重启过」。
 
+    def _recent_decisions(self, limit: int = 20) -> list[dict]:
+        """最近的审批决定，**最新在前**。没有审批服务就空表。
+
+        走 ``ApprovalGateway.audit_rows()`` 而不是读 audit.jsonl：那份
+        本来就在内存里（``_audit`` 列表，审计写入时同步append），再开一次
+        文件 I/O 只会多一条能失败的路径，而这个工具跑在 LLM 工具调用里——
+        它一抛，Yui 那边看到的就是工具调用失败。
+
+        ``limit`` 取 20 而不是全部：摘要里只回 ``AUDIT_MAX``（4）条，
+        多取只是白白多算。而且这个列表会随会话数增长，全量搬过来等于
+        每次调用都重建一份用不到的副本。
+
+        **必须放在 ``@llm_tool`` 装饰器之前**：插到装饰器和它的函数中间，
+        装饰器就套到本方法上了——``ask_coding_agents`` 会静默丢失工具元数据，
+        而症状是"工具消失了"，查起来要绕一圈。
+        """
+        if self._approval is None:
+            return []
+        try:
+            return self._approval.audit_rows()[:limit]
+        except Exception as exc:  # noqa: BLE001  这是旁路信息，不该让工具调用失败
+            self.logger.warning("取最近决定失败（{}），本轮不答这类问题",
+                                type(exc).__name__)
+            return []
+
     @llm_tool(
         name=TOOL_NAME,
         description=TOOL_DESCRIPTION,
@@ -2374,6 +2399,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
         ``question`` 收下来但**不解析**——那是模型的事。我们给它事实，
         它自己组织语言。在这儿做意图判断就等于再造一个路由器，
         而误判的代价是 Yui 答非所问。
+
+        2026-11-29 方向三 3b：多给一样事实——**最近的放行/拒绝决定**
+        （``audit_rows()``，仍是内存）。在此之前这个工具答不了"刚才那条
+        怎么就让它跑了"，用户只能自己去翻 audit.jsonl。
         """
         if self._approval is None and self._tracker is None:
             return Ok({"answer": empty_answer()})
@@ -2390,6 +2419,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
             # 哪个项目"，没这个名字她答不了。想更严就设成 label
             # （只说「项目 A」）。见 ``agentquery._scrub`` 与 README。
             workspace_mode=_workspace_mode_of(self._last_config),
+            # 最近的放行/拒绝决定（2026-11-29 方向三 3b）。回答"刚才那条
+            # 怎么就让它跑了"——在此之前事后追问没有入口，用户只能去翻
+            # audit.jsonl。**只回谁决定的/什么档/凭什么，不带命令原文**
+            # （见 ``agentquery._audit_line``）。
+            audit=self._recent_decisions(),
         )
         # 一条活动都没有时，**明确说"没有"**——让 Yui 能直接答"没有"，
         # 而不是拿着一份空摘要编。这是用户点名的验收项：误报和漏报
