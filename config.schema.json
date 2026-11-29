@@ -130,6 +130,20 @@
               },
               "default": "~/.codex/sessions"
             },
+            "opencode_db": {
+              "type": "string",
+              "title": "opencode database file",
+              "description": "The opencode local SQLite database. Opened read-only; the plugin never writes to it. This source covers session start / finish / failure plus tokens and cost — tool calls are not visible on opencode below v2.4.0.",
+              "x-title-i18n": {
+                "en": "opencode database file",
+                "zh-CN": "opencode 数据库文件"
+              },
+              "x-description-i18n": {
+                "en": "The opencode local SQLite database. Opened read-only; the plugin never writes to it. This source covers session start / finish / failure plus tokens and cost — tool calls are not visible on opencode below v2.4.0.",
+                "zh-CN": "opencode 的本地 SQLite 库，只读打开，插件不写它。这个源只覆盖「会话开始/结束/成败」与 token、花费；opencode 低于 v2.4.0 时看不到工具调用。"
+              },
+              "default": "~/.local/share/opencode/opencode.db"
+            },
             "cc_switch_db": {
               "type": "string",
               "title": "Gateway ledger file",

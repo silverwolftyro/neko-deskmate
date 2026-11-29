@@ -56,6 +56,7 @@ from .adapters import (
     ClaudeCodeAdapter,
     CodexAdapter,
     GatewayAdapter,
+    OpenCodeAdapter,
 )
 from .adapters.claude_code import (
     CwdCache,
@@ -65,6 +66,7 @@ from .adapters.claude_code import (
 from .adapters.codex import DEFAULT_SESSIONS_DIR
 from .adapters.discovery import discover_agents
 from .adapters.gateway import GatewayReadError, current_watermark, read_new_gateway_events
+from .adapters.opencode import OpenCodeReadError
 from .adapters.sessions import (
     gateway_app_types,
     glance_gateway_sessions,
@@ -1063,6 +1065,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # Codex 的 rollout tail（2026-11-29 D 批）。**只覆盖三角色**——
         # `waiting` 拿不到，审批事件只在 app-server / stdin 中继里，rollout 不落。
         self._codex_adapter = None
+        # opencode 的本地 SQLite（2026-11-29 F 批）。**第四源**，同样只读：
+        # 库里的 credential / account 两张表是本机实测的明文凭据，适配器
+        # 连那两张表都不进 SQL（隐私白名单由投毒测试钉着）。
+        self._opencode_adapter = None
         self._broadcaster = None
         # B4：各观测源上一次报错的时间，用于限频（见 ``_poll_source``）。
         self._source_error_at: dict[str, float] = {}
@@ -1474,6 +1480,13 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # **Codex 不算"两个观测源"之一**：它 absent 不代表插件没东西可看，
         # 所以不参与下面那个"两个都不可用就跳过"的判断——只在真配了时才建。
         codex_ok = codex_dir is not None and codex_dir.is_dir()
+        # opencode 的本地 SQLite。**刻意不给硬编码兜底**，和另两个源一致：
+        # 没配就是不建。兜底会让测试意外读到开发者真的
+        # ``~/.local/share/opencode/opencode.db``（本机 16 MB，且带
+        # ``credential`` / ``account`` 两张**明文凭据表**），也会让
+        # "用户没装 opencode"的机器上多一个源。
+        opencode_db = _expand(section.get("opencode_db"))
+        opencode_ok = opencode_db is not None and opencode_db.is_file()
         if not transcript_ok and not gateway_ok:
             self.logger.warning(
                 "两个观测源都不可用（transcript={} gateway={}），本轮跳过",
@@ -1527,6 +1540,22 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 self.logger.warning(
                     "Codex 观测源建不起来（{}），本轮起只有转录与网关生效：{}",
                     type(exc).__name__, exc)
+        # opencode 的本地 SQLite。**第四源，单独兜**——和网关同一个理由：
+        # 它建不起来不该让另三个源也塌。构造就要读库（取 rowid 水位 + 判版本），
+        # 库被锁 / 表被改名 / 读撕裂都在这里抛。
+        self._opencode_adapter = None
+        self._source_state["opencode_db"] = (
+            "ready" if opencode_ok else
+            ("path_missing" if opencode_db is not None else "unconfigured"))
+        if opencode_ok:
+            try:
+                self._opencode_adapter = OpenCodeAdapter(
+                    opencode_db, logger=self.logger)
+            except OpenCodeReadError as exc:
+                self._source_state["opencode_db"] = "init_failed"
+                self.logger.warning(
+                    "opencode 观测源建不起来（{}），本轮起只有前三个源生效：{}",
+                    type(exc).__name__, exc)
         self._broadcaster = Broadcaster(
             self.push_message, self.logger, source=SOURCE,
             coalescer=Coalescer(window_seconds=coalesce_seconds),
@@ -1535,8 +1564,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
             speak=_to_bool(_approval_section(config).get("broadcast_speak"), False),
         )
         self.logger.info(
-            "观测适配器就绪 transcript={} gateway={} 合并窗口={}s 播报方式={}",
-            projects_dir, db_path, coalesce_seconds,
+            "观测适配器就绪 transcript={} gateway={} codex={} opencode={} "
+            "合并窗口={}s 播报方式={}",
+            projects_dir, db_path, codex_dir or "未配置",
+            opencode_db or "未配置", coalesce_seconds,
             "猫娘复述" if self._broadcaster.speak else "只出文字",
         )
         return self._broadcaster
@@ -1568,9 +1599,14 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 self.logger.warning("{}观测源本轮读取失败（{}），已跳过：{}",
                                     name, type(exc).__name__, exc)
             return []
-        except GatewayReadError as exc:
-            # 网关库锁：同一个形状，留着单独一条是为了日志里看得出
-            # 是哪一类失败（排查时"是文件系统还是库锁"是第一个分叉）。
+        except (GatewayReadError, OpenCodeReadError) as exc:
+            # 网关库锁 / opencode 库锁、表被改名、读撕裂：同一个形状，合成一条。
+            # 留着类型并排是为了日志里看得出是哪一类失败（排查时"是文件系统
+            # 还是库锁"是第一个分叉）。
+            #
+            # ⚠️ **OpenCodeReadError 必须在这儿**：它不是 OSError 的子类，
+            # 漏了它会一路冒到 watch_tick，把这一轮四个源的事件一起带走
+            # ——正是 B4 修好的那个形状，只是换了个源复犯。
             now = time.monotonic()
             last = self._source_error_at.get(name, 0.0)
             if now - last >= SOURCE_ERROR_LOG_EVERY:
@@ -1812,6 +1848,15 @@ class AgentDeskmatePlugin(NekoPluginBase):
             note = self._codex_adapter.unreadable_note()
             if note:
                 self._source_state["codex_rollout"] = "format_unreadable"
+        # opencode 本地库。第四源，同样单独兜。
+        if self._opencode_adapter is not None:
+            events.extend(self._poll_source("opencode", self._opencode_adapter))
+            # v2.0.18 不落工具调用，action 这条路产出 ≈0。那种"读不到"的
+            # 默认表现是只剩边界事件——用户看到的是"有开始有结束，
+            # 但从来不知道它动了什么"，没有任何东西告诉他为什么。
+            # 所以把这句话写进源状态，面板与诊断都看得见。
+            if self._opencode_adapter.unreadable_note():
+                self._source_state["opencode_db"] = "tool_calls_missing"
 
         # C 批 §三：状态机的**状态推进先跑完**（喂事件 + tick 都是纯函数、
         # 不碰宿主），推送才和规则层合流进 jobs、共用一个条数上限。
@@ -3656,12 +3701,18 @@ class AgentDeskmatePlugin(NekoPluginBase):
     # 那是**假状态**：用户看到 ready 就以为删除播报一定在，
     # 而适配器可能压根没建起来（没配路径 / 路径不存在 / 库读不了）。
     # 排查时假状态比没有状态更糟——它让人从错的方向开始查。
-    # 取值：not_started / unconfigured / path_missing / init_failed / ready。
+    # 取值：not_started / unconfigured / path_missing / init_failed / ready，
+    # 以及运行时降级值（codex 的 ``format_unreadable``、opencode 的
+    # ``tool_calls_missing``）。
     # 第三个源 codex_rollout（D 批，2026-11-29）：不配就是 unconfigured，
     # 配了且目录存在才 ready。放在这里 status 入口才看得见它——不然用户在
     # 面板上根本无法区分"没开 codex"和"codex 源坏了"。
+    # 第四个源 opencode_db（F 批，2026-11-29）：同上，另外它还有两个运行时
+    # 取值——``format_unreadable`` 没有（那是 codex 的），它的是
+    # ``tool_calls_missing``：opencode 低于 v2.4.0 时库里不落工具调用，
+    # 那条路产出 ≈0。不标出来用户只会看到"有开始有结束，不知道它动了什么"。
     _ADAPTER_SOURCES = ("claude_code_transcript", "gateway_metadata",
-                        "codex_rollout")
+                        "codex_rollout", "opencode_db")
 
     def _adapter_status(self) -> dict[str, str]:
         """各观测源的当前状态。``_ensure_watchers`` 每次重建时刷新。"""

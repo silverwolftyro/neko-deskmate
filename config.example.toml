@@ -34,6 +34,13 @@ claude_projects_dir = "~/.claude/projects"
 # **默认就是这个，不用改**；只有把 Codex 装到别处才需要动它。
 # 这个源只覆盖「在跑 / 跑完了 / 失败了」三类，审批拦截不走它。
 codex_sessions_dir = "~/.codex/sessions"
+# opencode 的本地 SQLite 库（~/.local/share/opencode/opencode.db）。
+# **默认就是这个，不用改**；只有把 opencode 装到别处才需要动它。
+# 只读打开，插件绝不写它（没有 -wal 时走 immutable=1，因为 mode=ro
+# 会在用户目录里新建 -wal 与 -shm）。
+# 覆盖「会话开始/结束/成败」+ token/花费/模型；**看不到工具调用**——
+# opencode 到 v2.4.0 才把 assistant 的工具调用存进库里（本机 v2.0.18 没有）。
+opencode_db = "~/.local/share/opencode/opencode.db"
 # cc-switch 网关账本（SQLite，proxy_request_logs 表，只读打开）
 cc_switch_db = "~/.cc-switch/cc-switch.db"
 

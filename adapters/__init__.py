@@ -20,14 +20,24 @@ from .codex import (
 )
 from .discovery import AgentProbe, discover_agents, summarize
 from .gateway import GatewayAdapter, read_new_gateway_events
+from .opencode import (
+    AGENT_OPENCODE,
+    DEFAULT_DB_PATH,
+    OpenCodeAdapter,
+    OpenCodeReadError,
+)
 
 __all__ = [
     "AGENT_CODEX",
+    "AGENT_OPENCODE",
+    "DEFAULT_DB_PATH",
     "DEFAULT_SESSIONS_DIR",
     "AgentProbe",
     "ClaudeCodeAdapter",
     "CodexAdapter",
     "GatewayAdapter",
+    "OpenCodeAdapter",
+    "OpenCodeReadError",
     "discover_agents",
     "iter_rollout_files",
     "iter_transcript_files",
