@@ -796,7 +796,13 @@ def test_no_allow_when_the_command_is_longer_than_the_card_shows() -> None:
 
 
 def test_explain_entry_passes_the_full_command_through() -> None:
-    """「这是什么」必须拿到全文，否则「尾部未显示」是句死路。"""
+    """「尾部未显示」不是死路：解释卡补上用户没读过的那一截。
+
+    2026-11-29 改。原来断言"完整等宽文本进解释卡"，Opus 5.5 指出那是把
+    已经读过的前 80 字再让人读一遍——纯认知成本。保证没变、形状变了：
+    **长命令 → 前 80 字在 HUD 一键放行面，剩下那一截在这里，两处拼起来
+    才是全文**。这条钉后半截，短命令那一半见下一条。
+    """
     gateway = _gateway()
     try:
         plugin, ctx, pending = _approval_card_ctx(gateway)
@@ -808,7 +814,41 @@ def test_explain_entry_passes_the_full_command_through() -> None:
         assert len(ctx.cards) == 2
         html = ctx.cards[1]["html"]
         assert 'class="cmd"' in html
+        # 印的是转义后的尾部，不是原文直拼
+        assert _html.escape(
+            TAIL_COMMAND[COMMAND_DISPLAY_MAX:], quote=True) in html
+        # 真正看不见的那截（``&&`` 后面接的）必须真的印出来了
         assert "rm -rf ~" in html
+    finally:
+        gateway.stop()
+
+
+def test_explain_card_does_not_reprint_a_short_command() -> None:
+    """短命令不复印全文：那一半用户本来就读过了，再印一遍是白付的认知成本。
+
+    2026-11-29 加。与上一条是同一条保证的两半——上条管"长命令别丢尾部"，
+    这条管"短命令别重复印"。合起来才是"两处拼得起全文，且不多印一字"。
+
+    注意别指望裸命令出现在卡上：``rm -rf ~`` 会被 ``_plain_target_name``
+    翻成「你的用户主目录」，那是 2026-11-29 刻意加的翻译（``~`` 当文件夹名
+    显示，用户看不懂）。所以断言的是"没被原文复印"，同时钉住人话还在。
+    """
+    gateway = _gateway()
+    try:
+        plugin, ctx, pending = _approval_card_ctx(gateway)
+        pending.request.full_command = "rm -rf ~"
+
+        asyncio.run(plugin.approval_explain("r1", {}))  # noqa: SLF001
+
+        assert len(ctx.cards) == 2
+        html = ctx.cards[1]["html"]
+        # 没有等宽块：短命令不存在"上面没显示的部分"
+        assert 'class="cmd"' not in html
+        # 也不在别处被原文复印一遍
+        assert _html.escape("rm -rf ~", quote=True) not in html
+        # 但不等于没信息——三句人话照旧，用户照样能决定
+        assert "用户主目录" in html
+        assert "你还要这个文件夹吗？" in html
     finally:
         gateway.stop()
 

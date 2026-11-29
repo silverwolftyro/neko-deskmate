@@ -156,11 +156,15 @@ def test_note_appears_before_the_buttons() -> None:
     assert html.index("尾部未显示") < html.index("允许</button>")
 
 
-def test_explain_card_carries_the_full_command_verbatim() -> None:
-    """「这是什么」里给完整等宽文本（A1 第 4 条）。
+def test_explain_card_carries_the_unseen_tail_only() -> None:
+    """「这是什么」只补**主卡没显示的那一截**，不重复印全文。
 
-    断言用转义后的形式：``&&`` 在 HTML 里必须写成 ``&amp;&amp;``，
-    而"原文进卡片"说的正是转义后的等价文本，不是把 ``&`` 原样留下。
+    2026-11-29 改。原来这里断言"完整等宽文本进卡片"（A1 第 4 条），
+    但 Opus 5.5 指出那样是把 126 字让人再读一遍——他已经读过前 80 字了。
+    真正该补的是 ``&&`` 后面接的，那才是他真看不到的。
+
+    A1 的意图没丢：用户仍然看得到全文，只不过是"前 80 字在主卡 +
+    剩下的在这里"，两处拼起来才是完整命令。
     """
     import html
 
@@ -170,7 +174,10 @@ def test_explain_card_carries_the_full_command_verbatim() -> None:
         full_command=TAIL_COMMAND,
     )
     rendered = build_explain_html(explanation)
-    assert html.escape(TAIL_COMMAND, quote=True) in rendered
+    # 尾部必须在，而且是转义后的等价文本
+    assert html.escape(TAIL_COMMAND[COMMAND_DISPLAY_MAX:], quote=True) in rendered
+    # 前 80 字不重复印——那正是主卡已经显示的
+    assert html.escape(TAIL_COMMAND[:COMMAND_DISPLAY_MAX], quote=True) not in rendered
     assert 'class="cmd"' in rendered
     # 尾部那段要真的在——只送前半段等于没送
     assert "rm -rf ~" in rendered
@@ -188,11 +195,24 @@ def test_full_command_survives_every_verbosity() -> None:
 
 
 def test_full_command_is_escaped_in_the_explain_card() -> None:
-    """命令是 Agent 产的，不能当可信 HTML 直接拼。"""
+    """命令是 Agent 产的，不能当可信 HTML 直接拼。
+
+    2026-11-29：敌对内容必须落在**第 80 字之后**。解释卡只印主卡没显示
+    的那一截（``command[COMMAND_DISPLAY_MAX:]``），``<script>`` 若留在
+    前 80 字里就被截掉了——那时这条断言转义的是一个印不出去的东西，
+    等于自己骗自己。所以下面先自检位置，再断言转义。
+    """
+    command = (
+        "npm run build -- --workspace=packages/core --workspace=packages/ui "
+        '--workspace=packages/agent && echo "<script>alert(1)</script>"'
+    )
+    # 自检：敌对内容得真在"会印出来"的那一截里
+    assert command.index("<script>") > COMMAND_DISPLAY_MAX
+
     explanation = explain_request(
         tool_name="Bash", tool_summary="Bash: …",
         working_directory=None, rule="", severity="notice",
-        full_command='echo "<script>alert(1)</script>" && ' + "x" * 200,
+        full_command=command,
     )
     html = build_explain_html(explanation)
     assert "<script>alert(1)</script>" not in html
