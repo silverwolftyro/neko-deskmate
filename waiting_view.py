@@ -105,6 +105,7 @@ section { padding: 12px; font-size: 13px; line-height: 1.5; }
            padding: 8px 10px; margin: 0 0 8px; }
 .session.waiting { border-color: #f0b429; }
 .session.error { border-color: #e11d48; }
+.session.done { border-color: #a1a1aa; }
 .who { font-weight: 600; margin: 0 0 2px; }
 .badge { display: inline-block; font-size: 11px; padding: 1px 6px;
          border-radius: 999px; margin-left: 6px; vertical-align: middle; }
@@ -112,7 +113,11 @@ section { padding: 12px; font-size: 13px; line-height: 1.5; }
 .badge.wait { background: #fef3c7; color: #92400e; }
 .badge.err { background: #ffe4e6; color: #9f1239; }
 .badge.idle { background: #f4f4f5; color: #52525b; }
+.badge.done { background: #f4f4f5; color: #3f3f46; }
 .badge.risk { background: #fee2e2; color: #991b1b; }
+.doing { color: #3f3f46; font-size: 12px; margin: 0 0 2px; }
+.resume { color: #71717a; font-size: 11px; margin: 4px 0 0;
+          font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .meta { color: #71717a; font-size: 12px; margin: 0 0 6px; }
 .ask { background: #fafafa; border-radius: 6px; padding: 6px 8px;
        margin: 6px 0 0; }
@@ -128,11 +133,18 @@ section { padding: 12px; font-size: 13px; line-height: 1.5; }
 """
 
 #: 四态灯 → 徽标文案与 class。**给用户看的是人话，不是枚举名**。
+#:
+#: ``done``（2026-11-29 加）= 真跑完过、现在安静了。**和 ``idle`` 不是一回事**：
+#: ``idle`` 是"从没跑过东西"，``done`` 是"刚干完一波"。用户看见「已完成」
+#: 知道该去收成果，看见「闲着」知道那是个空会话。原来的四态把两者混成一个，
+#: 于是刚跑完的会话显示「闲着」——2026-11-27 真机上 Yui 就说错过
+#: 「已经跑完闲着啦」，用户原话「不可能跑完一条你就死了」。
 _STATUS = {
     "running": ("运行中", "run"),
     "waiting": ("等你回话", "wait"),
     "error": ("出事了", "err"),
     "idle": ("闲着", "idle"),
+    "done": ("已完成", "done"),
 }
 
 
@@ -190,11 +202,22 @@ class SessionCard:
 
     agent: str
     session: str
-    status: str                 # running / waiting / error / idle
+    status: str                 # running / waiting / error / idle / done
     elapsed: float
     summary: str                # 这一轮在干什么（类别概括）
     approvals: tuple[ApprovalRow, ...]
     workspace: str = ""
+    #: **此刻正在执行什么**（``tracker.SessionState.open_actions`` 的类别）。
+    #: 空 = 此刻没有未闭环的工具调用。这是"谁在跑什么"里"什么"的那一半——
+    #: 只有 agent 名和一堆计数，用户看不出它是卡住了还是在干活。
+    doing: str = ""
+    #: 回到这个会话的命令（``claude --resume <session id>``）。
+    #: **印成可见文本而不是按钮**：SDK 里没有剪贴板、也没有拉起外部程序的
+    #: 能力（11-27 树核过：只有 ``profile_activate`` 激活配置档、
+    #: ``activate_watcher`` 适配器内部回调，都不是窗口）。
+    #: 所以"点了跳前台"这条路插件侧走不通，能做的就是把命令摆在这儿让用户
+    #: 自己复制——总比给一串看不出是谁的 8 位哈希强。
+    resume: str = ""
 
     @property
     def waiting(self) -> bool:
@@ -213,7 +236,11 @@ class SessionCard:
                       for a in self.approvals),
                 _age_bucket(self.elapsed),
                 tuple(_age_bucket(a.wait_age) for a in self.approvals),
-                tuple(a.text for a in self.approvals))
+                tuple(a.text for a in self.approvals),
+                # 这三个也必须进签名：它们变了屏幕上那一行就变了
+                # （「正在执行 Bash」出现/消失、目录换了、命令文案换了），
+                # 不进签名就不会重画——和 0.6.31 修的年龄冻结同一类病。
+                self.doing, self.resume, self.workspace)
 
 
 @dataclass(frozen=True)
@@ -291,7 +318,8 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
             # 但状态只能猜——按"在等"算，不假装知道更多。
             cards.append(SessionCard(agent=key[0], session=key[1],
                                      status="waiting", elapsed=0.0,
-                                     summary="", approvals=rows))
+                                     summary="", approvals=rows,
+                                     resume=_resume_command(key[0], key[1])))
             continue
         elapsed = max(0.0, now - float(getattr(state, "last_event_at", 0) or 0))
         light = str(getattr(getattr(state, "light", ""), "value",
@@ -300,12 +328,24 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
             status = "waiting"
         else:
             status = light if light in _STATUS else "idle"
-        if not rows and status == "idle" and elapsed > IDLE_AFTER_SECONDS:
-            continue                     # 什么都不做的会话不占版面
+            # **跑完过又安静 → 「已完成」，不是「闲着」**（2026-11-29）。
+            # 2026-11-27 真机：用户还在跑，Yui 说「已经跑完闲着啦」——
+            # 因为每一轮结束灯都置 IDLE。用户原话「不可能跑完一条你就死了」。
+            # 判据取 ``rounds > 0``：至少完整走过一轮，那才是"干完一波"；
+            # 从没跑过的照样是「闲着」，两者对用户是不同的事。
+            if status == "idle" and int(getattr(state, "rounds", 0) or 0) > 0:
+                status = "done"
+        if not rows and status in ("idle", "done") \
+                and elapsed > IDLE_AFTER_SECONDS:
+            # 什么都不做的会话不占版面。**但 grace 期内的 done 要留**——
+            # 那 300 秒就是"完成后还能看见一会儿"，不需要另造计时器。
+            continue
         cards.append(SessionCard(
             agent=key[0], session=key[1], status=status, elapsed=elapsed,
             summary=_round_summary(state), approvals=rows,
             workspace=str(getattr(state, "workspace", "") or ""),
+            doing=_doing_now(state),
+            resume=_resume_command(key[0], key[1]),
         ))
 
     # 有待决的排前面——这个面板首先要回答"要不要现在去点"。
@@ -354,6 +394,49 @@ def _truncation_note(row: ApprovalRow) -> str:
         return ""
     return (f"命令共 {row.command_length} 字，只显示前 "
             f"{COMMAND_DISPLAY_MAX} 字，尾部未显示；全文在审批卡里")
+
+
+def _doing_now(state: object) -> str:
+    """此刻正在执行什么。取 ``open_actions`` 的类别，**不取内容**。
+
+    ``open_actions`` 是 ``action_id -> (kind, since)``：Claude Code 会并行发
+    多个工具调用（实测常见），所以同一时刻可能有好几条。这里只报类别与条数——
+    「正在执行 Bash（2 个）」。内容碰不得：``progress.Signal`` 没有 content
+    字段，那是隐私红线的结构性保证。
+    """
+    actions = getattr(state, "open_actions", None) or {}
+    kinds: dict[str, int] = {}
+    for value in actions.values():
+        try:
+            kind = str(value[0] or "")
+        except (TypeError, IndexError):
+            continue
+        if kind:
+            kinds[kind] = kinds.get(kind, 0) + 1
+    if not kinds:
+        return ""
+    ranked = sorted(kinds.items(), key=lambda kv: (-kv[1], kv[0]))
+    parts = [f"{name}" if count == 1 else f"{name} ×{count}"
+             for name, count in ranked[:3]]
+    return "正在执行 " + "、".join(parts)
+
+
+def _resume_command(agent: str, session: str) -> str:
+    """回到这个会话的命令。
+
+    **只对 Claude Code 给**：别的 Agent 的 resume 语法我们不知道，编一个
+    比不给更糟（用户照着敲会报错，还以为是我们弄坏的）。将来接了 Codex
+    之类的适配器，在这里按 agent 分岔，别在调用处写 if。
+
+    印成可见文本而不是做成按钮：SDK 里没有剪贴板、也没有拉起外部程序的
+    能力（11-27 树核过）。所以"点了跳前台"插件侧做不到，能做的是把命令
+    摆出来让用户自己复制。
+    """
+    if not session:
+        return ""
+    if "claude" not in (agent or "").lower():
+        return ""
+    return f"claude --resume {session}"
 
 
 def _round_summary(state: object) -> str:
@@ -407,11 +490,24 @@ def _session_html(card: SessionCard) -> str:
         meta.append(html.escape(card.summary))
     meta_html = (f'<p class="meta">{html.escape(" · ".join(meta))}</p>'
                  if meta else "")
+    # 「正在执行 Bash」单独一行：它是"谁在跑什么"里最直接的那一半，
+    # 混在 meta 里会被计数挤掉。
+    doing_html = (f'<p class="doing">{html.escape(card.doing)}</p>'
+                  if card.doing else "")
+    # 目录：从 ``workspace`` 取，不再是只有一串看不出是谁的哈希。
+    # **完整路径可以直接显示**：这个面板是 ``create_view`` 的 HUD 视图，
+    # 底层是 blind 投递、不走模型（0.6.25 核过：零 key 也看得见），
+    # 所以不受 `[progress].workspace_mode` 管——那条管的是**送给模型**的
+    # 查询工具摘要。用户要的正是"这是哪个项目"，给了目录才答得上。
+    where_html = (f'<p class="meta">在目录 {html.escape(card.workspace)}</p>'
+                  if card.workspace else "")
+    resume_html = (f'<p class="resume">{html.escape(card.resume)}</p>'
+                   if card.resume else "")
     asks = "".join(_ask_html(row) for row in card.approvals)
     return (f'<div class="session {css}">'
             f'<p class="who">{who}'
             f'<span class="badge {css}">{label}</span></p>'
-            f"{meta_html}{asks}</div>")
+            f"{doing_html}{meta_html}{where_html}{resume_html}{asks}</div>")
 
 
 def _ask_html(row: ApprovalRow) -> str:

@@ -40,12 +40,17 @@ NOW = 1_000.0
 
 
 def _session(agent="claude-code", session="s1", light="running",
-             age=10.0, kinds=None, workspace=r"D:\work\proj"):
+             age=10.0, kinds=None, workspace=r"D:\work\proj",
+             open_actions=None, rounds=1):
     return SimpleNamespace(
         agent=agent, session=session, light=light,
         last_event_at=NOW - age,
         round_kinds=dict(kinds or {"Bash": 3}),
         workspace=workspace,
+        # 2026-11-29 方向二：这两个字段驱动「正在执行 X」与「已完成」。
+        # 默认给 rounds=1（真跑完过一轮），不然新测试会掉进"从没跑过"那一支。
+        open_actions=dict(open_actions or {}),
+        rounds=rounds,
     )
 
 
@@ -232,11 +237,14 @@ def test_everything_dynamic_is_escaped() -> None:
 # ── 4. 状态与计时 ─────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("light,expected", [
-    ("running", "运行中"), ("waiting", "等你回话"),
-    ("error", "出事了"), ("idle", "闲着"),
+    ("running", "运行中"), ("waiting", "等你回话"), ("error", "出事了"),
+    # 2026-11-29：``idle`` 不再是四态之一的效果。**跑完过又安静 → 「已完成」**，
+    # 只有从没跑过东西的会话才配「闲着」。所以这里显式传 rounds=0 才落到 idle；
+    # rounds>0 的那条由 ``test_a_finished_round_is_labelled_done_not_idle`` 钉。
+    ("idle", "闲着"),
 ])
 def test_status_wording_comes_from_the_light(light, expected) -> None:
-    cards = _cards(sessions=[_session(light=light)])
+    cards = _cards(sessions=[_session(light=light, rounds=0)])
     assert cards[0].status == light
     assert expected in build_waiting_html(_state(cards))
 
@@ -465,3 +473,111 @@ def test_the_rendered_age_actually_moves() -> None:
                now=NOW + 300)))
     assert "已等 1 分钟" in first
     assert "已等 6 分钟" in second
+
+
+# ── 方向二：卡上要有「谁在跑什么、在哪儿、怎么回去」（2026-11-29） ──────
+#
+# 原来的卡只有 agent 名 + 一串 8 位哈希 + "最近动静 N 分钟前"。
+# 用户原话：那串哈希看不出这是谁、哪个会话在跑。所以补三样——
+# 正在执行什么（open_actions 的类别）、在哪个目录（workspace）、
+# 怎么回去（claude --resume <全 id>，印成可见文本，因为 SDK 没有剪贴板）。
+
+
+def test_a_running_session_shows_what_it_is_doing() -> None:
+    """「正在执行 Bash」——这是"谁在跑什么"里"什么"的那一半。"""
+    state = _session(open_actions={"a1": ("Bash", NOW - 5),
+                                   "a2": ("Bash", NOW - 4)})
+    card = _cards(sessions=[state])[0]
+    assert card.doing == "正在执行 Bash ×2"
+    assert "正在执行 Bash ×2" in build_waiting_html(_state([card]))
+
+
+def test_parallel_tools_are_listed_not_swallowed() -> None:
+    """Claude Code 会并行发多个工具调用（实测常见），不能只显示最后一个。"""
+    state = _session(open_actions={"a1": ("Bash", NOW - 5),
+                                   "a2": ("Edit", NOW - 4),
+                                   "a3": ("Read", NOW - 3)})
+    card = _cards(sessions=[state])[0]
+    assert card.doing == "正在执行 Bash、Edit、Read"
+
+
+def test_no_open_actions_means_no_doing_line() -> None:
+    """没有未闭环调用就别编一个——那是假状态。"""
+    card = _cards(sessions=[_session(open_actions={})])[0]
+    assert card.doing == ""
+    assert "正在执行" not in build_waiting_html(_state([card]))
+
+
+def test_the_card_shows_the_workspace_not_just_a_hash() -> None:
+    """目录是"这是哪个项目"的唯一答案；只有哈希时用户什么都看不出来。"""
+    card = _cards(sessions=[_session(workspace=r"D:\work\neko")])[0]
+    html = build_waiting_html(_state([card]))
+    assert r"在目录 D:\work\neko" in html
+    assert "claude-code · s1" in html          # agent 名与短 id 仍在
+
+
+def test_the_card_carries_the_resume_command() -> None:
+    """**全 id**，不是截断的那 8 位——截断的没法拿来 resume。
+
+    印成可见文本而不是按钮：SDK 里没有剪贴板、也没有拉起外部程序的能力
+    （11-27 树核过，只有 profile_activate 激活配置档与 activate_watcher
+    适配器内部回调）。所以"点了跳前台"插件侧做不到，能做的是把命令摆出来。
+    """
+    card = _cards(sessions=[_session(session="7a75d333-d30a-47cb")])[0]
+    assert card.resume == "claude --resume 7a75d333-d30a-47cb"
+    assert "claude --resume 7a75d333-d30a-47cb" in build_waiting_html(
+        _state([card]))
+
+
+def test_resume_is_only_offered_for_claude() -> None:
+    """别的 Agent 的 resume 语法我们不知道——编一个比不给更糟。
+
+    用户照着敲会报错，还以为是我们弄坏的。将来接 Codex 之类时在
+    ``_resume_command`` 里按 agent 分岔，别在调用处写 if。
+    """
+    card = _cards(sessions=[_session(agent="codex", session="abc")])[0]
+    assert card.resume == ""
+
+
+def test_a_finished_round_is_labelled_done_not_idle() -> None:
+    """真跑完过 → 「已完成」；从没跑过 → 「闲着」。两者对用户是不同的事。
+
+    2026-11-27 真机：用户还在跑，Yui 说「已经跑完闲着啦」——因为每一轮
+    结束灯都置 IDLE。用户原话「不可能跑完一条你就死了，需要整体跑完才算结束」。
+    """
+    done = _cards(sessions=[_session(light="idle", rounds=3)])[0]
+    assert done.status == "done"
+    assert "已完成" in build_waiting_html(_state([done]))
+
+    never = _cards(sessions=[_session(light="idle", rounds=0)])[0]
+    assert never.status == "idle"
+    assert "闲着" in build_waiting_html(_state([never]))
+
+
+def test_a_done_card_survives_the_grace_window() -> None:
+    """grace 期内的「已完成」必须留着——那 300 秒就是"完成后还看得见一会儿"。
+
+    不需要另造一套计时器：``IDLE_AFTER_SECONDS`` 本来就是干这个的。
+    """
+    fresh = _cards(sessions=[_session(light="idle", rounds=2,
+                                      age=IDLE_AFTER_SECONDS - 1)])[0]
+    assert fresh.status == "done"
+
+    stale = _cards(sessions=[_session(light="idle", rounds=2,
+                                      age=IDLE_AFTER_SECONDS + 1)])
+    assert stale == ()
+
+
+def test_the_new_fields_participate_in_the_signature() -> None:
+    """doing / resume / workspace 变了必须重画。
+
+    不进签名的话，「正在执行 Bash」出现又消失，屏幕上还是老样子——
+    和 0.6.31 修的「等了 N 分钟」冻结是同一类病。
+    """
+    quiet = _cards(sessions=[_session(open_actions={})])[0]
+    busy = _cards(sessions=[_session(open_actions={"a": ("Bash", NOW)})])[0]
+    assert quiet.signature() != busy.signature()
+
+    moved = _cards(sessions=[_session(workspace=r"D:\other")])[0]
+    assert _cards(sessions=[_session(workspace=r"D:\work\proj")])[0] \
+        .signature() != moved.signature()

@@ -2019,12 +2019,26 @@ class AgentDeskmatePlugin(NekoPluginBase):
         previous = self._waiting_signature
 
         try:
-            if state.count == 0:
+            # **收起条件改成「一张卡都没有」**（2026-11-29，原来是 ``count == 0``
+            # 即"没有待决审批"）。
+            #
+            # 原来的判据让这个面板退化成了待办清单：会话还在跑，只是恰好没有
+            # 待决审批，整个视图就关了——用户回来看不到"它还在跑"，只看到
+            # 一个空的面孔。而「替你看着 Agent」要回答的正是"现在什么在跑"。
+            #
+            # 新判据下，**会话活着就不收**：``session_cards`` 会把在跑的会话
+            # 排进来，跑完的靠 ``IDLE_AFTER_SECONDS``（300s）做grace 期，
+            # 那之后自然掉出卡片、视图才收。所以"完成后保留 5 分钟"不需要
+            # 另造一套计时器——那个常量本来就是干这个的。
+            #
+            # **虚报才是滥用，真活着不是**：这里没有任何"把完成的报成运行中"
+            # 的成分，收起的依据始终是"确实没有会话、也没有审批了"。
+            if not state.cards:
                 if self._waiting_view_id is not None:
                     await self.ctx.get_view(
                         self._waiting_view_id,
                         target_lanlan=self._waiting_lanlan).close()
-                    self.logger.info("「在等你」面板已收起（没有待决定的审批了）")
+                    self.logger.info("「在等你」面板已收起（没有在跑的会话，也没有待决定的审批了）")
                     self._waiting_view_id = None
                     self._waiting_lanlan = None
                 # 收起也是成功的一次投递：签名照记，失败计时清掉。
