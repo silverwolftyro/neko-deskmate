@@ -295,6 +295,47 @@ def _rm_facts(command: str) -> CommandFacts | None:
         raw_targets=raw)
 
 
+def _windows_delete_facts(command: str) -> CommandFacts | None:
+    """PowerShell / cmd 的删除命令翻译。
+
+    2026-12-01 真机抓到：``rules.match_delete`` 认识 ``Remove-Item``，
+    但 ``translate`` 只专门解析 ``rm``，于是主卡判成高风险，
+    「这是什么」却说「未识别的命令」。风险判定与人话翻译必须同一套事实。
+
+    复用现有切段、包装词剥离与目标提取；不另写正则猜路径。
+    """
+    for segment in _command_bodies(command):
+        body = _normalise_pairs(segment)
+        if not body:
+            continue
+        name = basename(body[0][1]).lower()
+        if name not in DELETE_TOKENS:
+            continue
+        recursive = any(norm in ("-recurse", "/s") for _raw, norm in body)
+        raw_targets = tuple(_bare_target(item) for item in _segment_targets(segment))
+        raw_targets = tuple(item for item in raw_targets if item)
+        targets = tuple(_clean_target(item) for item in raw_targets)
+        if recursive:
+            return CommandFacts(
+                action="删除目录及其全部内容",
+                consequence="连子目录和里面的文件一起删，不可恢复",
+                targets=targets, known=True, irreversible=True,
+                scope="这个目录里的所有内容，含子目录",
+                raw_targets=raw_targets)
+        if name in ("rd", "rmdir"):
+            return CommandFacts(
+                action="删除目录",
+                consequence="目录被删掉，里面的文件不再留在原处",
+                targets=targets, known=True, irreversible=True,
+                scope="指定目录", raw_targets=raw_targets)
+        return CommandFacts(
+            action="删除文件",
+            consequence="不进回收站，删了就找不回来",
+            targets=targets, known=True, irreversible=True,
+            raw_targets=raw_targets)
+    return None
+
+
 def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
@@ -345,6 +386,9 @@ def translate(command: str) -> CommandFacts:
     rm = _rm_facts(text)
     if rm is not None:
         return rm
+    windows_delete = _windows_delete_facts(text)
+    if windows_delete is not None:
+        return windows_delete
     for rule in _RULES:
         if rule.pattern.search(text):
             return CommandFacts(action=rule.action,

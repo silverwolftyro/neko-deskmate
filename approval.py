@@ -371,7 +371,7 @@ def assess_risk(tool_name: str, tool_input: Any,
     **门是 ``command`` 在不在，不是工具名**（2026-11-29 E 批）：
 
     老写法 ``if tool_name == "Bash" and command`` 有两处会漏。
-    ① ``_command_of`` 只认字符串时，Codex 的 argv 数组让它整个为假；
+    ① ``_command_of`` 只认字符串时，旧版/别家 argv 数组会让它整个为假；
     ② 就算①修好了，工具名那半句仍是第二处漏——上游把 shell 类工具的
     hook 名从 ``Bash`` 改成别的（或我们接第三家 Agent）时，
     这里会**静默**退回 notice，而 notice 在 ``auto_decide`` 授权下是被放行的那一档。
@@ -887,8 +887,8 @@ def _clip(text: str, limit: int = 120) -> str:
 def _field_text(value: Any) -> str:
     """tool_input 里那个字段的**可读原文**。
 
-    Codex 的 ``shell`` 工具入参是 **argv 数组**（``{"command": ["rm","-f","x"]}``），
-    不是字符串——上游 ``ShellToolCallParams.command: Vec<String>``。
+    Codex 0.162.1 的 ``shell`` 工具入参当前是**字符串**；数组兼容分支留给
+    旧版或别的集成方，不能因为当前版是字符串就删掉。
     2026-11-29 E 批实测：不认数组的后果不是"显示难看"，而是
     ``_primary_key`` 直接跳过这个字段 → 摘要只剩工具名、**全文是空串**
     → 规则层看不到命令 → codex 的删除压根不进删除类、不弹卡。
@@ -925,8 +925,8 @@ def _primary_key(tool_input: Any) -> str | None:
     两份各自维护一份的话，摘要显示 A 字段、全文取 B 字段，
     卡片上就会出现"看得见的不完整、完整的不对应"。
 
-    **字符串与数组都算**（2026-11-29 E 批）：Codex 的 ``command`` 是 argv
-    数组，只认字符串会把它整条跳过。
+    **字符串与数组都算**：当前 Codex 发字符串，但旧版/别家可能发 argv 数组，
+    只认字符串会把整条跳过。
     """
     if not isinstance(tool_input, dict):
         return None
@@ -1776,6 +1776,7 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
 #: （原样输出）——少一句翻译，不会印错一句。
 _PLAIN_ACTION = {
     "删除目录及其全部内容": "这个文件夹连同里面所有东西一起删掉",
+    "删除目录": "这个文件夹删掉",
     "删除文件": "这个文件删掉",
     "删除所有没被 Git 记录的文件": "所有没被 Git 记下来的文件删掉",
     "丢弃所有未提交的改动": "所有还没提交的改动丢掉",

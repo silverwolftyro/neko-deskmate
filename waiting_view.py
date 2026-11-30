@@ -122,8 +122,8 @@ section { padding: 12px; font-size: 13px; line-height: 1.5;
 .meta { color: var(--neko-popup-text-sub, #71717a); font-size: 12px; margin: 0 0 6px; }
 .ask { background: var(--neko-hud-subtle-bg, rgba(0,0,0,.04));
        border-radius: 7px; padding: 7px 8px; margin: 6px 0 0; }
-.ask p { margin: 0 0 4px; display: -webkit-box; -webkit-box-orient: vertical;
-         -webkit-line-clamp: 3; overflow-wrap: anywhere; }
+.ask > p { margin: 0 0 4px; display: -webkit-box; -webkit-box-orient: vertical;
+           -webkit-line-clamp: 3; overflow-wrap: anywhere; }
 .ask .dir, .dir { color: var(--neko-popup-text-sub, #71717a); font-size: 11px; }
 .path-more { display: inline-block; margin-left: 6px; }
 .path-more summary { cursor: pointer; color: var(--neko-popup-accent, #2a7bc4); }
@@ -403,7 +403,7 @@ def _risk_badge(row: ApprovalRow) -> str:
 # test_a_long_command_says_so_on_the_hud 钉着）。
 #
 # **它守的那件事没有因此失守**：本面板的摘要行有 80 字上限（``_clip``），
-# 超长时有 CSS 三行截断（见 WAITING_CSS 的 .ask p），
+# 超长时有 CSS 三行截断（见 WAITING_CSS 的 .ask > p），
 # 而完整原文在「这是什么」里。少的只是一句元话，不是一条信息。
 
 
@@ -501,11 +501,11 @@ def _cwd_html(path: str) -> str:
         return ""
     compact = compact_path(path)
     if compact == path:
-        return f'<p class="dir">在目录 {html.escape(path)}</p>'
+        return f'<div class="dir">在目录 {html.escape(path)}</div>'
     return (
-        f'<p class="dir">在目录 {html.escape(compact)}'
+        f'<div class="dir">在目录 {html.escape(compact)}'
         '<details class="path-more"><summary>看全部</summary>'
-        f'<code>{html.escape(path)}</code></details></p>'
+        f'<code>{html.escape(path)}</code></details></div>'
     )
 
 
