@@ -248,7 +248,7 @@ def test_the_dead_suggestion_table_is_gone() -> None:
 def test_card_text_never_leaks_internal_tier_names(severity: str,
                                                    risk: str) -> None:
     html = build_card_html(subject="claude-code", tool_summary="Bash: rm -rf x",
-                           session_id="s", working_directory=r"D:\workspace\proj",
+                           session_id="s", working_directory=r"D:\demo\proj",
                            command="rm -rf x", risk=risk,
                            advice_state="ready")
     for word in BANNED_INTERNAL:
@@ -261,7 +261,7 @@ def test_broadcast_text_never_leaks_internal_tier_names() -> None:
 
     source = UnifiedEvent(agent="claude-code", session="s1", event="tool_use",
                           tool="Bash", command="rm -rf ~", ts="t",
-                          executor="claude-code", working_directory=r"D:\workspace\proj")
+                          executor="claude-code", working_directory=r"D:\demo\proj")
     hit = evaluate_delete("rm -rf ~", agent="claude-code", session="s1",
                           ts="t", source=source)
     assert hit is not None

@@ -33,7 +33,7 @@ from plugin.plugins.agent_deskmate.commands import (
     scope_is_specific,
 )
 
-WD = r"D:\workspace\proj"
+WD = r"D:\demo\proj"
 _TAG_RE = re.compile(r"<[^>]+>")
 
 

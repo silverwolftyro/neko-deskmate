@@ -40,6 +40,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+try:  # Python 3.11+ 才有；宿主是 3.11，但别为这个把插件搞成 import 即炸
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - 老版本 Python 上没有
+    tomllib = None  # type: ignore[assignment]
+
 from .hooksetup import RELAY_MARKER, selfcheck
 
 #: 中继脚本在插件目录里的名字。与 `hook_relay.py` 并列——两者同目录，
@@ -251,13 +256,73 @@ def _backup(path: Path, backup_dir: Path) -> str | None:
         return None
 
 
+def trust_state(config_path: Any) -> str:
+    """Codex 有没有为这份 `hooks.json` 授信：`trusted` / `untrusted` / `unknown`。
+
+    授信记录在 `~/.codex/config.toml` 的 `[hooks.state]` 下，键形如
+    `<hooks.json 路径>:<事件>:<matcher 序号>:<handler 序号>`，值是
+    `trusted_hash = "sha256:…"`（2026-11-30 本机实测）：
+
+        [hooks.state.'C:\\Users\\demo\\.codex\\hooks.json:permission_request:0:0']
+        trusted_hash = "sha256:6dc6b00a…"
+
+    **为什么不复现那个哈希**：试了 16 种组合全部不命中——原文 / 去 CRLF /
+    去 BOM / compact JSON / 排序键 / indent=2 / 只取 `command` /
+    只取 `commandWindows` / handler 对象 / 带 key 前缀 / 只取事件段 /
+    utf-16le……所以算不出"当前这份内容授没授信"。
+    退一步只判**有没有为我们这个文件授过信**：键在就是 `trusted`。
+
+    这个判据的方向是安全的：hooks.json 内容一改哈希就变，Codex 自己会重新
+    弹授信提示，所以我们不会因为"以为授过信"而让用户漏掉那一步；
+    最坏情况是多提示一次"去按 t"。
+
+    `unknown`：`config.toml` 不在 / 读不出 / `[hooks.state]` 形状不认识 /
+    这台 Python 没有 `tomllib`。**调用方要把 unknown 当"不知道"处理**，
+    不要渲染成"已授信"——那是拿猜当事实。
+
+    为什么值得单独一个函数：2026-11-30 之前装配入口写死
+    `needs_trust: True`，于是面板永远显示"还差一步"——用户早就按过了
+    也照样显示。这种狼来了的提示等于没有提示。
+    """
+    if tomllib is None:
+        return "unknown"
+    config = codex_home() / "config.toml"
+    if not config.is_file():
+        return "unknown"
+    try:
+        data = tomllib.loads(config.read_text(encoding="utf-8"))
+    except (OSError, ValueError, tomllib.TOMLDecodeError):
+        return "unknown"
+    state = data.get("hooks", {}).get("state", {})
+    if not isinstance(state, dict):
+        return "unknown"
+    if not state:
+        # 一个都没授过信——这不是"读不出"，是明确的"没授信"。
+        return "untrusted"
+    # 键的第一段是 hooks.json 的路径。**不能按 ":" 切**：Windows 路径
+    # `C:\…` 自己就带一个冒号，切第一段只会得到 `"C"`——第一版就是这么写的，
+    # 于是在 Windows 上永远判成 untrusted（测试当场抓住）。
+    # 改成前缀匹配，且要求紧随其后那个字符就是分隔用的冒号，
+    # 免得 `…\hooks.json.bak` 被 `…\hooks.json` 误认。
+    want = str(config_path).replace("/", "\\").casefold()
+    for key in state:
+        head = str(key).replace("/", "\\").casefold()
+        if head.startswith(want) and head[len(want):len(want) + 1] == ":":
+            return "trusted"
+    return "untrusted"
+
+
 def status(*, config_path: Any, data_dir: Any,
            plugin_dir: Any) -> dict[str, Any]:
-    """只读体检：装没装、脚本在不在、版本一致不一致。
+    """只读体检：装没装、脚本在不在、版本一致不一致、授信没授信。
 
     **不写任何文件**——设置面板是消费者，修的事归启动自检。
-    返回值里 `state` 的取值只有这四个，调用方按名字分支，不按数字：
+    返回值里 `state` 的取值只有这几个，调用方按名字分支，不按数字：
     `not_configured` / `missing_script` / `outdated` / `ready`。
+
+    `ready` 之外多带一个 `trust`（`trusted` / `untrusted` / `unknown`，
+    见 `trust_state`）：**装好不等于能用**，Codex 对非 managed hook 还要求
+    用户在 TUI 里 `/hooks` 按 `t`。
     """
     path = Path(config_path)
     if not path.is_file():
@@ -294,7 +359,8 @@ def status(*, config_path: Any, data_dir: Any,
     if not ok:
         return {"state": "selfcheck_failed", "config_file": str(path),
                 "script": str(script), "reason": why}
-    return {"state": "ready", "config_file": str(path), "script": str(script)}
+    return {"state": "ready", "config_file": str(path), "script": str(script),
+            "trust": trust_state(path)}
 
 
 __all__ = [
@@ -308,5 +374,6 @@ __all__ = [
     "installed_codex_relay_path",
     "read_config",
     "status",
+    "trust_state",
     "write_config",
 ]

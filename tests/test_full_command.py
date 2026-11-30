@@ -41,7 +41,7 @@ def _request(command: str, tool_name: str = "Bash") -> object:
         "session_id": "sess-1234567890",
         "tool_name": tool_name,
         "tool_input": {"command": command},
-        "cwd": r"D:\workspace",
+        "cwd": r"D:\demo",
     })
 
 
@@ -68,7 +68,7 @@ def test_full_command_is_empty_when_there_is_nothing_to_show() -> None:
 
 def test_full_command_covers_non_bash_tools() -> None:
     """不只 Bash：Edit/Write 的目标路径同样可能长到看不全。"""
-    long_path = r"D:\workspace" + "\\x" * 200
+    long_path = r"D:\demo" + "\\x" * 200
     request = _request(long_path, tool_name="Edit")
     assert request.full_command == long_path
 
@@ -130,7 +130,7 @@ def test_long_command_gets_a_truncation_note() -> None:
 def test_card_shows_the_truncation_note() -> None:
     html = build_card_html(
         subject="claude-code", tool_summary="Bash: …",
-        session_id="sess-1234567890", working_directory=r"D:\workspace",
+        session_id="sess-1234567890", working_directory=r"D:\demo",
         command=TAIL_COMMAND, risk="notice",
     )
     assert "尾部未显示" in html
@@ -140,7 +140,7 @@ def test_short_command_card_has_no_note() -> None:
     """不超长就不该多这一行——卡片是瘦的，噪音每行都要付代价。"""
     html = build_card_html(
         subject="claude-code", tool_summary="Bash: rm -rf build/",
-        session_id="s", working_directory=r"D:\workspace",
+        session_id="s", working_directory=r"D:\demo",
         command="rm -rf build/", risk="notice",
     )
     assert "尾部未显示" not in html
@@ -170,7 +170,7 @@ def test_explain_card_carries_the_unseen_tail_only() -> None:
 
     explanation = explain_request(
         tool_name="Bash", tool_summary="Bash: …",
-        working_directory=r"D:\workspace", rule="delete", severity="critical",
+        working_directory=r"D:\demo", rule="delete", severity="critical",
         full_command=TAIL_COMMAND,
     )
     rendered = build_explain_html(explanation)
@@ -188,7 +188,7 @@ def test_full_command_survives_every_verbosity() -> None:
     for verbosity in ("brief", "standard", "detailed"):
         explanation = explain_request(
             tool_name="Bash", tool_summary="Bash: …",
-            working_directory=r"D:\workspace", rule="", severity="notice",
+            working_directory=r"D:\demo", rule="", severity="notice",
             full_command=TAIL_COMMAND, verbosity=verbosity,
         )
         assert explanation.get("full_command") == TAIL_COMMAND, verbosity

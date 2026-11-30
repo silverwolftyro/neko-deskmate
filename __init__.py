@@ -124,6 +124,7 @@ from .codex_hooksetup import (
     codex_hooks_path,
     codex_relay_script,
     installed_codex_relay_path,
+    trust_state,
     write_config,
 )
 from .codex_hooksetup import (
@@ -3552,10 +3553,9 @@ class AgentDeskmatePlugin(NekoPluginBase):
         name=tr("entry.codex_hook_install.name", default="装配 Codex 审批 hook"),
         description=tr(
             "entry.codex_hook_install.description",
-            default="把审批中继装进 Codex 的 ~/.codex/hooks.json（写之前先备份）。"
-                    "装的是 command hook：插件没启动时中继输出空对象，"
-                    "Codex 回退它自己的权限框，不会卡住你。"
-                    "返回里会说明还差哪一步。",
+            default="把审批中继写进 Codex 的 ~/.codex/hooks.json（先备份原文件），"
+                    "中继脚本放进插件数据目录；装完还要你在 Codex 里按 t 授信，"
+                    "插件不能替你点。",
         ),
     )
     async def codex_hook_install(self, **_):
@@ -3600,15 +3600,18 @@ class AgentDeskmatePlugin(NekoPluginBase):
             "backup": result.get("backup"),
             "relay_file": str(target),
             "port": port,
-            # **这一条是给面板的**：它还该提示用户去 Codex 里授信。
-            # 授信绑内容哈希，所以我们不承诺"改了配置也仍然有效"——
-            # 用户改了 hooks.json，这一行依然是 True，但他得重新授信。
-            "needs_trust": True,
+            # **授信状态是探测出来的，不是猜的**：读 config.toml 的
+            # `[hooks.state]` 看有没有为我们这份 hooks.json 授过信。
+            # 2026-11-30 之前这里写死 True，于是面板永远显示"还差一步"——
+            # 用户早就按过了也照样显示，这种提示等于没有提示。
+            # 哈希复现不了（试了 16 种组合都不命中），所以内容改过之后
+            # 这里可能滞后；但 Codex 自己会重新弹授信，方向是安全的。
+            "trust": trust_state(result["config_file"]),
+            # **装配后只说三件事**：装好了、还差授信、那一下得用户自己按。
+            # 「写哪个文件、备份、中继放哪」在前面的确认框里已经说过，这里不重复。
             "message": (
-                f"已写入 {result['config_file']}。"
-                "还差一步：打开 Codex 打 /hooks，按 t 授信——"
-                "那是 Codex 自己的安全门（信任绑文件内容哈希），"
-                "插件不能替你点。授信之后，Codex 需要审批的动作就会先问过你。"),
+                "已装配。还差一步：在 Codex 里打 /hooks，按 t 授信——"
+                "那是 Codex 自己的安全门，插件不能替你点。"),
         })
 
     @ui.action(id="codex_hook_status",

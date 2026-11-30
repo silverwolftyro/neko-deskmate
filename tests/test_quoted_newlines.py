@@ -49,7 +49,7 @@ from plugin.plugins.agent_deskmate.commands import (
     delete_targets,
 )
 
-CWD = "D:\\workspace"
+CWD = "D:\\demo"
 
 #: 真机撞见的那条。``python -c`` 的字符串体里有 ``rm -rf ~``。
 PYTHON_C_LIST = '''python -c "

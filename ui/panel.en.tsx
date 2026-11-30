@@ -57,17 +57,20 @@ type CodexHookStatus = {
   config_file?: string
   script?: string
   reason?: string
+  trust?: "trusted" | "untrusted" | "unknown"
 }
 
-/** What ``codex_hook_install`` returns. ``needs_trust`` means one step is
- *  still left (the trust grant inside Codex itself). */
+/** What ``codex_hook_install`` returns. ``trust`` is the **probed** trust
+ *  state (`trusted` / `untrusted` / `unknown`), not a hardcoded guess —
+ *  until 2026-11-30 this was ``needs_trust: true``, so the panel showed
+ *  "one step left" forever, even long after the user had pressed ``t``. */
 type CodexInstallResult = {
   installed?: boolean
   config_file?: string
   backup?: string | null
   relay_file?: string
   port?: number
-  needs_trust?: boolean
+  trust?: "trusted" | "untrusted" | "unknown"
   message?: string
 }
 
@@ -254,7 +257,8 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   const [codexStatus, setCodexStatus] = useState<CodexHookStatus | null>(null)
   // The trust step has to stay on screen across panel remounts: installing
   // the hook only writes files, the trust grant happens inside the Codex
-  // TUI, and the plugin can neither click it nor probe for it.
+  // TUI, and the plugin cannot click it. It **can** probe for it now
+  // (see loadCodexStatus), which is what sets this on load.
   const [codexTrustPending, setCodexTrustPending] = useLocalState(
     "codex_trust_pending",
     false,
@@ -270,6 +274,13 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       const res = await props.api.call("codex_hook_status", {}, {})
       if (res && typeof res === "object") {
         setCodexStatus(res as CodexHookStatus)
+        // **Set the nag switch from the probe on load**: it used to only
+        // turn true after clicking "Install", so anyone who installed and
+        // then closed the panel never saw the "press t" step again —
+        // and that is the step they had probably not done yet.
+        setCodexTrustPending(
+          (res as CodexHookStatus).trust === "untrusted",
+        )
       }
     } catch (err) {
       setCodexStatus(null)
@@ -319,11 +330,8 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
         t("panel.action.install", { defaultValue: "装配" }) +
         " Codex hook",
       message:
-        "Writes Codex's ~/.codex/hooks.json (your current one is backed up first) "
-        + "and puts the relay script in the plugin data directory. One step is "
-        + "left after that: open Codex, type /hooks, press t to trust it — that "
-        + "is Codex's own safety gate, the plugin cannot press it for you, and "
-        + "whether to grant it is your call.",
+        "Writes Codex's ~/.codex/hooks.json (your current file is backed up "
+        + "first) and puts the relay script in the plugin data directory.",
       confirmLabel: t("panel.action.install", { defaultValue: "装配" }),
     })
     if (!ok) return
@@ -336,13 +344,18 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       )
       await props.api.refresh()
       await loadCodexStatus()
-      if (res && typeof res === "object" && res.needs_trust) {
+      // Probed by the backend (reads [hooks.state] in config.toml); this
+      // only carries it to the "should we still nag" switch.
+      // **`trusted` does not set it**: stop nagging once they have.
+      if (res && typeof res === "object" && res.trust === "untrusted") {
         setCodexTrustPending(true)
       }
       const msg =
         res && typeof res === "object" && "message" in res
           ? String(res.message)
-          : "Installed. One step left: open Codex, type /hooks, press t to trust it."
+          : "Installed. One step left: in Codex, type /hooks and press t to "
+          + "trust it — that is Codex's own safety gate, and the plugin cannot "
+          + "press it for you."
       toast.success(msg)
     } catch (err: any) {
       toast.error(installErrorText(err, running))
@@ -653,12 +666,23 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
             inside the success toast: it happens inside Codex's own UI, the
             plugin can neither click nor probe it, and "not trusted" looks
             exactly like "not installed". */}
-        {codexTrustPending && codexState !== "ready" ? (
+        {/* The trust step has to stay on screen — it happens inside Codex's
+            own UI and the plugin cannot click it. **The condition is the
+            probed `trust`, not `state !== "ready"`**: before 2026-11-30 it
+            was the latter, and a successful install returns `ready`, so this
+            Alert never rendered in the main flow at all — "press t" lived
+            only in a toast that vanishes. `unknown` (config.toml unreadable)
+            stays silent: claiming someone has not trusted it without
+            evidence is guessing dressed up as a fact. */}
+        {codexTrustPending && codexStatus.trust === "untrusted" ? (
           <Alert
             tone="info"
             message={t("panel.codex.needs_trust", {
               defaultValue:
-                "One step left: open Codex, type /hooks, press t to trust it. That is Codex's own safety gate — the plugin cannot press it for you, and granting it is your decision. Until you do, approvals keep going through Codex's native dialog.",
+                "One step left: in Codex, type /hooks and press t — that is "
+                + "Codex's own safety gate, and the plugin cannot press it "
+                + "for you. After that, actions Codex needs approval for "
+                + "will come to you first.",
             })}
           />
         ) : null}
@@ -847,7 +871,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
             <Textarea
               value={rootsDraft}
               placeholder={t("panel.settings.roots_placeholder", {
-                defaultValue: "D:\\workspace",
+                defaultValue: "D:\\demo",
               })}
               onChange={(v: string) => setRootsDraft(v)}
             />

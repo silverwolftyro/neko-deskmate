@@ -34,9 +34,9 @@
 
 | 角色 | 表 | 列 |
 | --- | --- | --- |
-| action | `thread_items` | `thread_id` / `turn_id` / `item_id` / `rollout_ordinal` / `created_at_ms` / `item_type` |
+| action | `thread_items` | `rowid` / `thread_id` / `turn_id` / `item_id` / `rollout_ordinal` / `created_at_ms` / `item_type` |
 | outcome | `thread_items` | 同上 + `json_extract(item_json,'$.status')` / `'$.exitCode')` / `'$.durationMs')` / `'$.cwd')` |
-| boundary | `thread_turns` | `thread_id` / `turn_id` / `rollout_ordinal` / `status` / `started_at` / `completed_at` / `duration_ms` |
+| boundary | `thread_turns` | `rowid` / `thread_id` / `turn_id` / `rollout_ordinal` / `status` / `started_at` / `completed_at` / `duration_ms` |
 | 游标 | `thread_history_projection_state` | `next_rollout_ordinal` |
 
 > **这张表与两条 SELECT 逐列对齐，由测试盯着**：
@@ -47,6 +47,37 @@
 
 `item_json` 原文**整列不取**——只用 `json_extract` 从里面抠四个元数据键。
 `thread_realtime_items` 整表不碰。
+
+## 游标是 `rowid`，不是 `rollout_ordinal`（2026-11-30 真机抓到，两个 bug）
+
+第一版游标用 `rollout_ordinal` + **单个全局整数**，真机一跑就炸出两个 bug：
+
+1. **冷启动整段重放**。适配器把游标初始化成 0，于是每次插件启动都把投影里
+   全部历史当新事件读进来。本机 63 个历史会话在一轮 poll 里全部重播，
+   用户看到几十条「出事了」「在兜圈子」的**假警报**。jsonl 那条路早就做了
+   「启动时已存在的文件从末尾开始」（`codex.py` 的 `_seen_at_startup`），
+   只有投影漏了——所以 `current_cursor()` 现在在构造时把游标推到末尾。
+2. **`rollout_ordinal` 不是全局单调，是按 thread 各自数的**。本机实测：
+   63 个 thread，每个的区间都是 `min=9 max=92` 这种，48 个 thread 的整体
+   区间压在全局 max 的一半以下。而 `WHERE rollout_ordinal > ?` 收的是单个
+   整数——一旦任何会话累计超过约 90 条，**新开会话从序号 9、10、11 开始写，
+   会被永久过滤掉**。症状是"跑一阵之后 Codex 观测静默失效"，
+   比第一个 bug 更难发现，因为没有任何报错。
+
+`created_at_ms` 也试过，**不行**：它与 `rowid` 不同序（本机前 500 行里 17 次
+逆序，多个 thread 并发写会交错），当游标会漏。
+
+所以游标用 `rowid`：两张表各自一个（`thread_items` 与 `thread_turns` 的
+rowid 是**两套独立序列**，合成一个整数会让其中一张表永远读不到），
+本机实测无空洞（items 546/546、turns 67/67）。
+
+**这条游标依赖"投影是纯追加写"**。本机实测支持：546 行的
+`updated_at_ordinal` **全部等于** `rollout_ordinal`（0 行例外）、
+无重复 `(thread_id, turn_id, item_id)`、`item_json.status` 只有
+`completed` / `failed` 两种值。上游若改成原地 UPDATE（表里那个
+`updated_at_ordinal` 列与它的索引就是为这个留的），rowid 游标会漏掉
+状态变化——**失败方向是漏播一次「跑完了/失败」，不是误放行**，
+那是可以接受的那一侧。真出这种事会伴随 `stale_note` 一起显形。
 
 **`$.cwd` 是特意放进白名单的**（侦查笔记把它列在"不取"里，这里改主意，理由：
 `session_meta.cwd` 在 jsonl 那条路本来就是白名单字段，而 cwd 是"这条命令在哪个
@@ -175,13 +206,16 @@ def _int_or_none(value: Any) -> int | None:
         return None
 
 
-def read_new_history_events(db_path: Any, cursor: int = 0,
+def read_new_history_events(db_path: Any, items_cursor: int = 0,
+                            turns_cursor: int = 0,
                             max_rows: int = MAX_ROWS
-                            ) -> tuple[list[UnifiedEvent], int]:
-    """从游标起读投影，返回 (事件, 新游标)。
+                            ) -> tuple[list[UnifiedEvent], int, int]:
+    """从两个游标起读投影，返回 ``(事件, items 新游标, turns 新游标)``。
 
-    游标是 `rollout_ordinal`——上游自己维护的单调序号，
-    比 jsonl 的字节 offset 可靠：不会因为"空文件跳完还是 0"而永久读不到。
+    游标是 `rowid`，**两张表各一个**：`thread_items` 与 `thread_turns` 的
+    rowid 是两套独立序列（本机 1..546 与 1..67），合成一个整数会让序号小的
+    那张表永远读不到。为什么不是 `rollout_ordinal`、为什么不是
+    `created_at_ms`，见模块 docstring「游标是 rowid」那节。
 
     **任何一行读失败只跳过那一行**：一行坏不该让后面的都读不到
     （那是"少播一条"最常见的形态）。
@@ -189,7 +223,7 @@ def read_new_history_events(db_path: Any, cursor: int = 0,
     path = Path(db_path)
     events: list[UnifiedEvent] = []
     if not path.is_file():
-        return events, cursor
+        return events, items_cursor, turns_cursor
     try:
         connection = _connect(path)
     except sqlite3.Error as exc:
@@ -198,12 +232,14 @@ def read_new_history_events(db_path: Any, cursor: int = 0,
             f"打不开（{type(exc).__name__}）：{exc}") from exc
     try:
         connection.row_factory = sqlite3.Row
-        new_cursor = cursor
+        new_items = items_cursor
+        new_turns = turns_cursor
         try:
             rows = connection.execute(
-                "SELECT thread_id, turn_id, item_id, rollout_ordinal, "
-                "created_at_ms, item_type, "
-                # 只抠三个元数据键。**item_json 原文整列不取**——
+                # `rowid` 是游标，必须取出来——两张表各自的序列。
+                "SELECT rowid AS row_id, thread_id, turn_id, item_id, "
+                "rollout_ordinal, created_at_ms, item_type, "
+                # 只抠四个元数据键。**item_json 原文整列不取**——
                 # 那是隐私红线，见模块 docstring。
                 "json_extract(item_json, '$.status') AS status, "
                 "json_extract(item_json, '$.exitCode') AS exit_code, "
@@ -216,20 +252,20 @@ def read_new_history_events(db_path: Any, cursor: int = 0,
                 # 抛出来——而老代码把它吞成 `([], cursor)`，于是两个源一起
                 # 零事件、无日志、游标冻在 0 每轮重撞同一行。
                 "AND json_valid(item_json) "
-                "AND rollout_ordinal > ? ORDER BY rollout_ordinal LIMIT ?",
-                (*_OUTCOME_TYPES, cursor, max_rows),
+                "AND rowid > ? ORDER BY rowid LIMIT ?",
+                (*_OUTCOME_TYPES, items_cursor, max_rows),
             )
             for row in rows:
-                new_cursor = max(new_cursor, int(row["rollout_ordinal"]))
+                new_items = max(new_items, int(row["row_id"]))
                 events.extend(_item_events(row))
             turns = connection.execute(
-                "SELECT thread_id, turn_id, rollout_ordinal, status, "
-                "started_at, completed_at, duration_ms FROM thread_turns "
-                "WHERE rollout_ordinal > ? ORDER BY rollout_ordinal LIMIT ?",
-                (cursor, max_rows),
+                "SELECT rowid AS row_id, thread_id, turn_id, rollout_ordinal, "
+                "status, started_at, completed_at, duration_ms FROM thread_turns "
+                "WHERE rowid > ? ORDER BY rowid LIMIT ?",
+                (turns_cursor, max_rows),
             )
             for row in turns:
-                new_cursor = max(new_cursor, int(row["rollout_ordinal"]))
+                new_turns = max(new_turns, int(row["row_id"]))
                 event = _turn_event(row)
                 if event is not None:
                     events.append(event)
@@ -243,7 +279,46 @@ def read_new_history_events(db_path: Any, cursor: int = 0,
             # + 改走 jsonl tail。
             raise HistoryReadError(
                 f"读不了（{type(exc).__name__}）：{exc}") from exc
-        return events, new_cursor
+        return events, new_items, new_turns
+    finally:
+        connection.close()
+
+
+def current_cursor(db_path: Any) -> tuple[int, int]:
+    """现在的游标该落在哪——**构造适配器时用，跳过已有历史**。
+
+    2026-11-30 真机抓到：`CodexAdapter` 把游标初始化成 0，于是每次插件
+    启动都把投影里**全部历史**当新事件读进来。本机 63 个历史会话在一轮
+    poll 里全部重播，用户看到几十条「出事了」「在兜圈子」的假警报。
+    jsonl 那条路早就做了「启动时已存在的文件从末尾开始」
+    （`codex.py` 的 `_seen_at_startup`），只有投影漏了。
+
+    取值是两张表各自的 `MAX(rowid)`。取不到就 0——那是"什么都没有"，
+    从 0 开始读正好。
+
+    **代价说清楚**：构造瞬间之前刚好写完最后一个 item 的会话，它的
+    「这一轮跑完了」不会再播。这是有意选的——为了不漏一条而去重播 63 个
+    死会话，代价大到不值得。与 jsonl 那条路同一个口径。
+    """
+    path = Path(db_path)
+    if not path.is_file():
+        return 0, 0
+    try:
+        connection = _connect(path)
+    except sqlite3.Error:
+        return 0, 0
+    try:
+        connection.row_factory = sqlite3.Row
+        found: list[int] = []
+        for table in ("thread_items", "thread_turns"):
+            try:
+                row = connection.execute(
+                    f"SELECT MAX(rowid) AS m FROM {table}").fetchone()
+            except sqlite3.Error:
+                found.append(0)
+                continue
+            found.append(_int_or_none(row["m"]) or 0 if row is not None else 0)
+        return found[0], found[1]
     finally:
         connection.close()
 
@@ -419,6 +494,7 @@ __all__ = [
     "DEFAULT_HISTORY_DB",
     "MAX_ROWS",
     "HistoryReadError",
+    "current_cursor",
     "history_db_path",
     "iter_history_dbs",
     "probe",

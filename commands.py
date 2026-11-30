@@ -1,7 +1,7 @@
 """命令翻译词典：把一条命令说成人话。**本地、零 key、不调模型。**
 
 存在的理由（2026-11-22）：主卡正文不能贴命令原文。用户看到
-``rm -rf D:\\workspace\\build`` 要自己解析"这是删除、不可恢复、影响整个目录"，
+``rm -rf D:\\demo\\build`` 要自己解析"这是删除、不可恢复、影响整个目录"，
 而快速扫读时很容易漏掉 ``-rf`` 这两个字符——那正是事故的来源。
 
 三条硬规则：
@@ -681,7 +681,7 @@ def opacity_is_the_only_reason(command: str,
 #: **同一个动作两种待遇，而更常见的那种（在当前目录）恰好是哪边都拦不住的。**
 #:
 #: 只认**目录名恰好等于**，不搞子串匹配——``_RECOVERABLE_MARKERS`` 的注释
-#: 写明了子串匹配会把 ``D:\workspace\templates\`` 一起误判，同一个错误
+#: 写明了子串匹配会把 ``D:\demo\templates\`` 一起误判，同一个错误
 #: 换到安全方向上更贵。``.gitignore`` / ``.github`` / ``git-backup`` 都不算：
 #: 删它们不毁历史。
 _IRREVERSIBLE_STATE_DIRS = frozenset({".git", ".hg", ".svn"})
@@ -768,7 +768,7 @@ def _is_system_path(target: str) -> bool:
 #:
 #: ## 为什么不能用 `_RECOVERABLE_MARKERS`
 #:
-#: 那是**子串匹配**。把 `"temp"` 加进去，`D:\workspace\templates\`、
+#: 那是**子串匹配**。把 `"temp"` 加进去，`D:\demo\templates\`、
 #: `D:\pkg\temporary\`、`src\TempStorage\` 全部会被误判成可恢复——
 #: 那是降档，是项目明令禁止的最危险方向（见 `_RECOVERABLE_MARKERS` 的注释）。
 #: 所以临时目录必须**单独一套精确前缀判断**，两个集合不许合并。

@@ -58,9 +58,9 @@ cc_switch_db = "~/.cc-switch/cc-switch.db"
 [agent_deskmate.mine]
 roots = []
 # 示例（TOML 里反斜杠要转义，写两个）：
-# roots = ["D:\\workspace", "C:\\Users\\<你的用户名>\\projects"]
+# roots = ["D:\\demo", "C:\\Users\\<你的用户名>\\projects"]
 # 也可以直接用正斜杠，Windows 同样认：
-# roots = ["D:/workspace", "C:/Users/<你的用户名>/projects"]
+# roots = ["D:/demo", "C:/Users/<你的用户名>/projects"]
 
 # ── 进度与出错播报（C 批） ─────────────────────────────────────────────────
 # 这一节管的是「它还在干活吗」：卡住了、兜圈子了、失败了，由插件说，你不用盯屏幕。

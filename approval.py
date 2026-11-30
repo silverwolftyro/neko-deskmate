@@ -1465,6 +1465,59 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
             )
         advice_state = ADVICE_STATE_FALLBACK
 
+    # ── 视觉（2026-11-30 改版：只换皮，不换语义）─────────────────────────
+    #
+    # 照官方 ``static/app/app-nekopower-ask.js`` 里 ``task-ask`` 那张卡抄的
+    # （``el`` / ``BUTTON`` / ``DENY`` / ``PLAIN`` / ``ROW`` 在 289–297 行）。
+    # 官方那张卡**没有宿主 CSS**——``.task-ask*`` 在 static/css 里一条都找不到，
+    # 全靠把样式写在节点上，所以这里也全部内联。
+    #
+    # 颜色一律 ``var(--neko-popup-*, 兜底色)``：亮/暗两套值由宿主的
+    # ``index.css`` / ``dark-mode.css`` 给，**不写死**；兜底色取亮色那套，
+    # 变量取不到时至少还是原来那个蓝，不会退化成浏览器默认。
+    #
+    # **只改视觉**：标签、class、文案、顺序、``data-neko-action``，以及
+    # ``advice_state`` 兜底 / ``high_risk`` 判据 / ``WarningPolicy`` 分支 /
+    # 辅助行截断的逻辑，全部原样，一个都没动。
+    #
+    # 容器（官方 box）：纵向排布，行距 5px
+    box_style = ("display:flex;flex-direction:column;gap:5px;margin-top:6px;"
+                 "font-size:12px;line-height:1.45")
+    # 按钮行（官方 ROW）：横排，不够宽就换行
+    row_style = "display:flex;flex-wrap:wrap;gap:4px"
+    # 按钮基准（官方 BUTTON）。``margin:0`` 是压 CARD_CSS 里 ``button`` 的
+    # 外边距的——间距归按钮行的 gap 管，两份叠在一起会稀一倍。
+    btn_style = (
+        "font:inherit;font-size:11px;line-height:1.5;padding:2px 8px;"
+        "border-radius:6px;cursor:pointer;margin:0;max-width:100%;"
+        "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"
+        "border:1px solid var(--neko-popup-accent,#2a7bc4);"
+        "color:var(--neko-popup-accent,#2a7bc4);"
+        "background:var(--neko-popup-bg,rgba(255,255,255,.9))"
+    )
+    # 拒绝（官方 DENY：只换边框与文字色，其余照基准）。
+    # CSS 里后来者胜，所以覆盖项跟在基准后面拼，与官方
+    # ``Object.assign({}, BUTTON, DENY)`` 是同一个意思。
+    btn_deny_style = (btn_style
+                      + ";border-color:var(--neko-popup-error,#dc2626)"
+                      + ";color:var(--neko-popup-error,#dc2626)")
+    # 次要按钮（官方 PLAIN）：「这是什么」用——它不执行任何操作，
+    # 不该跟「允许」一样抢眼。
+    btn_plain_style = (btn_style
+                       + ";border-color:var(--neko-popup-border-color,"
+                         "rgba(0,0,0,.18))"
+                       + ";color:var(--neko-popup-text-sub,#666)")
+    # 正文行默认最多三行（官方 ``task-ask-line`` 的 line-clamp）。
+    # 全文在「这是什么」里——那条路是截断之后的退路，跟官方一样。
+    clamp_style = ("overflow:hidden;display:-webkit-box;"
+                   "-webkit-box-orient:vertical;-webkit-line-clamp:3;"
+                   "overflow-wrap:anywhere")
+    # 不该截断的行：全文展示（官方 cwd 行就这一条）。
+    whole_style = "overflow-wrap:anywhere"
+    # 段落清零外边距：行间距由容器的 gap 管。CARD_CSS 的 ``p{margin:4px 0}``
+    # 会跟 gap 叠加，间距变成官方规格的两倍。
+    flat_style = "margin:0"
+
     # 高风险警示（规格 §2 硬规则 3 + §17.2）。判据是**动作类别或极高危档**，
     # 不是规则名（C3）——规则名会随规则库变，警示不能跟着漏。
     # ``WarningPolicy`` 只决定它长成红字还是徽标，**不决定放不放行**。
@@ -1472,10 +1525,19 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
                  or SEVERITY_ORDER.get(risk, 0) >= SEVERITY_ORDER["critical"])
     warn_kind = (warning or WarningPolicy()).kind() if high_risk else "none"
     if warn_kind == "banner":
-        warn_html = (f'<p class="risk"><strong>{_escape(WARNING_BANNER)}'
-                     "</strong></p>")
+        # 红字是安全件：**永不截断**（红线「高风险永远呈现」），
+        # 颜色挂宿主的 error 变量，暗色下跟着变。
+        warn_html = (f'<p class="risk" style="{flat_style};'
+                     f'color:var(--neko-popup-error,#dc2626);{whole_style}">'
+                     f"<strong>{_escape(WARNING_BANNER)}</strong></p>")
     elif warn_kind == "badge":
-        warn_html = f'<p><span class="badge">{_escape(WARNING_BADGE)}</span></p>'
+        # 徽标同理：边框与文字色都换到 error 变量上
+        # （CARD_CSS 里写死的是 #c0392b，暗色下不会跟着变）。
+        warn_html = (f'<p style="{flat_style};{whole_style}">'
+                     '<span class="badge" style="'
+                     'color:var(--neko-popup-error,#dc2626);'
+                     'border-color:var(--neko-popup-error,#dc2626)">'
+                     f"{_escape(WARNING_BADGE)}</span></p>")
     else:
         warn_html = ""
 
@@ -1504,15 +1566,22 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     # 它会让人以为还守着什么。
     auxiliary: list[str] = []
     if note:
-        auxiliary.append(f'<p class="src">{_escape(note)}</p>')
+        # 「你看全了吗」也是安全件：**不许截断**。它自己就是关于
+        # "上面被截了"的那句警告，把它截掉等于把唯一提醒藏起来。
+        auxiliary.append(f'<p class="src" style="{flat_style};font-size:11px;'
+                         f'color:var(--neko-popup-text-sub,#666);'
+                         f'{whole_style}">{_escape(note)}</p>')
     auxiliary = auxiliary[:MAX_CARD_AUX_LINES]
 
     # B3：一条命令里有多个动作时（`rm a && git reset --hard`），**每一段都要
     # 列出来**，最危险的在前。老实现只列第一个——没被描述的动作等于被默认
     # 批准，用户点"允许"时根本不知道还有第二个。超出的进「这是什么」。
-    action_html = "".join(f'<p class="act">{_escape(text)}</p>'
-                          for text in lines["actions"]) or \
-        f'<p class="act">{_escape(lines["action"])}</p>'
+    action_html = "".join(
+        f'<p class="act" style="{flat_style};font-size:12px;{clamp_style}">'
+        f"{_escape(text)}</p>"
+        for text in lines["actions"]) or \
+        (f'<p class="act" style="{flat_style};font-size:12px;{clamp_style}">'
+         f"{_escape(lines['action'])}</p>")
     # 2026-11-24 真机验收 §5.1：第一行必须是**能扫读的事实摘要**，
     # 不是「建议拒绝 / 属于高风险」。用户要决策的是「这个文件删了要不要紧」。
     # 事实行与「这是什么」里的那一句同源（都走 ``commands.fact_line``），
@@ -1526,7 +1595,8 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
         summary = fact_line(command=command,
                             working_directory=working_directory,
                             file_facts=file_facts(command))
-        fact_html = f'<p class="fact">{_escape(summary)}</p>'
+        fact_html = (f'<p class="fact" style="{flat_style};{clamp_style}">'
+                     f"{_escape(summary)}</p>")
         # 事实行已经点名了目标，**单个动作时动作行就是重复**
         # （「删除文件：X（…）」vs「⚠️ 它要删除文件 X」）。
         # 多段命令不撤——那时动作行是 B3 的安全件，列的是"还有别的动作"。
@@ -1540,8 +1610,9 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     # 2026-11-24 真机验收 §5.4/§5.7：**允许/拒绝分别会怎样**要进正文。
     # 原来它只出现在「这是什么」里，而用户点按钮之前就该知道。
     # 这两句都已真机验证过（§5.5），可以写死。
-    outcome_html = ('<p class="outcome">允许 → 执行这次操作；'
-                    '拒绝 → 这次调用不执行，会话继续</p>')
+    outcome_html = (f'<p class="outcome" style="{flat_style};{clamp_style}">'
+                    "允许 → 执行这次操作；"
+                    "拒绝 → 这次调用不执行，会话继续</p>")
     # 结论行**置于最上**（规格 P2）：快速扫读时眼睛先落在哪里，
     # 结论就该在那里。P3 的四行样例把结论排在最后，与 P2 的"置于最上"冲突；
     # 这里按 P2 排，因为 P2 给了理由（误读），P3 只给了内容清单。
@@ -1556,11 +1627,22 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     # 可以按同样的预算加回来——但那需要一个新的判据，今天没有。）
     return (
         "<section>"
+        # 官方那张卡的根节点自己带样式；``<section>`` 这里必须保持光秃秃的
+        # （CARD_CSS 靠 ``section`` 选样式，测试也钉着它开头），
+        # 所以容器样式放进里面这一层 div。
+        f'<div style="{box_style}">'
         "<strong>同桌猫 · 审批请求</strong>"
         + "".join(body_lines)
-        + f"<button data-neko-action=\"{ACTION_APPROVE}\">允许</button>"
-        + f"<button data-neko-action=\"{ACTION_DENY}\">拒绝</button>"
-        + f"<button data-neko-action=\"{ACTION_EXPLAIN}\">这是什么</button>"
+        # 三个按钮进同一行（官方 choices 行）：横排，不够宽就换行
+        + f'<div style="{row_style}">'
+        + f'<button data-neko-action="{ACTION_APPROVE}" '
+          f'style="{btn_style}">允许</button>'
+        + f'<button data-neko-action="{ACTION_DENY}" '
+          f'style="{btn_deny_style}">拒绝</button>'
+        + f'<button data-neko-action="{ACTION_EXPLAIN}" '
+          f'style="{btn_plain_style}">这是什么</button>'
+        + "</div>"
+        + "</div>"
         + "</section>"
     )
 

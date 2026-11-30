@@ -121,7 +121,7 @@ class Notice:
     # 给 Yui **念**的那一句。短、能念、**没有路径**。
     #
     # 2026-11-26 真机：她把 ``headline + detail`` 整条念了出来——
-    # 「claude-code · D:\\workspace\\…\\agent_deskmate 这一轮跑完了
+    # 「claude-code · D:\\demo\\…\\agent_deskmate 这一轮跑完了
     #  第 1 轮，共 2 步（Bash 2 次） · 会话 xxxxxxxx」。
     # 用户原话：「他把这句话读出来了，他真就读出来了」
     # 「特别是直接读路径，那个更不应该」。
@@ -890,7 +890,7 @@ def _spoken_line(agent: str, steps: int, ranked: list[tuple[str, int]]) -> str:
 
     2026-11-26 真机：她把 ``headline + detail`` 整条念了出来——
 
-        「claude-code · D:\\workspace\\…\\agent_deskmate 这一轮跑完了
+        「claude-code · D:\\demo\\…\\agent_deskmate 这一轮跑完了
           第 1 轮，共 2 步（Bash 2 次） · 会话 xxxxxxxx」
 
     用户原话：「他把这句话读出来了，他真就读出来了」

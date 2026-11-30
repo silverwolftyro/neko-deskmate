@@ -156,7 +156,7 @@ def _gateway(**kwargs: Any) -> ApprovalGateway:
 def _pending(gateway: ApprovalGateway, rid: str = "r1") -> PendingApproval:
     request = ApprovalRequest(session_id="sess-abc", request_id=rid,
                               tool_name="Bash", tool_summary="Bash: ls -la",
-                              working_directory=r"D:\workspace")
+                              working_directory=r"D:\demo")
     record = PendingApproval(request)
     with gateway._lock:  # noqa: SLF001  测试直接摆一条记录进去
         gateway._records[record.key] = record  # noqa: SLF001
@@ -707,7 +707,7 @@ def _pending_with_command(gateway: ApprovalGateway, command: str,
     request = ApprovalRequest(
         session_id="sess-abc", request_id=rid, tool_name="Bash",
         tool_summary=f"Bash: {command[:40]}…",
-        full_command=command, working_directory=r"D:\workspace")
+        full_command=command, working_directory=r"D:\demo")
     record = PendingApproval(request)
     with gateway._lock:  # noqa: SLF001  测试直接摆一条记录进去
         gateway._records[record.key] = record  # noqa: SLF001

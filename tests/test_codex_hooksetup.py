@@ -32,6 +32,7 @@ from plugin.plugins.agent_deskmate.codex_hooksetup import (
     installed_codex_relay_path,
     read_config,
     status,
+    trust_state,
     write_config,
 )
 from plugin.plugins.agent_deskmate.hooksetup import RELAY_MARKER
@@ -247,3 +248,152 @@ def test_codex_home_defaults_to_dot_codex(tmp_path: Path,
                                           monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CODEX_HOME", raising=False)
     assert codex_home() == Path.home() / ".codex"
+
+
+# ── 5. 授信探测（2026-11-30） ─────────────────────────────────────────
+#
+# 授信记录在 `~/.codex/config.toml` 的 `[hooks.state]` 下，键形如
+# `<hooks.json 路径>:<事件>:<matcher 序号>:<handler 序号>`，值带
+# `trusted_hash = "sha256:…"`。本机实测形状：
+#
+#     [hooks.state.'C:\Users\demo\.codex\hooks.json:permission_request:0:0']
+#     trusted_hash = "sha256:6dc6b00a…"
+#
+# 哈希复现不了（试了 16 种组合都不命中），所以只判"有没有为我们这个文件
+# 授过信"。**为什么值得判**：2026-11-30 之前装配入口写死
+# `needs_trust: True`，面板于是永远显示"还差一步"——用户早就按过 `t`
+# 也照样显示。狼来了的提示等于没有提示。
+
+
+def _config(home: Path, *, body: str) -> None:
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.toml").write_text(body, encoding="utf-8")
+
+
+def test_trust_is_untrusted_when_nothing_was_ever_granted(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "codex"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    hooks = home / "hooks.json"
+    _write_config(hooks, build_config(script=SCRIPT, port=PORT))
+
+    _config(home, body="[tui]\nwhatever = 1\n")
+    assert trust_state(hooks) == "untrusted", (
+        "config.toml 在、但 [hooks.state] 一条都没有——明确是没授信")
+
+    _config(home, body="[hooks.state]\n")
+    assert trust_state(hooks) == "untrusted"
+
+
+def test_trust_is_trusted_when_our_file_is_recorded(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "codex"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    hooks = home / "hooks.json"
+    _write_config(hooks, build_config(script=SCRIPT, port=PORT))
+
+    # 键的第一段就是 hooks.json 的路径（本机实测的形状）。
+    # **Windows 路径自带冒号**（`C:\…`），所以这条同时也是那个坑的回归：
+    # 第一版按 `":"` 切第一段，只会得到 `"C"`，于是 Windows 上永远 untrusted。
+    _config(home, body=(
+        "[hooks.state]\n"
+        f"[hooks.state.'{hooks}:permission_request:0:0']\n"
+        'trusted_hash = "sha256:6dc6b00a"\n'))
+    assert trust_state(hooks) == "trusted"
+
+
+def test_trust_does_not_match_a_path_that_only_starts_the_same(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    r"""`…\hooks.json.bak` 授过信不算 `…\hooks.json` 授过信。
+
+    前缀匹配必须要求紧随其后就是那个分隔冒号，否则一个备份文件的授信
+    会让真正的配置文件显示"已授信"——用户漏掉按 `t`，审批静默不走我们。
+    """
+    home = tmp_path / "codex"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    hooks = home / "hooks.json"
+    _write_config(hooks, build_config(script=SCRIPT, port=PORT))
+
+    _config(home, body=(
+        "[hooks.state]\n"
+        f"[hooks.state.'{hooks}.bak:permission_request:0:0']\n"
+        'trusted_hash = "sha256:6dc6b00a"\n'))
+    assert trust_state(hooks) == "untrusted"
+
+
+def test_trust_ignores_entries_for_other_files(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """别人授过信不算我们的——按键的路径段认，不按键在不在。"""
+    home = tmp_path / "codex"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    hooks = home / "hooks.json"
+    _write_config(hooks, build_config(script=SCRIPT, port=PORT))
+
+    _config(home, body=(
+        "[hooks.state]\n"
+        "[hooks.state.'C:/somewhere/else/hooks.json:"
+        "permission_request:0:0']\n"
+        'trusted_hash = "sha256:deadbeef"\n'))
+    assert trust_state(hooks) == "untrusted"
+
+
+def test_trust_is_case_insensitive_about_the_path(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows 路径大小写不敏感——`c:/…` 与 `C:/…` 是同一个文件。"""
+    home = tmp_path / "codex"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    hooks = home / "hooks.json"
+    _write_config(hooks, build_config(script=SCRIPT, port=PORT))
+
+    text = str(hooks)
+    flipped = text[:1].lower() + text[1:] if text[:1].isalpha() else text
+    _config(home, body=(
+        "[hooks.state]\n"
+        f"[hooks.state.'{flipped}:permission_request:0:0']\n"
+        'trusted_hash = "sha256:6dc6b00a"\n'))
+    assert trust_state(hooks) == "trusted"
+
+
+def test_trust_is_unknown_when_the_config_cannot_be_read(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """读不出就是不知道——**不许渲染成"已授信"**。
+
+    unknown 与 untrusted 是两件事：前者是"没有证据"，后者是"有证据说没有"。
+    把前者当成后者会多劝人按一次 t（可接受），反过来会让人漏掉那一步。
+    """
+    home = tmp_path / "codex"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    hooks = home / "hooks.json"
+    _write_config(hooks, build_config(script=SCRIPT, port=PORT))
+
+    # 没有 config.toml
+    assert trust_state(hooks) == "unknown"
+    # 有，但不是合法 TOML
+    _config(home, body="[hooks.state\n这不是 toml")
+    assert trust_state(hooks) == "unknown"
+    # 有、合法，但 [hooks.state] 不是表
+    _config(home, body="[hooks]\nstate = 42\n")
+    assert trust_state(hooks) == "unknown"
+
+
+def test_status_carries_the_probed_trust(tmp_path: Path,
+                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """`ready` 之外要带 `trust`——装好不等于能用。"""
+    home = tmp_path / "codex"
+    hooks = home / "hooks.json"
+    plugin_dir = Path(__file__).resolve().parents[1]
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    script = installed_codex_relay_path(data_dir)
+    for name in (CODEX_RELAY_SCRIPT_NAME, CC_RELAY_SCRIPT_NAME):
+        (data_dir / name).write_bytes((plugin_dir / name).read_bytes())
+    _write_config(hooks, build_config(script=script, port=PORT))
+    # 有一份 config.toml、但没为我们授信 → untrusted。
+    # （没有 config.toml 是 unknown，那是"没有证据"，与"有证据说没有"两回事。）
+    _config(home, body="[tui]\nwhatever = 1\n")
+    monkeypatch.setenv("CODEX_HOME", str(home))
+
+    result = status(config_path=hooks, data_dir=data_dir,
+                    plugin_dir=plugin_dir)
+    assert result["state"] == "ready", result
+    assert result["trust"] == "untrusted"

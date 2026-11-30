@@ -32,7 +32,7 @@ from plugin.plugins.agent_deskmate.commands import (
 )
 from plugin.plugins.agent_deskmate.rules import delete_tier
 
-WD = r"D:\workspace\proj"
+WD = r"D:\demo\proj"
 
 
 # ── 每一段都要被描述 ──────────────────────────────────────────────────────

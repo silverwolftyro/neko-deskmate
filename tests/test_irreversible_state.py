@@ -51,7 +51,7 @@ from plugin.plugins.agent_deskmate.commands import (
 )
 from plugin.plugins.agent_deskmate.rules import evaluate_delete_segments
 
-WD = r"D:\workspace\proj"
+WD = r"D:\demo\proj"
 
 # 阈值上限。``AUTO_DECIDE_MAX_SEVERITY_CEILING`` 就是 "warn"——
 # 用户被允许把阈值设到这儿，所以"拦不住"在最坏配置下必须仍然拦得住。
@@ -128,7 +128,7 @@ def test_the_match_is_per_path_component_not_substring() -> None:
     """分量匹配，不是子串——``.gitignore`` 里有 ``.git`` 但不是它。
 
     ``_RECOVERABLE_MARKERS`` 的注释写死了子串匹配会把
-    ``D:\\workspace\\templates\\`` 一起误判；同一个错误换到安全方向上更贵。
+    ``D:\\demo\\templates\\`` 一起误判；同一个错误换到安全方向上更贵。
     """
     assert destroys_irreversible_state("rm -rf .gitignore") is False
     assert destroys_irreversible_state("rm -rf .github") is False

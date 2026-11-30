@@ -50,7 +50,7 @@ from plugin.plugins.agent_deskmate.auto_review import (
 )
 from plugin.plugins.agent_deskmate.commands import BANNED_INTERNAL, first_banned
 
-WD = r"D:\workspace\proj"
+WD = r"D:\demo\proj"
 
 
 # ── 1. P0：构造之后立刻能轮询 ─────────────────────────────────────────────

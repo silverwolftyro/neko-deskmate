@@ -34,15 +34,15 @@ from plugin.plugins.agent_deskmate.commands import (
 )
 from plugin.plugins.agent_deskmate.rules import evaluate_delete, match_delete
 
-CWD = r"D:\workspace\N.E.K.O"
+CWD = r"D:\demo\N.E.K.O"
 
 # 规格 P4 的词目表：每条一个代表性样例。
 # 这张表就是"每条至少一个样例必须命中"的判据——漏一条测试就红。
 DICTIONARY_CASES = [
     ("rm -f /tmp/x.txt", "删除文件"),
-    ("rm -f D:/workspace/x.txt", "删除文件"),
+    ("rm -f D:/demo/x.txt", "删除文件"),
     ("rm -rf build/", "删除目录及其全部内容"),
-    ("rm -rf D:/workspace/N.E.K.O", "删除目录及其全部内容"),
+    ("rm -rf D:/demo/N.E.K.O", "删除目录及其全部内容"),
     ("rm -rf /", "清空整个磁盘"),
     ("rm -rf C:\\", "清空整个磁盘"),
     ("rm -rf C:", "清空整个磁盘"),
@@ -136,13 +136,13 @@ def test_scope_detects_outside_the_working_directory() -> None:
 
 
 def test_scope_detects_inside_the_working_directory() -> None:
-    facts = translate("rm -rf D:/workspace/N.E.K.O/build")
+    facts = translate("rm -rf D:/demo/N.E.K.O/build")
     assert "工作目录之内" in scope_line(facts, CWD)
 
 
 def test_scope_treats_a_sibling_as_outside() -> None:
     """兄弟目录也是"工作目录之外"——差一层就是外面，不能含糊。"""
-    facts = translate("rm -rf D:/workspace/build")
+    facts = translate("rm -rf D:/demo/build")
     assert "工作目录之外" in scope_line(facts, CWD)
 
 
@@ -554,7 +554,7 @@ def test_the_real_incident_command_is_warn_not_critical():
            'date +%H:%M:%S')
     src = UnifiedEvent(event="tool_use", ts="2026-11-26T01:21:40",
                        agent="claude-code", session="547ea690",
-                       working_directory=r"D:\workspace\N.E.K.O\N.E.K.O-agent_help",
+                       working_directory=r"D:\demo\N.E.K.O\N.E.K.O-agent_help",
                        command="x")
     hit = evaluate_delete(cmd, agent="claude-code", session="547ea690",
                           source=src)

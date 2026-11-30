@@ -99,7 +99,7 @@ PAYLOAD = {
     "session_id": "sess-1",
     "tool_name": "Bash",
     "tool_input": {"command": "rm -rf build/"},
-    "cwd": r"D:\workspace\N.E.K.O",
+    "cwd": r"D:\demo\N.E.K.O",
     "permission_mode": "default",
 }
 
@@ -314,7 +314,7 @@ def test_assess_risk_marks_delete_as_critical() -> None:
     # （第七条误报：删临时文件被顶【严重】）。旧例子把那个误报当成了正确行为，
     # 换成 `D:/other/x`——一个真正"在工作区外、又不是临时目录"的路径。
     severity, rule, action_class = assess_risk(
-        "Bash", {"command": "rm -rf D:/other/x"}, r"D:\workspace\proj")
+        "Bash", {"command": "rm -rf D:/other/x"}, r"D:\demo\proj")
     assert severity == "critical"
     assert rule == "delete"
     # 类别才是门控认的那一维；规则名会随规则库变，类别不会（规格 §16.3 C3）
@@ -359,12 +359,12 @@ def test_a_codex_shell_request_is_classified_as_a_delete() -> None:
     for tool_name in ("shell", "Shell", "Bash", "execute", ""):
         severity, rule, action_class = assess_risk(
             tool_name, {"command": ["rm", "-rf", "D:/other/x"]},
-            r"D:\workspace\proj")
+            r"D:\demo\proj")
         assert severity == "critical", f"{tool_name!r} 没被判成 critical"
         assert rule == "delete", f"{tool_name!r} 没命中删除规则"
         assert action_class == ACTION_CLASS_IRREVERSIBLE
         assert assess_tier(tool_name, {"command": ["rm", "-rf", "D:/other/x"]},
-                           r"D:\workspace\proj") == TIER_EXTREME
+                           r"D:\demo\proj") == TIER_EXTREME
 
 
 def test_a_tool_without_a_command_still_falls_back_to_default() -> None:
@@ -379,7 +379,7 @@ def test_a_tool_without_a_command_still_falls_back_to_default() -> None:
             ("Bash", {}),                       # 有工具名但没有命令
             ("Bash", {"command": "   "}),
     ):
-        assert assess_risk(tool_name, payload, r"D:\workspace") == (
+        assert assess_risk(tool_name, payload, r"D:\demo") == (
             DEFAULT_RISK_SEVERITY, "", DEFAULT_ACTION_CLASS), tool_name
 
 
@@ -393,8 +393,8 @@ def test_the_two_views_never_disagree() -> None:
     ]
     for payload in payloads:
         severity, rule, action_class = assess_risk("shell", payload,
-                                                   r"D:\workspace\proj")
-        tier = assess_tier("shell", payload, r"D:\workspace\proj")
+                                                   r"D:\demo\proj")
+        tier = assess_tier("shell", payload, r"D:\demo\proj")
         if severity == "critical":
             assert tier == TIER_EXTREME, f"{payload} 严重度与档位不一致"
         else:
@@ -832,7 +832,7 @@ def test_the_audit_row_carries_the_agent() -> None:
         "tool_name": "Bash",
         "tool_input": {"command": "rm -rf build/"},
         "session_id": "01a2123f-a3db-7f52-b912-0be4b5b916d0",
-        "cwd": r"D:\workspace\proj",
+        "cwd": r"D:\demo\proj",
         AGENT_FIELD: "codex",
     })
     entry = AuditRecord(decided_by="user", decision="allow",
@@ -1469,7 +1469,7 @@ def _visible(html: str) -> str:
 
 def _card(**overrides) -> str:
     base = dict(subject="claude-code", tool_summary="Bash: rm -f x.txt",
-                session_id="800257f3", working_directory=r"D:\workspace",
+                session_id="800257f3", working_directory=r"D:\demo",
                 command="rm -f D:/other/x.txt",
                 advice_state=ADVICE_STATE_READY)
     base.update(overrides)
@@ -1496,7 +1496,7 @@ def test_card_html_has_only_what_the_decision_needs() -> None:
     # 4) **不在主卡上的东西**（B7：空字段不占位，无价值不显示）
     assert "执行：" not in html, "执行者还压在卡片上（B7 搬去「这是什么」了）"
     assert "上游：" not in html, "上游还压在卡片上（B7 搬去「这是什么」了）"
-    assert "@ D:\\workspace" not in html, "工作目录还压在卡片上"
+    assert "@ D:\\demo" not in html, "工作目录还压在卡片上"
     assert "宿主会自行处理" not in html, "超时说明还压在卡片上"
     assert "不掐掉整个回合" not in html, "免责说明还压在卡片上"
     # 5) 三个按钮
@@ -1508,7 +1508,7 @@ def test_the_moved_lines_land_in_the_explain_card() -> None:
     """B7 第 3 条：执行者与上游搬去「这是什么」，不是删掉。"""
     explanation = explain_request(
         tool_name="Bash", tool_summary="Bash: rm -f x",
-        working_directory=r"D:\workspace", rule="delete", severity="critical",
+        working_directory=r"D:\demo", rule="delete", severity="critical",
         subject="claude-code", session_id="800257f3",
         upstream=[{"name": "node.exe",
                    "path": r"C:\Program Files\DeepSeek Harness\node.exe"}])
@@ -1617,7 +1617,7 @@ def test_card_scope_detects_a_system_directory() -> None:
 
 
 def test_card_scope_says_inside_the_working_directory() -> None:
-    html = _card(command="rm -rf D:/workspace/build")
+    html = _card(command="rm -rf D:/demo/build")
     assert "本会话工作目录内" in html
     assert "范围：" not in html
 
@@ -1728,7 +1728,7 @@ def test_explain_delete_leads_with_facts_not_a_verdict() -> None:
     「这个文件删了要不要紧」，不是「这条被标了什么档」。
     """
     explanation = explain_request(tool_name="Bash", tool_summary="Bash: rm -rf x",
-                                  working_directory=r"D:\workspace", rule="delete",
+                                  working_directory=r"D:\demo", rule="delete",
                                   severity="critical", command="rm -rf x")
     assert "删除" in explanation["verdict"]
     assert "x" in explanation["verdict"]
@@ -1742,7 +1742,7 @@ def test_explain_delete_falls_back_when_the_command_is_unknown() -> None:
     """命令为空或认不出时，事实行只剩「未识别的命令」——比"属于高风险"
     信息更少，所以退回原措辞。调用方不传 command 是正常路径。"""
     explanation = explain_request(tool_name="Bash", tool_summary="Bash: rm -rf x",
-                                  working_directory=r"D:\workspace", rule="delete",
+                                  working_directory=r"D:\demo", rule="delete",
                                   severity="critical")
     assert "删除文件" in explanation["verdict"]
     assert "高风险" in explanation["verdict"]
@@ -1752,7 +1752,7 @@ def test_the_explain_card_says_what_expiry_really_does() -> None:
     """2026-11-24 真机验收 §5.5：「由 Claude Code 自己接手」被批含糊，
     且对 ``-p`` 无头会话没有说明。三句都已实测，可以写死。"""
     explanation = explain_request(tool_name="Bash", tool_summary="Bash: rm -f x",
-                                  working_directory=r"D:\workspace", rule="delete",
+                                  working_directory=r"D:\demo", rule="delete",
                                   severity="critical", command="rm -f x")
     timeout = explanation["timeout"]
     assert "原本的确认流程" in timeout
@@ -1790,10 +1790,10 @@ def test_explain_carries_no_internal_words() -> None:
     **正文、模型理由、依据全部扫**——任何一块泄了都算泄。
     """
     explanation = explain_request(tool_name="Bash", tool_summary="Bash: rm -rf x",
-                                  working_directory=r"D:\workspace", rule="delete",
+                                  working_directory=r"D:\demo", rule="delete",
                                   severity="critical", session_id="800257f3",
                                   model_reason="只读命令，无副作用",
-                                  basis="工具 Bash；工作目录 D:\\workspace")
+                                  basis="工具 Bash；工作目录 D:\\demo")
     text = " ".join(explanation.values())
     for word in ("L0", "L1", "L2", "critical", "onFailure", "notice", "warn",
                  "delete", "api_key", "ai_judgement", "auto_decide"):
@@ -1803,11 +1803,11 @@ def test_explain_carries_no_internal_words() -> None:
 def test_explain_carries_the_session_and_working_directory() -> None:
     """规格 Q2：主卡不放了，但信息不丢——都在「这是什么」里。"""
     explanation = explain_request(tool_name="Bash", tool_summary="Bash: ls",
-                                  working_directory=r"D:\workspace",
+                                  working_directory=r"D:\demo",
                                   rule="", severity="notice",
                                   session_id="800257f3-1234")
     assert "800257f3" in explanation["location"]
-    assert "D:\\workspace" in explanation["location"]
+    assert "D:\\demo" in explanation["location"]
 
 
 def test_explain_low_risk_still_does_not_decide() -> None:
@@ -1882,7 +1882,7 @@ def test_the_verdict_is_not_hidden_inside_details() -> None:
     """
     explanation = explain_request(
         tool_name="Bash", tool_summary="Bash: rm -rf build/",
-        working_directory=r"D:\workspace", rule="delete", severity="critical",
+        working_directory=r"D:\demo", rule="delete", severity="critical",
         command="rm -rf build/", model_reason="只读命令，无副作用",
         conclusion=CONCLUSION_DENY, advice_state=ADVICE_STATE_READY)
     assert explanation["conclusion"], "这条用例没产出模型的判断，测试没意义"
@@ -1904,7 +1904,7 @@ def test_no_advice_means_no_verdict_line() -> None:
                   "pending_backend", ""):
         explanation = explain_request(
             tool_name="Bash", tool_summary="Bash: rm -rf build/",
-            working_directory=r"D:\workspace", rule="delete", severity="critical",
+            working_directory=r"D:\demo", rule="delete", severity="critical",
             command="rm -rf build/", conclusion=CONCLUSION_ALLOW,
             advice_state=state)
         assert "conclusion" not in explanation, f"{state} 下仍然给出了结论"
@@ -1976,7 +1976,7 @@ def test_every_class_the_explain_card_uses_has_a_style() -> None:
     """
     explanation = explain_request(
         tool_name="Bash", tool_summary="Bash: rm -rf build/",
-        working_directory=r"D:\workspace", rule="delete", severity="critical",
+        working_directory=r"D:\demo", rule="delete", severity="critical",
         command="rm -rf build/", model_reason="只读命令，无副作用")
     html = build_explain_html(explanation)
     used = set(re.findall(r'class="([^"]+)"', html))
@@ -2275,7 +2275,7 @@ def test_audit_records_the_action_class(port: int) -> None:
         assert row["action_class"] == ACTION_CLASS_RECOVERABLE
         assert row["severity"] == "notice"
 
-        # 工作区外的目标仍然不可恢复（`cwd` 是 D:\workspace\N.E.K.O）
+        # 工作区外的目标仍然不可恢复（`cwd` 是 D:\demo\N.E.K.O）
         gateway3 = _gateway(_free_port(), timeout=0.3)
         try:
             _post_status(gateway3.port, dict(PAYLOAD,

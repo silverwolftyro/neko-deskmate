@@ -95,7 +95,7 @@ def test_no_spoken_line_contains_a_path_or_session_id() -> None:
     """任何角色、任何情形，念的那一句里不许出现路径或会话 id。
 
     这是 2026-11-26 那次事故的回归测试：她把
-    「claude-code · D:\\workspace\\…\\agent_deskmate 这一轮跑完了
+    「claude-code · D:\\demo\\…\\agent_deskmate 这一轮跑完了
       第 1 轮，共 2 步（Bash 2 次） · 会话 xxxxxxxx」
     整条念了出来。`_who()` 至今仍优先给 workspace——那是给眼睛的；
     语音侧另走 `_says()`，谁把两者合回去，这条必须红。
@@ -173,7 +173,7 @@ def test_waiting_speaks_but_not_the_reason() -> None:
     原因是自由文本（审批那条路会带 judge_reason），长度内容都不可控；
     而念出来的东西必须短。要原因去看聊天里的 detail。
     """
-    reason = "D:\\workspace\\某个很长的路径\\还有更多"
+    reason = "D:\\demo\\某个很长的路径\\还有更多"
     tracker = ProgressTracker()
     notices = _feed(tracker, _wait(at=T0, reason=reason))
     spoken = _all_spoken(notices)
@@ -198,28 +198,28 @@ def test_waiting_escalation_speaks_the_elapsed() -> None:
 def _action(*, action_id: str = "tu_1", kind: str = "Bash", at: float = T0):
     from plugin.plugins.agent_deskmate.progress import Signal
     return Signal(role=Role.ACTION, agent="claude-code", session="s1",
-                  workspace="D:\\workspace\\proj", at=at,
+                  workspace="D:\\demo\\proj", at=at,
                   action_id=action_id, kind=kind)
 
 
 def _ok(*, action_id: str = "tu_1", kind: str = "Bash", at: float = T0):
     from plugin.plugins.agent_deskmate.progress import Signal
     return Signal(role=Role.OUTCOME, agent="claude-code", session="s1",
-                  workspace="D:\\workspace\\proj", at=at,
+                  workspace="D:\\demo\\proj", at=at,
                   action_id=action_id, ok=True, kind=kind)
 
 
 def _fail(*, action_id: str = "tu_1", kind: str = "Bash", at: float = T0):
     from plugin.plugins.agent_deskmate.progress import Signal
     return Signal(role=Role.OUTCOME, agent="claude-code", session="s1",
-                  workspace="D:\\workspace\\proj", at=at,
+                  workspace="D:\\demo\\proj", at=at,
                   action_id=action_id, ok=False, kind=kind)
 
 
 def _boundary(at: float = T0):
     from plugin.plugins.agent_deskmate.progress import Signal
     return Signal(role=Role.BOUNDARY, agent="claude-code", session="s1",
-                  workspace="D:\\workspace\\proj", at=at)
+                  workspace="D:\\demo\\proj", at=at)
 
 
 def _wait(at: float = T0, reason: str = ""):
@@ -229,7 +229,7 @@ def _wait(at: float = T0, reason: str = ""):
     # 在语义上不是一回事。
     extra = {"reason": reason} if reason else {}
     return Signal(role=Role.WAITING, agent="claude-code", session="s1",
-                  workspace="D:\\workspace\\proj", at=at, **extra)
+                  workspace="D:\\demo\\proj", at=at, **extra)
 
 
 def _speaking(**cfg) -> ProgressTracker:

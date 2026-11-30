@@ -11,7 +11,7 @@ r"""临时目录降档 + `%VAR%` 逃逸封堵（2026-11-26 第七条误报）。
 明显有边界：就是临时文件。
 
 **为什么不能把 `"temp"` 加进 `_RECOVERABLE_MARKERS`**：那是**子串匹配**，
-`D:\workspace\templates\`、`src\TempStorage\` 会一起被误判成可恢复——
+`D:\demo\templates\`、`src\TempStorage\` 会一起被误判成可恢复——
 而降档是这个项目明令禁止的最危险方向。所以临时目录必须单独一套精确前缀。
 
 ## 封堵的洞：`%VAR%` 不在替换检测里
@@ -51,7 +51,7 @@ from plugin.plugins.agent_deskmate.rules import (
     evaluate_delete_segments,
 )
 
-WD = r"D:\workspace\proj"
+WD = r"D:\demo\proj"
 BS = chr(92)
 
 
@@ -110,7 +110,7 @@ def test_both_slash_styles_agree() -> None:
 
 
 @pytest.mark.parametrize("target", [
-    "D:/workspace/templates",       # 含 temp 子串，但不是临时目录
+    "D:/demo/templates",       # 含 temp 子串，但不是临时目录
     "D:/pkg/temporary/x",
     "C:/Windows/Temp",              # 刻意留给 system 档
     "C:/Windows/Temp/x",

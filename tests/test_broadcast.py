@@ -90,7 +90,7 @@ def _delete_hit(command: str = "rm -rf D:/other/x.txt"):
     source = UnifiedEvent(agent="claude-code", session="s1", event="tool_use",
                           tool="Bash", command=command, ts="t",
                           executor="claude-code",
-                          working_directory=r"D:\workspace\proj")
+                          working_directory=r"D:\demo\proj")
     return evaluate_delete(command, agent="claude-code", session="s1", ts="t",
                            source=source)
 
@@ -501,7 +501,7 @@ def test_redact_leaves_long_urls_and_paths_alone() -> None:
     所以通用规则刻意不含 ``/``、``\\``、``:``。
     """
     url = "https://example.com/api/v1/users/1234567890/profile?expand=all&fields=a,b,c"
-    path = r"D:\workspace\N.E.K.O\neko-src\some\deeply\nested\folder\name\file.txt"
+    path = r"D:\demo\workspace\packages\some\deeply\nested\folder\name\file.txt"
     assert redact(f"curl {url}") == f"curl {url}"
     assert redact(f"rm -rf {path}") == f"rm -rf {path}"
 

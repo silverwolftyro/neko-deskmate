@@ -1317,7 +1317,7 @@ def test_the_spoken_line_and_the_record_are_different_texts() -> None:
     r"""**0.6.16 的真 bug**：念的与留底的必须是两句不同的话。
 
     0.6.15 及之前，``_speak_notice`` 把 ``notice.lines()`` 同时当台词和留底，
-    于是 Yui 把「claude-code · D:\workspace\…gent_deskmate 这一轮跑完了
+    于是 Yui 把「claude-code · D:\demo\…gent_deskmate 这一轮跑完了
     第 1 轮，共 2 步（Bash 2 次） · 会话 xxxxxxxx」整条念了出来。
     用户原话：「他把这句话读出来了，他真就读出来了」
     「特别是直接读路径，那个更不应该」。

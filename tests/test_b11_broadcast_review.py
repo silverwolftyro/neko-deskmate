@@ -48,7 +48,7 @@ from plugin.plugins.agent_deskmate.rules import (
     evaluate_failure,
 )
 
-WD = r"D:\workspace\proj"
+WD = r"D:\demo\proj"
 
 
 def _hit(command: str = "rm -rf src", *, severity: str | None = None) -> RuleHit:

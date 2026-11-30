@@ -184,7 +184,7 @@ _LABELS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 def _project_name(workspace: str, home: str) -> str:
     """工作目录 → **末级目录名**。给模型的那一份。
 
-    ``D:\\workspace\\N.E.K.O\\agent_deskmate`` → ``agent_deskmate``。
+    ``D:\\demo\\N.E.K.O\\agent_deskmate`` → ``agent_deskmate``。
 
     **只给最后一级**：中间那些（``workspace`` / ``N.E.K.O``）对
     "哪个项目"这个问题没有信息量，却把用户名和盘布局一起送出去。

@@ -34,6 +34,7 @@ import pytest
 from plugin.plugins.agent_deskmate.adapters.codex import CodexAdapter
 from plugin.plugins.agent_deskmate.adapters.codex_history import (
     HistoryReadError,
+    current_cursor,
     history_db_path,
     iter_history_dbs,
     probe,
@@ -249,12 +250,16 @@ def test_all_three_roles_come_out(tmp_path: Path) -> None:
     path = _db(tmp_path)
     _feed(path, [_item_row(10, _item(10))])
     _turn(path, ordinal=500)
-    events, cursor = read_new_history_events(path, 0)
+    events, items_cursor, turns_cursor = read_new_history_events(path, 0)
     kinds = {e.event for e in events}
     assert EVENT_TOOL_USE in kinds
     assert EVENT_TOOL_RESULT in kinds
     assert EVENT_TURN_END in kinds
-    assert cursor == 500, "游标该走到两表里最大的那个 ordinal"
+    # 游标是 rowid，**两张表各一个**：这一轮各插了一行，所以都是 1。
+    # （曾经用 rollout_ordinal 当单个全局游标，那条断言写的是 500——
+    #  ordinal 是按 thread 各自数的，全局收一个整数会让新会话被永久过滤。）
+    assert items_cursor == 1, f"items 游标没走：{items_cursor}"
+    assert turns_cursor == 1, f"turns 游标没走：{turns_cursor}"
     assert all(e.agent == "codex" for e in events)
     assert all(e.session == SESSION for e in events)
 
@@ -263,7 +268,7 @@ def test_action_and_outcome_pair_on_item_id(tmp_path: Path) -> None:
     """配对靠 `item_id`——投影里没有 call_id 那个概念，item_id 就是它。"""
     path = _db(tmp_path)
     _feed(path, [_item_row(10, _item(10), call_id="call_abc")])
-    events, _ = read_new_history_events(path, 0)
+    events, _, _ = read_new_history_events(path, 0)
     use = next(e for e in events if e.event == EVENT_TOOL_USE)
     res = next(e for e in events if e.event == EVENT_TOOL_RESULT)
     assert use.tool_use_id == res.tool_use_id == "call_abc"
@@ -272,7 +277,7 @@ def test_action_and_outcome_pair_on_item_id(tmp_path: Path) -> None:
 def test_a_failed_command_is_an_error_outcome(tmp_path: Path) -> None:
     path = _db(tmp_path)
     _feed(path, [_item_row(10, _item(10, status="failed", exit_code=1))])
-    events, _ = read_new_history_events(path, 0)
+    events, _, _ = read_new_history_events(path, 0)
     res = next(e for e in events if e.event == EVENT_TOOL_RESULT)
     assert res.is_error is True
     assert res.status_code == 1
@@ -282,7 +287,7 @@ def test_an_in_progress_item_produces_no_outcome(tmp_path: Path) -> None:
     """判不出成败就丢——猜 True 压掉真失败，猜 False 造假警报。"""
     path = _db(tmp_path)
     _feed(path, [_item_row(10, _item(10, status="inProgress"))])
-    events, _ = read_new_history_events(path, 0)
+    events, _, _ = read_new_history_events(path, 0)
     assert [e.event for e in events] == [EVENT_TOOL_USE]
 
 
@@ -290,7 +295,7 @@ def test_a_file_change_is_an_outcome_too(tmp_path: Path) -> None:
     """`fileChange` 与 `commandExecution` 同级——改文件也是动作。"""
     path = _db(tmp_path)
     _feed(path, [_item_row(10, _item(10), item_type="fileChange")])
-    events, _ = read_new_history_events(path, 0)
+    events, _, _ = read_new_history_events(path, 0)
     assert {e.event for e in events} == {EVENT_TOOL_USE, EVENT_TOOL_RESULT}
 
 
@@ -302,7 +307,7 @@ def test_content_item_types_are_ignored(tmp_path: Path) -> None:
         _item_row(11, {"text": POISON}, item_type="agentMessage"),
         _item_row(12, {"text": POISON}, item_type="userMessage"),
     ])
-    events, _ = read_new_history_events(path, 0)
+    events, _, _ = read_new_history_events(path, 0)
     assert events == []
 
 
@@ -311,7 +316,7 @@ def test_a_turn_status_maps_to_words(tmp_path: Path) -> None:
     for ordinal, status in ((10, "completed"), (11, "failed"),
                             (12, "interrupted")):
         _turn(path, ordinal=ordinal, status=status)
-    events, _ = read_new_history_events(path, 0)
+    events, _, _ = read_new_history_events(path, 0)
     by_summary = {e.summary: e for e in events}
     assert "一轮结束" in by_summary
     assert "一轮失败" in by_summary
@@ -326,7 +331,7 @@ def test_millisecond_timestamps_do_not_overflow(tmp_path: Path) -> None:
     path = _db(tmp_path)
     _feed(path, [_item_row(10, _item(10))])
     _turn(path, ordinal=500)
-    events, _ = read_new_history_events(path, 0)
+    events, _, _ = read_new_history_events(path, 0)
     assert events, "一条都没产出"
     for event in events:
         assert event.ts, "时间戳是空的"
@@ -375,7 +380,7 @@ def test_content_fields_never_leak(tmp_path: Path) -> None:
     finally:
         connection.close()
 
-    events, _ = read_new_history_events(path, 0)
+    events, _, _ = read_new_history_events(path, 0)
     assert events, "一条事件都没产出，测试没意义"
     for event in events:
         blob = _blob(event)
@@ -388,7 +393,7 @@ def test_the_summary_names_the_kind_not_the_command(tmp_path: Path) -> None:
     """summary 说"哪一类执行"，不说执行了什么。"""
     path = _db(tmp_path)
     _feed(path, [_item_row(10, _item(10))])
-    events, _ = read_new_history_events(path, 0)
+    events, _, _ = read_new_history_events(path, 0)
     use = next(e for e in events if e.event == EVENT_TOOL_USE)
     assert "commandExecution" in use.summary
     assert POISON not in use.summary
@@ -402,7 +407,7 @@ def test_command_is_not_carried(tmp_path: Path) -> None:
     """
     path = _db(tmp_path)
     _feed(path, [_item_row(10, _item(10))])
-    events, _ = read_new_history_events(path, 0)
+    events, _, _ = read_new_history_events(path, 0)
     use = next(e for e in events if e.event == EVENT_TOOL_USE)
     assert use.command is None
 
@@ -415,7 +420,7 @@ def test_cwd_is_carried_but_nothing_else_from_the_item(tmp_path: Path) -> None:
     """
     path = _db(tmp_path)
     _feed(path, [_item_row(10, _item(10, cwd=CWD))])
-    events, _ = read_new_history_events(path, 0)
+    events, _, _ = read_new_history_events(path, 0)
     use = next(e for e in events if e.event == EVENT_TOOL_USE)
     assert use.working_directory == CWD
 
@@ -424,7 +429,7 @@ def test_a_missing_cwd_is_not_invented(tmp_path: Path) -> None:
     """不是每条 commandExecution 都带 cwd（本机实测 336/376）。补不上就空着。"""
     path = _db(tmp_path)
     _feed(path, [_item_row(10, _item(10, cwd=None))])
-    events, _ = read_new_history_events(path, 0)
+    events, _, _ = read_new_history_events(path, 0)
     use = next(e for e in events if e.event == EVENT_TOOL_USE)
     assert use.working_directory is None
 
@@ -434,15 +439,15 @@ def test_a_missing_cwd_is_not_invented(tmp_path: Path) -> None:
 def test_only_new_rows_are_read(tmp_path: Path) -> None:
     path = _db(tmp_path)
     _feed(path, [_item_row(10, _item(10), call_id="call_a")])
-    events, cursor = read_new_history_events(path, 0)
+    events, items, turns = read_new_history_events(path, 0)
     assert [e.tool_use_id for e in events if e.event == EVENT_TOOL_USE] == \
         ["call_a"]
 
     _feed(path, [_item_row(20, _item(20), call_id="call_b")])
-    events2, cursor2 = read_new_history_events(path, cursor)
+    events2, items2, turns2 = read_new_history_events(path, items, turns)
     assert [e.tool_use_id for e in events2 if e.event == EVENT_TOOL_USE] == \
         ["call_b"]
-    assert cursor2 > cursor
+    assert items2 > items, "游标没往前走，下一轮会重播"
 
 
 def test_an_empty_db_is_not_permanently_skipped(tmp_path: Path) -> None:
@@ -452,10 +457,10 @@ def test_an_empty_db_is_not_permanently_skipped(tmp_path: Path) -> None:
     投影这条路游标天然不会犯：空库返回的游标就是 0，而下轮照样从 0 读。
     """
     path = _db(tmp_path)
-    events, cursor = read_new_history_events(path, 0)
-    assert events == [] and cursor == 0
+    events, items, turns = read_new_history_events(path, 0)
+    assert events == [] and items == 0 and turns == 0
     _feed(path, [_item_row(10, _item(10), call_id="call_1")])
-    events2, _ = read_new_history_events(path, cursor)
+    events2, _, _ = read_new_history_events(path, items, turns)
     assert [e.tool_use_id for e in events2 if e.event == EVENT_TOOL_USE] == \
         ["call_1"]
 
@@ -465,8 +470,95 @@ def test_a_row_without_an_id_is_skipped(tmp_path: Path) -> None:
     path = _db(tmp_path)
     _feed(path, [(SESSION, "turn-1", "", 10, 1795926640000,
                   json.dumps(_item(10)), "commandExecution")])
-    events, _ = read_new_history_events(path, 0)
+    events, _, _ = read_new_history_events(path, 0)
     assert events == []
+
+
+# ── 3b. 2026-11-30 真机抓到的两个游标 bug ─────────────────────────────
+#
+# 同一次真机测试抓出两个，都只在投影这条路上有（jsonl 那条路早就防住了）：
+#
+# 1. **冷启动整段重放**——游标初始化成 0，每次插件启动都把全部历史当新事件
+#    读进来。本机 63 个历史会话在一轮 poll 里全部重播，用户看到几十条
+#    「出事了」「在兜圈子」的假警报。
+# 2. **`rollout_ordinal` 是按 thread 各自数的**——老代码拿它当单个全局整数，
+#    一旦任何会话累计超过约 90 条，新开会话（从序号 9 开始写）被永久过滤。
+#    症状是"跑一阵之后 Codex 观测静默失效"，且没有任何报错。
+
+def test_a_cold_start_does_not_replay_history(tmp_path: Path) -> None:
+    """冷启动不重播：`current_cursor` 把游标推到两表的末尾。"""
+    path = _db(tmp_path)
+    _feed(path, [_item_row(10, _item(10), call_id="old_1")])
+    _feed(path, [_item_row(20, _item(20), call_id="old_2")])
+    _turn(path, ordinal=500)
+
+    items, turns = current_cursor(path)
+    assert (items, turns) == (2, 1), "冷启动游标该落在两表的末尾"
+    events, new_items, new_turns = read_new_history_events(path, items, turns)
+    assert events == [], "冷启动把历史重播了"
+    assert (new_items, new_turns) == (items, turns)
+
+
+def test_a_session_that_starts_afterwards_is_still_read(
+        tmp_path: Path) -> None:
+    """冷启动之后新写的会话照样读得到——跳历史不能把活人也跳掉。"""
+    path = _db(tmp_path)
+    _feed(path, [_item_row(10, _item(10), call_id="old_1")])
+    items, turns = current_cursor(path)
+
+    _feed(path, [_item_row(11, _item(11), call_id="new_1")])
+    events, new_items, _ = read_new_history_events(path, items, turns)
+    assert [e.tool_use_id for e in events if e.event == EVENT_TOOL_USE] == \
+        ["new_1"]
+    assert new_items > items
+
+
+def test_a_new_thread_with_a_low_ordinal_is_not_filtered_out(
+        tmp_path: Path) -> None:
+    """**`rollout_ordinal` 是按 thread 各自数的**，新会话从序号 9 开始写。
+
+    本机实测：63 个 thread，每个的区间都是 `min=9 max=92` 这种，48 个 thread
+    的整体区间压在全局 max 的一半以下。老代码 `WHERE rollout_ordinal > ?`
+    收单个整数，所以这个形状下新会话会被**永久过滤**。
+
+    这条用例就是那个形状：先读一个跑到 ordinal 96 的老会话，
+    再来一个从 ordinal 9 开始的新会话——它必须被读到。
+    """
+    path = _db(tmp_path)
+    _feed(path, [_item_row(96, _item(96), call_id="old_high")])
+    events, items, turns = read_new_history_events(path, 0)
+    assert [e.tool_use_id for e in events if e.event == EVENT_TOOL_USE] == \
+        ["old_high"]
+
+    # 新会话：ordinal 从 9 重新开始（老代码的游标此时已经是 96，会把它滤掉）
+    _feed(path, [_item_row(9, _item(9), call_id="new_low")])
+    events2, _, _ = read_new_history_events(path, items, turns)
+    assert [e.tool_use_id for e in events2 if e.event == EVENT_TOOL_USE] == \
+        ["new_low"], "ordinal 低的新会话被旧游标过滤掉了"
+
+
+def test_the_two_tables_have_independent_cursors(tmp_path: Path) -> None:
+    """两表的 rowid 是两套独立序列，游标不能合成一个整数。
+
+    本机实测 `thread_items` 1..546、`thread_turns` 1..67。合成一个整数
+    会让序号小的那张表永远读不到——items 走到 546 之后 turns 的游标也变成
+    546，从此一行 turn 都进不来，「这一轮跑完了」全部消失。
+    """
+    path = _db(tmp_path)
+    _feed(path, [_item_row(10, _item(10), call_id="call_a")])
+    items, turns = read_new_history_events(path, 0)[1:]
+    assert items == 1 and turns == 0, "只插了 item，turns 游标该停在 0"
+
+    _turn(path, ordinal=500)
+    events, items2, turns2 = read_new_history_events(path, items, turns)
+    assert items2 == 1, "items 没有新行，游标不该动"
+    assert turns2 == 1, "turns 有新行，游标该走"
+    assert any(e.event == EVENT_TURN_END for e in events)
+
+
+def test_current_cursor_is_zero_when_there_is_nothing(tmp_path: Path) -> None:
+    assert current_cursor(tmp_path / "nope.sqlite") == (0, 0)
+    assert current_cursor(_db(tmp_path)) == (0, 0)
 
 
 # ── 4. 只读的两种模式 ──────────────────────────────────────────────────
@@ -514,7 +606,7 @@ def test_a_db_without_a_wal_is_opened_immutable(tmp_path: Path) -> None:
     """
     path = _db_in_wal_mode_without_a_wal_file(tmp_path)
     before = {p.name for p in tmp_path.iterdir()}
-    events, _ = read_new_history_events(path, 0)
+    events, _, _ = read_new_history_events(path, 0)
     after = {p.name for p in tmp_path.iterdir()}
     assert after == before, f"只读却新建了文件：{after - before}"
     assert events, "immutable 把整个库忽略了——那是另一条分支的坏法"
@@ -559,7 +651,7 @@ def test_a_db_with_a_wal_is_read_in_readonly_mode(tmp_path: Path) -> None:
                 _item_row(20, _item(20), call_id="call_in_wal"))
         assert path.with_name(path.name + "-wal").is_file(), (
             "没造成 WAL，用例没意义")
-        events, _ = read_new_history_events(path, 0)
+        events, _, _ = read_new_history_events(path, 0)
     finally:
         connection.close()
     ids = {e.tool_use_id for e in events if e.event == EVENT_TOOL_USE}
@@ -567,8 +659,9 @@ def test_a_db_with_a_wal_is_read_in_readonly_mode(tmp_path: Path) -> None:
 
 
 def test_a_missing_db_yields_nothing(tmp_path: Path) -> None:
-    events, cursor = read_new_history_events(tmp_path / "nope.sqlite", 0)
-    assert events == [] and cursor == 0
+    events, items, turns = read_new_history_events(
+        tmp_path / "nope.sqlite", 0)
+    assert events == [] and items == 0 and turns == 0
 
 
 def test_a_table_that_is_not_there_raises_instead_of_going_silent(
@@ -594,7 +687,7 @@ def test_a_table_that_is_not_there_raises_instead_of_going_silent(
     finally:
         connection.close()
     with pytest.raises(HistoryReadError):
-        read_new_history_events(path, 7)
+        read_new_history_events(path, 7, 7)
 
 
 # ── 5. stale_note：投影不对劲时说实话 ──────────────────────────────────
@@ -688,9 +781,13 @@ def test_the_adapter_prefers_the_projection(tmp_path: Path) -> None:
     # 这条用例会退化成「没有投影」那条。
     db_target = codex_home / "thread_history_1.sqlite"
     db_target.write_bytes(db.read_bytes())
-    _feed(db_target, [_item_row(10, _item(10), call_id="proj_call")])
 
     adapter = CodexAdapter(codex_home / "sessions")
+    # 投影行也必须在适配器构造**之后**写入，理由同下面的 rollout：
+    # 适配器构造时会把游标推到投影末尾（冷启动不重播），构造前写入的行
+    # 属于"历史"，第一轮不出来。而且万一「优先投影」这条坏了、真去读了
+    # jsonl，jsonl_call 会真的出现——「不双播」那条断言才拦得住东西。
+    _feed(db_target, [_item_row(10, _item(10), call_id="proj_call")])
     # rollout 在适配器构造**之后**落盘：万一「优先投影」这条坏了、真去读了
     # jsonl，jsonl_call 会真的出现——「不双播」那条断言才拦得住东西。
     (sessions / "rollout-a.jsonl").write_text(
@@ -770,15 +867,20 @@ def test_a_broken_projection_falls_back_and_says_so(tmp_path: Path) -> None:
 
 
 def test_the_projection_cursor_advances_across_polls(tmp_path: Path) -> None:
-    """游标跨轮推进，不会把同一批 item 读两遍。"""
+    """游标跨轮推进，不会把同一批 item 读两遍。
+
+    **先构造适配器、后插行**：适配器构造时会把游标推到投影末尾
+    （冷启动不重播，见 `test_a_cold_start_does_not_replay_history`），
+    所以构造之前就存在的行属于"历史"，第一轮本来就不该出来。
+    """
     codex_home = tmp_path / ".codex"
     sessions = codex_home / "sessions"
     sessions.mkdir(parents=True, exist_ok=True)
     db = codex_home / "thread_history_1.sqlite"
     db.write_bytes(_db(tmp_path).read_bytes())
-    _feed(db, [_item_row(10, _item(10), call_id="call_a")])
 
     adapter = CodexAdapter(sessions)
+    _feed(db, [_item_row(10, _item(10), call_id="call_a")])
     first = adapter.poll()
     assert "call_a" in {e.tool_use_id for e in first if e.event == EVENT_TOOL_USE}
     # 第二轮：同一批不该再出来
@@ -870,12 +972,13 @@ def test_one_malformed_item_json_does_not_kill_the_round(tmp_path: Path) -> None
          "{ 这不是 json", "commandExecution"),
         _item_row(30, _item(30), call_id="good_2"),
     ])
-    events, cursor = read_new_history_events(path, 0)
+    events, items, _turns = read_new_history_events(path, 0)
     ids = {e.tool_use_id for e in events if e.event == EVENT_TOOL_USE}
     assert "good_1" in ids and "good_2" in ids, "一条坏行把整轮都带走了"
     assert "bad_1" not in ids, "坏行被读出来了"
-    # 游标照样走过坏行——否则下一轮又撞它
-    assert cursor == 30, f"游标没走过坏行：{cursor}"
+    # 游标照样走过坏行——否则下一轮又撞它。游标是 rowid：
+    # 三行进库，rowid 就是 1/2/3，与 rollout_ordinal（10/20/30）无关。
+    assert items == 3, f"游标没走过坏行：{items}"
 
 
 def test_a_structurally_broken_db_raises_not_silence(tmp_path: Path) -> None:

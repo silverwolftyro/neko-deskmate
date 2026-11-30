@@ -463,10 +463,10 @@ def test_new_attribution_fields_default_to_unknown() -> None:
 def test_transcript_carries_raw_attribution_clues() -> None:
     """cwd / parentUuid / tool_use.id 都是转录里真实存在的字段，必须解析出来。"""
     record = dict(TOOL_USE_RECORD)
-    record["cwd"] = r"D:\workspace\N.E.K.O"
+    record["cwd"] = r"D:\demo\N.E.K.O"
     record["parentUuid"] = "parent-uuid-1"
     event = parse_transcript_line(json.dumps(record, ensure_ascii=False))[0]
-    assert event.working_directory == r"D:\workspace\N.E.K.O"
+    assert event.working_directory == r"D:\demo\N.E.K.O"
     assert event.parent_uuid == "parent-uuid-1"
     assert event.tool_use_id == "toolu_1"
     assert event.executor == "claude-code"
@@ -554,17 +554,17 @@ def test_attribute_mcp_delegation() -> None:
 
 
 def test_attribute_user_declared_root() -> None:
-    event = attribute(_event(working_directory=r"D:\workspace\N.E.K.O\sub"),
-                      mine_roots=[r"D:\workspace"])
+    event = attribute(_event(working_directory=r"D:\demo\N.E.K.O\sub"),
+                      mine_roots=[r"D:\demo"])
     assert event.requester == "user"
     assert event.requester_evidence == EVIDENCE_USER_DECLARED
     assert event.attribution == ATTRIBUTION_KNOWN
 
 
 def test_attribute_user_declared_is_case_insensitive_on_windows() -> None:
-    r"""Windows 路径大小写不敏感；用 normcase 比，否则 D:\Workspace 匹配不上。"""
-    event = attribute(_event(working_directory=r"d:\workspace\x"),
-                      mine_roots=[r"D:\Workspace"])
+    r"""Windows 路径大小写不敏感；用 normcase 比，否则 D:\Demo 匹配不上。"""
+    event = attribute(_event(working_directory=r"d:\demo\x"),
+                      mine_roots=[r"D:\Demo"])
     assert event.requester == "user"
 
 
@@ -584,7 +584,7 @@ def test_attribute_does_not_guess_from_process_tree_or_entrypoint() -> None:
     event = _event(working_directory=r"C:\Users\someone\AppData\Local\Temp")
     assert attribute(event, mine_roots=[]).attribution == ATTRIBUTION_UNKNOWN
     # 就算是"看起来像用户开的目录"，没声明也一样是未知
-    assert attribute(_event(working_directory=r"D:\workspace")).attribution == ATTRIBUTION_UNKNOWN
+    assert attribute(_event(working_directory=r"D:\demo")).attribution == ATTRIBUTION_UNKNOWN
 
 
 def test_delegated_server_extraction() -> None:

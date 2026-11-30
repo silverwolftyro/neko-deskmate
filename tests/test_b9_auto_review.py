@@ -47,7 +47,7 @@ from plugin.plugins.agent_deskmate.auto_review import (
 )
 
 # 本地门控/档位名/签字范围都来自 approval；审查契约来自 auto_review。
-WD = r"D:\workspace\proj"
+WD = r"D:\demo\proj"
 
 
 # ── 1. 严格 JSON + 合法组合表 ────────────────────────────────────────────

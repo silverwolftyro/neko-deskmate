@@ -39,13 +39,13 @@ from plugin.plugins.agent_deskmate.approval import (
 CODEX_PAYLOAD = {
     "session_id": "01a2123f-a3db-7f52-b912-0be4b5b916d0",
     "turn_id": "turn-abc-123",
-    "cwd": r"D:\workspace\proj",
+    "cwd": r"D:\demo\proj",
     "hook_event_name": "PermissionRequest",
     "model": "gpt-5-codex",
     "permission_mode": "default",
     "tool_name": "shell",
     "tool_input": {"command": ["rm", "-f", "D:/other/x.txt"]},
-    "transcript_path": r"C:\Users\alpha\.codex\sessions\rollout-x.jsonl",
+    "transcript_path": r"C:\Users\demo\.codex\sessions\rollout-x.jsonl",
     "agent_id": "codex",
     "agent_type": "codex",
 }
@@ -223,7 +223,7 @@ def test_a_codex_payload_lands_as_a_codex_request() -> None:
             thread.join(timeout=20)
 
         assert record.request.agent == "codex"
-        assert record.request.working_directory == r"D:\workspace\proj"
+        assert record.request.working_directory == r"D:\demo\proj"
         assert record.request.session_id == CODEX_PAYLOAD["session_id"]
         # Codex 的 tool_input.command 是**数组**，不是字符串。
         # 不认数组的后果不是"显示难看"：_primary_key 会整条跳过它，
@@ -250,7 +250,7 @@ def test_build_request_defaults_to_claude_code_without_the_field() -> None:
     """CC 那条路一个字节都没变：没有来源字段就还是 claude-code。"""
     request = build_request({"tool_name": "Bash",
                              "tool_input": {"command": "ls"},
-                             "session_id": "s1", "cwd": r"D:\workspace"})
+                             "session_id": "s1", "cwd": r"D:\demo"})
     assert request.agent == "claude-code"
 
 

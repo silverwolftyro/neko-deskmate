@@ -35,7 +35,7 @@ from plugin.plugins.agent_deskmate.agentquery import (
 )
 
 NOW = 1_000.0
-HOME = r"C:\Users\alpha"
+HOME = r"C:\Users\demo"
 
 
 def _session(agent="claude-code", session="s1", light="running", age=10.0,
@@ -398,7 +398,7 @@ def test_a_single_long_section_cannot_starve_the_others() -> None:
 # Yui 根本说不出「你在弄哪个项目」，功能废一半；但要**写明会送**，
 # 并且给一个更严的开关。
 
-HOME = r"C:\Users\alpha"
+HOME = r"C:\Users\demo"
 
 
 def _session_with_workspace(workspace, session="s1"):
@@ -411,7 +411,7 @@ def _session_with_workspace(workspace, session="s1"):
 def test_the_project_name_reaches_the_model_by_default() -> None:
     """默认给末级目录名——用户问的就是"我在弄哪个项目"。"""
     text = _run(sessions=[_session_with_workspace(
-        r"C:\Users\alpha\work\agent_deskmate")], home=HOME)
+        r"C:\Users\demo\work\agent_deskmate")], home=HOME)
     assert "agent_deskmate" in text
 
 
@@ -419,7 +419,7 @@ def test_only_the_last_level_is_sent() -> None:
     """只给最后一级。中间那几级（work / 用户名）对"哪个项目"没有信息量，
     却把盘布局一起送出去——深审点的正是这个。"""
     text = _run(sessions=[_session_with_workspace(
-        r"C:\Users\alpha\work\agent_deskmate")], home=HOME)
+        r"C:\Users\demo\work\agent_deskmate")], home=HOME)
     assert "work" not in text.replace("agent_deskmate", "")
     assert HOME not in text
 
@@ -427,7 +427,7 @@ def test_only_the_last_level_is_sent() -> None:
 def test_the_strict_mode_says_project_a_instead() -> None:
     """label 档：一个字节的真实目录名都不给。"""
     text = _run(sessions=[_session_with_workspace(
-        r"C:\Users\alpha\work\agent_deskmate")], home=HOME,
+        r"C:\Users\demo\work\agent_deskmate")], home=HOME,
         workspace_mode="label")
     assert "agent_deskmate" not in text
     assert "项目 A" in text
@@ -436,9 +436,9 @@ def test_the_strict_mode_says_project_a_instead() -> None:
 def test_the_strict_mode_keeps_one_label_per_project() -> None:
     """同一轮里同一个项目必须是同一个字母——模型要靠它归并。"""
     text = _run(sessions=[
-        _session_with_workspace(r"C:\Users\alpha\work\aaa", session="s1"),
-        _session_with_workspace(r"C:\Users\alpha\work\bbb", session="s2"),
-        _session_with_workspace(r"C:\Users\alpha\work\aaa", session="s3"),
+        _session_with_workspace(r"C:\Users\demo\work\aaa", session="s1"),
+        _session_with_workspace(r"C:\Users\demo\work\bbb", session="s2"),
+        _session_with_workspace(r"C:\Users\demo\work\aaa", session="s3"),
     ], home=HOME, workspace_mode="label")
     assert "项目 A" in text and "项目 B" in text
     assert "项目 C" not in text
@@ -513,7 +513,7 @@ def test_the_command_summary_is_scrubbed_not_dropped() -> None:
 def test_the_decided_line_matches_the_pending_lines_scrubbing() -> None:
     """两段用同一套脱敏——别出现"待决给、已决不给"这种分裂。"""
     from plugin.plugins.agent_deskmate.agentquery import _scrub
-    home = "C:\\Users\\alpha"
+    home = "C:\\Users\\demo"
     raw = 'Bash: export TOKEN=sk-abc123 && rm -rf build/'
     scrubbed = _scrub(raw, home)
     assert "sk-abc123" not in scrubbed

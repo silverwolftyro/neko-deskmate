@@ -19,7 +19,7 @@ from pathlib import Path
 
 from plugin.plugins.agent_deskmate import AgentDeskmatePlugin
 
-WD = r"D:\workspace\proj"
+WD = r"D:\demo\proj"
 
 
 class _FakeCtx:

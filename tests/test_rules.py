@@ -118,7 +118,7 @@ def test_evaluate_delete_returns_hit() -> None:
 
 def test_evaluate_delete_severity_follows_the_target_tier() -> None:
     """同一个 `rm`，目标不同严重度不同（B2 的核心变化）。"""
-    def severity_of(command: str, cwd: str | None = r"D:\workspace\proj") -> str:
+    def severity_of(command: str, cwd: str | None = r"D:\demo\proj") -> str:
         source = _source(command=command, working_directory=cwd)
         hit = evaluate_delete(command, agent="a", session="s", source=source)
         assert hit is not None
@@ -127,7 +127,7 @@ def test_evaluate_delete_severity_follows_the_target_tier() -> None:
     assert severity_of("rm -rf ~") == SEVERITY_CRITICAL                 # 家目录
     assert severity_of("rm -rf /etc") == SEVERITY_CRITICAL              # 系统目录
     assert severity_of("rm -rf D:/other/x.txt") == SEVERITY_CRITICAL    # 工作区外
-    assert severity_of("rm -rf D:/workspace/proj/src") == SEVERITY_WARN  # 工作区内
+    assert severity_of("rm -rf D:/demo/proj/src") == SEVERITY_WARN  # 工作区内
     assert severity_of("rm -rf node_modules") == SEVERITY_NOTICE        # 可重建
     assert severity_of("rm -rf build") == SEVERITY_NOTICE
     # 拿不到工作目录 → **范围未知**档（B8），不是按最坏的猜。
@@ -289,7 +289,7 @@ def test_evaluate_event_rules_for_error_only() -> None:
 def _source(**overrides) -> UnifiedEvent:
     base = dict(agent="claude-code", session="800257f3-aaaa", event="tool_use",
                 tool="Bash", command="rm -rf build/", ts="2026-11-21T00:00:00+00:00",
-                executor="claude-code", working_directory=r"D:\workspace\N.E.K.O")
+                executor="claude-code", working_directory=r"D:\demo\N.E.K.O")
     base.update(overrides)
     return UnifiedEvent(**base)
 
@@ -304,14 +304,14 @@ def test_rule_hit_defaults_to_unknown_attribution() -> None:
 
 
 def test_delete_carries_attribution_from_source() -> None:
-    source = attribute(_source(), mine_roots=[r"D:\workspace"])
+    source = attribute(_source(), mine_roots=[r"D:\demo"])
     hit = evaluate_delete("rm -rf build/", agent=source.agent, session=source.session,
                           ts=source.ts, source=source)
     assert hit.requester == "user"
     assert hit.requester_evidence == EVIDENCE_USER_DECLARED
     assert hit.attribution == ATTRIBUTION_KNOWN
     assert hit.executor == "claude-code"
-    assert hit.working_directory == r"D:\workspace\N.E.K.O"
+    assert hit.working_directory == r"D:\demo\N.E.K.O"
     assert hit.chain_id == source.session      # 今天恒等于 session
     assert hit.delegated_to is None
 
@@ -319,7 +319,7 @@ def test_delete_carries_attribution_from_source() -> None:
 def test_failure_carries_attribution_from_source() -> None:
     source = attribute(_source(event="error", tool=None, command=None,
                                source_type="proxy_request_logs", status_code=503),
-                       mine_roots=[r"D:\workspace"])
+                       mine_roots=[r"D:\demo"])
     hit = evaluate_failure(status_code=503, error_message="overloaded",
                            agent=source.agent, session=source.session,
                            ts=source.ts, source=source)
@@ -351,7 +351,7 @@ def test_attribution_never_enters_the_coalesce_key() -> None:
     """
     a = evaluate_delete("rm -rf build/", session="s1")
     b = evaluate_delete("rm -rf build/", session="s1",
-                        source=attribute(_source(), mine_roots=[r"D:\workspace"]))
+                        source=attribute(_source(), mine_roots=[r"D:\demo"]))
     assert a.coalesce_key == b.coalesce_key
 
 
@@ -366,7 +366,7 @@ def test_attribution_of_none_is_empty() -> None:
 def _mcp_event(**overrides) -> UnifiedEvent:
     base = dict(agent="claude-code", session="800257f3-aaaa", event="tool_use",
                 tool="mcp__deepseek-worker__deepseek_task", command=None, ts="t",
-                executor="claude-code", working_directory=r"D:\workspace\N.E.K.O")
+                executor="claude-code", working_directory=r"D:\demo\N.E.K.O")
     base.update(overrides)
     return UnifiedEvent(**base)
 
@@ -424,7 +424,7 @@ def test_delegation_carries_attribution() -> None:
     """MCP 事件的证据是 mcp-delegation（不是 user-declared）——
     哪怕 cwd 落在用户声明的目录里，这条事件的归因依据也是"它下派了"。
     """
-    source = attribute(_mcp_event(), mine_roots=[r"D:\workspace"])
+    source = attribute(_mcp_event(), mine_roots=[r"D:\demo"])
     hit = evaluate_delegation(source)
     assert hit.attribution == ATTRIBUTION_KNOWN
     assert hit.requester == "session:800257f3-aaaa"

@@ -27,7 +27,7 @@ from plugin.plugins.agent_deskmate.commands import (
 )
 from plugin.plugins.agent_deskmate.rules import match_delete
 
-WD = r"D:\workspace\proj"
+WD = r"D:\demo\proj"
 
 # 任务书点名的五种写法。全部是同一个动作：删掉 `x` / `~`。
 PREFIX_WRITINGS = [

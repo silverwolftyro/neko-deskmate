@@ -38,7 +38,7 @@ from plugin.plugins.agent_deskmate.commands import (
 )
 from plugin.plugins.agent_deskmate.rules import evaluate_delete
 
-WD = r"D:\workspace\proj"
+WD = r"D:\demo\proj"
 SRC = SimpleNamespace(requester="", requester_evidence="", executor="",
                       working_directory=WD, session="s", tool="Bash")
 
@@ -106,7 +106,7 @@ def test_the_real_false_positive_is_gone() -> None:
     command = (
         'python -c "\n'
         "import json,io\n"
-        "p=r'C:\\Users\\alpha\\.claude\\settings.json'\n"
+        "p=r'C:\\Users\\demo\\.claude\\settings.json'\n"
         "perm=d.get('permissions',{})\n"
         "print('allow 里带 rm 的:')\n"
         'for r in perm.get(\'allow\',[]):\n'

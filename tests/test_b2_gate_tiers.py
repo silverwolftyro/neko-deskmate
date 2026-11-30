@@ -46,7 +46,7 @@ from plugin.plugins.agent_deskmate.commands import (
 )
 from plugin.plugins.agent_deskmate.rules import l2_readonly_allowed
 
-WD = r"D:\workspace\proj"
+WD = r"D:\demo\proj"
 
 
 def _risk(command: str, cwd: str | None = WD) -> tuple[str, str, str]:
@@ -67,7 +67,7 @@ def _risk(command: str, cwd: str | None = WD) -> tuple[str, str, str]:
     # 多个目标取**最坏**的一档：一个是可恢复、一个不是 → 按不是的那个算
     ("rm -rf node_modules src", TIER_NORMAL, "warn"),
     # 普通：工作区内的其他路径
-    ("rm -rf D:/workspace/proj/src", TIER_NORMAL, "warn"),
+    ("rm -rf D:/demo/proj/src", TIER_NORMAL, "warn"),
     ("rm -rf src", TIER_NORMAL, "warn"),
     ("del x.txt", TIER_NORMAL, "warn"),
     # 极高危：工作区外 / 家目录 / 盘根 / 系统目录 / 不可解析

@@ -86,6 +86,7 @@ from ..events import (
 )
 from .codex_history import (
     HistoryReadError,
+    current_cursor,
     history_db_path,
     probe,
     read_new_history_events,
@@ -394,8 +395,13 @@ class CodexAdapter:
         #: 见过的新格式文件数（``.jsonl.zst``）。只增不减，用来让
         #: ``unreadable_note`` 报一次实话——见那边的说明。
         self._compressed_seen = 0
-        #: 投影的游标（``rollout_ordinal``）。**优先走投影**，见 poll()。
-        self._history_cursor = 0
+        #: 投影的游标，``(thread_items 的 rowid, thread_turns 的 rowid)``。
+        #: **优先走投影**，见 poll()。**两张表各一个**——它们的 rowid 是
+        #: 两套独立序列，合成一个整数会让序号小的那张表永远读不到。
+        #: 为什么不是 `rollout_ordinal`：本机实测它**按 thread 各自数**，
+        #: 全局收单个整数会让新会话被永久过滤（codex_history 模块 docstring
+        #: 「游标是 rowid」那节）。
+        self._history_cursor: tuple[int, int] = (0, 0)
         #: 投影路径。None = 这台机器上没有（那 jsonl tail 是唯一的路）。
         self._history_db = history_db_path(self.sessions_dir.parent)
         #: 投影结构性不可用（打不开 / 缺表 / 形状不对）。**构造时探一次**，
@@ -409,6 +415,14 @@ class CodexAdapter:
                 if self._logger is not None:
                     self._logger.warning(
                         "Codex 历史投影不可用，已弃用改走 rollout tail：{}", why)
+            else:
+                # **跳过已有历史**（2026-11-30 真机抓到，见
+                # `codex_history.current_cursor`）：游标从 0 开始会让每次
+                # 插件启动都把投影里全部历史当新事件重播——本机 63 个历史
+                # 会话在一轮 poll 里全部重播，用户看到几十条假警报。
+                # jsonl 那条路早就做了「启动时已存在的文件从末尾开始」
+                # （本类的 `_seen_at_startup`），投影这条路补齐同一个口径。
+                self._history_cursor = current_cursor(self._history_db)
 
     def available(self) -> bool:
         return self.sessions_dir.is_dir()
@@ -447,8 +461,8 @@ class CodexAdapter:
         if self._history_db is None or self._history_broken:
             return []
         try:
-            events, cursor = read_new_history_events(
-                self._history_db, self._history_cursor)
+            events, new_items, new_turns = read_new_history_events(
+                self._history_db, *self._history_cursor)
         except (OSError, sqlite3.Error, HistoryReadError) as exc:
             # 结构性问题：打不开 / 缺表 / 列被改名。**弃用投影改走 jsonl**
             # 并往日志说一句——不说的后果是两个源一起零事件，用户只会觉得
@@ -459,7 +473,7 @@ class CodexAdapter:
                     "Codex 历史投影读不了，已弃用改走 rollout tail（{}）：{}",
                     type(exc).__name__, exc)
             return []
-        self._history_cursor = cursor
+        self._history_cursor = (new_items, new_turns)
         return events
 
     def poll(self, max_files: int = MAX_FILES) -> list[UnifiedEvent]:

@@ -42,22 +42,31 @@ type LogItem = { ts?: number; tone?: string; text?: string }
 
 /** ``codex_hook_status`` 的返回。字段与入口契约对齐。
  *  ``state`` 只有七个取值，**按名字分支，不按数字**——
- *  后端加新取值时要显式补文案，别让它落进"未知"里假装没事。 */
+ *  后端加新取值时要显式补文案，别让它落进"未知"里假装没事。
+ *
+ *  ``trust`` 是授信状态（`trusted` / `untrusted` / `unknown`），
+ *  由 ``codex_hooksetup.trust_state`` 读 config.toml 探出来。 */
 type CodexHookStatus = {
   state?: string
   config_file?: string
   script?: string
   reason?: string
+  trust?: "trusted" | "untrusted" | "unknown"
 }
 
-/** ``codex_hook_install`` 的返回。``needs_trust`` 为真时还剩授信那一步。 */
+/**
+ * ``codex_hook_install`` 的返回。``trust`` 是**探测出来的**授信状态
+ * （`trusted` / `untrusted` / `unknown`），不是写死的猜测——
+ * 2026-11-30 之前这里用 ``needs_trust: true``，面板于是永远显示
+ * "还差一步"，用户早就按过 ``t`` 了也照样显示。
+ */
 type CodexInstallResult = {
   installed?: boolean
   config_file?: string
   backup?: string | null
   relay_file?: string
   port?: number
-  needs_trust?: boolean
+  trust?: "trusted" | "untrusted" | "unknown"
   message?: string
 }
 
@@ -236,7 +245,8 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   // 按钮按 CC 那条的规矩置灰，不摆一个假的"已装配"在脸上。
   const [codexStatus, setCodexStatus] = useState<CodexHookStatus | null>(null)
   // 授信那一步跨面板重开也要留着说：装完 hook 只是写完文件，
-  // 授信发生在 Codex TUI 里，插件既点不了也探不到。
+  // 授信那一步的提示开关。**初值不重要，装载时由探测结果写**——
+  // 见 loadCodexStatus 里那句。
   const [codexTrustPending, setCodexTrustPending] = useLocalState(
     "codex_trust_pending",
     false,
@@ -252,6 +262,12 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       const res = await props.api.call("codex_hook_status", {}, {})
       if (res && typeof res === "object") {
         setCodexStatus(res as CodexHookStatus)
+        // **装载时就把提示开关置成真实状态**：以前这个开关只在点过
+        // 「装配」之后才为真，于是「装配完关掉面板再打开」的人
+        // 再也看不到「按 t」那一步——而那一步他大概还没做。
+        setCodexTrustPending(
+          (res as CodexHookStatus).trust === "untrusted",
+        )
       }
     } catch (err) {
       setCodexStatus(null)
@@ -299,10 +315,8 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
         t("panel.action.install", { defaultValue: "装配" }) +
         " Codex hook",
       message:
-        "会写 Codex 的 ~/.codex/hooks.json（写之前先备份原来的），" +
-        "并把中继脚本放进插件数据目录。装完还差一步：打开 Codex 打 /hooks，" +
-        "按 t 授信——那是 Codex 自己的安全门，插件不能替你点，" +
-        "授不授由你定。",
+        "会写 Codex 的 ~/.codex/hooks.json（先备份原文件），" +
+        "并把中继脚本放进插件数据目录。",
       confirmLabel: t("panel.action.install", { defaultValue: "装配" }),
     })
     if (!ok) return
@@ -315,13 +329,17 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       )
       await props.api.refresh()
       await loadCodexStatus()
-      if (res && typeof res === "object" && res.needs_trust) {
+      // 授信状态由后端探测（读 config.toml 的 [hooks.state]），
+      // 这里只负责把它带到"还要不要提示"的那个开关上。
+      // **`trusted` 不置位**：已经授过信就别再拿"还差一步"烦人。
+      if (res && typeof res === "object" && res.trust === "untrusted") {
         setCodexTrustPending(true)
       }
       const msg =
         res && typeof res === "object" && "message" in res
           ? String(res.message)
-          : "已装配。还差一步：打开 Codex 打 /hooks，按 t 授信。"
+          : "已装配。还差一步：在 Codex 里打 /hooks，按 t 授信——"
+          + "那是 Codex 自己的安全门，插件不能替你点。"
       toast.success(msg)
     } catch (err: any) {
       toast.error(installErrorText(err, running))
@@ -632,16 +650,21 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
           </Text>
         ) : null}
         {/* 授信那一步必须留在屏幕上，不能只在装配成功的那枚 toast 里
-            亮一秒——它发生在 Codex 自己的界面里，插件点不到也探不到，
-            而"没授信"看起来跟"没装配"一模一样。 */}
-        {codexTrustPending && codexState !== "ready" ? (
+            亮一秒——它发生在 Codex 自己的界面里，插件点不到。
+            **判据是探测出来的 `trust`，不是 `state !== "ready"`**：
+            2026-11-30 之前写的是后者，而装配成功后 `status()` 恰好返回
+            `ready`，于是这条 Alert 在主流程里从来不曾显示过——
+            「按 t」只活在一枚会消失的 toast 里，用户转头就忘了。
+            `unknown`（读不到 config.toml）不提示：没有证据就说人家
+            没授信，那是拿猜当事实。 */}
+        {codexTrustPending && codexStatus.trust === "untrusted" ? (
           <Alert
             tone="info"
             message={t("panel.codex.needs_trust", {
               defaultValue:
-                "还差最后一步：打开 Codex，打 /hooks，按 t 授信。"
-                + "那是 Codex 自己的安全门——插件不能替你点，"
-                + "授不授是你的决定。授完之前，审批还走 Codex 原生弹窗。",
+                "还差授信：在 Codex 里打 /hooks，按 t——"
+                + "那是 Codex 自己的安全门，插件不能替你点。"
+                + "授信之后，Codex 需要审批的动作会先来问你。",
             })}
           />
         ) : null}
@@ -828,7 +851,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
             <Textarea
               value={rootsDraft}
               placeholder={t("panel.settings.roots_placeholder", {
-                defaultValue: "D:\\workspace",
+                defaultValue: "D:\\demo",
               })}
               onChange={(v: string) => setRootsDraft(v)}
             />

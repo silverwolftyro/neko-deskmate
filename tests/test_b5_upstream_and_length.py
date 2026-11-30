@@ -38,7 +38,7 @@ from plugin.plugins.agent_deskmate.rules import evaluate_delete
 LONG = "rm -rf " + " ".join(f"dir{i}" for i in range(60))
 
 
-def _hit(command: str, cwd: str = r"D:\workspace\proj"):
+def _hit(command: str, cwd: str = r"D:\demo\proj"):
     from plugin.plugins.agent_deskmate.events import UnifiedEvent
     source = UnifiedEvent(agent="claude-code", session="s1", event="tool_use",
                           tool="Bash", command=command, ts="t",

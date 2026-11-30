@@ -278,7 +278,7 @@ def test_mine_roots_empty_by_default() -> None:
     assert _mine_roots({}) == []
     assert _mine_roots({"mine": {}}) == []
     assert _mine_roots({"mine": {"roots": None}}) == []
-    assert _mine_roots({"mine": {"roots": r"D:\workspace"}}) == []   # 不是列表，忽略
+    assert _mine_roots({"mine": {"roots": r"D:\demo"}}) == []   # 不是列表，忽略
 
 
 def test_mine_roots_expands_user_and_vars(tmp_path: Path) -> None:

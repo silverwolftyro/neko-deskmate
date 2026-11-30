@@ -157,7 +157,7 @@ def _tool_line(command: str, session: str = "sess-1") -> str:
         "sessionId": session,
         "isSidechain": False,
         "timestamp": "2026-11-22T06:00:00.000Z",
-        "cwd": r"D:\workspace\proj",
+        "cwd": r"D:\demo\proj",
         "message": {
             "role": "assistant",
             "stop_reason": "tool_use",

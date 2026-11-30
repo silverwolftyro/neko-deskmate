@@ -51,7 +51,7 @@ from plugin.plugins.agent_deskmate.rules import (
     l2_readonly_allowed,
 )
 
-WD = r"D:\workspace\proj"
+WD = r"D:\demo\proj"
 OTHER = r"D:\other"
 
 
@@ -276,7 +276,7 @@ def test_the_adapter_cache_survives_across_polls(tmp_path: Path) -> None:
 COMMANDS = [
     "rm -rf node_modules",
     "rm -rf src",
-    "rm -rf D:/workspace/proj/src",
+    "rm -rf D:/demo/proj/src",
     "rm -rf D:/other/x.txt",
     "rm -rf ~",
     "rm -rf /etc",
@@ -292,7 +292,7 @@ COMMANDS = [
 COMMANDS = [
     "rm -rf node_modules",
     "rm -rf src",
-    "rm -rf D:/workspace/proj/src",
+    "rm -rf D:/demo/proj/src",
     "rm -rf D:/other/x.txt",
     "rm -rf ~",
     "rm -rf /etc",
