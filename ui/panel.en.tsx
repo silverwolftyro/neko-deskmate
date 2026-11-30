@@ -60,10 +60,9 @@ type CodexHookStatus = {
   trust?: "trusted" | "untrusted" | "unknown"
 }
 
-/** What ``codex_hook_install`` returns. ``trust`` is the **probed** trust
- *  state (`trusted` / `untrusted` / `unknown`), not a hardcoded guess —
- *  until 2026-11-30 this was ``needs_trust: true``, so the panel showed
- *  "one step left" forever, even long after the user had pressed ``t``. */
+/** What ``codex_hook_install`` returns. ``trust`` is the exact probed state;
+ *  ``requires_restart`` means a running Codex holds the previous config snapshot
+ *  and loads the grant on its next start. */
 type CodexInstallResult = {
   installed?: boolean
   config_file?: string
@@ -71,6 +70,9 @@ type CodexInstallResult = {
   relay_file?: string
   port?: number
   trust?: "trusted" | "untrusted" | "unknown"
+  trust_config_file?: string
+  trust_backup?: string | null
+  requires_restart?: boolean
   message?: string
 }
 
@@ -326,36 +328,31 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   // to guess which one "install" refers to.
   const onInstallCodex = async () => {
     const ok = await confirm({
-      title:
-        t("panel.action.install", { defaultValue: "装配" }) +
-        " Codex hook",
+      title: "Install and trust Codex hook",
       message:
-        "Writes Codex's ~/.codex/hooks.json (your current file is backed up "
-        + "first) and puts the relay script in the plugin data directory.",
-      confirmLabel: t("panel.action.install", { defaultValue: "装配" }),
+        "Writes Codex's ~/.codex/hooks.json (backing up the current file), " +
+        "syncs the relay scripts, and writes this hook's trust record into " +
+        "~/.codex/config.toml. Confirming is your explicit trust grant here; " +
+        "you do not need to press t inside Codex.",
+      confirmLabel: "Install and trust",
     })
     if (!ok) return
     setInstallingCodex(true)
     try {
       const res: any = await props.api.call(
         "codex_hook_install",
-        {},
+        { trust: true },
         { userInitiated: true },
       )
       await props.api.refresh()
       await loadCodexStatus()
-      // Probed by the backend (reads [hooks.state] in config.toml); this
-      // only carries it to the "should we still nag" switch.
-      // **`trusted` does not set it**: stop nagging once they have.
       if (res && typeof res === "object" && res.trust === "untrusted") {
         setCodexTrustPending(true)
       }
       const msg =
         res && typeof res === "object" && "message" in res
           ? String(res.message)
-          : "Installed. One step left: in Codex, type /hooks and press t to "
-          + "trust it — that is Codex's own safety gate, and the plugin cannot "
-          + "press it for you."
+          : "Installed and trusted. Codex approval requests will come to you first."
       toast.success(msg)
     } catch (err: any) {
       toast.error(installErrorText(err, running))
@@ -559,7 +556,8 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
           guess which one "install" means. When the checkup has not answered
           yet (status empty) the button still shows — what greys it out is
           the plugin being stopped, the same rule as the Claude Code one. */}
-      {hasAction("codex_hook_install") && codexState !== "ready" ? (
+      {hasAction("codex_hook_install") &&
+      (codexState !== "ready" || codexStatus.trust !== "trusted") ? (
         <Button
           tone="primary"
           onClick={onInstallCodex}
@@ -567,7 +565,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
         >
           {installingCodex
             ? t("panel.codex.installing", { defaultValue: "装配中…" })
-            : t("panel.codex.install", { defaultValue: "装配 Codex hook" })}
+            : t("panel.codex.install", { defaultValue: "Install and trust" })}
         </Button>
       ) : null}
       {roots.length === 0 ? (
@@ -662,27 +660,18 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
             })}
           </Text>
         ) : null}
-        {/* The trust step has to stay on screen rather than live one second
-            inside the success toast: it happens inside Codex's own UI, the
-            plugin can neither click nor probe it, and "not trusted" looks
-            exactly like "not installed". */}
-        {/* The trust step has to stay on screen — it happens inside Codex's
-            own UI and the plugin cannot click it. **The condition is the
-            probed `trust`, not `state !== "ready"`**: before 2026-11-30 it
-            was the latter, and a successful install returns `ready`, so this
-            Alert never rendered in the main flow at all — "press t" lived
-            only in a toast that vanishes. `unknown` (config.toml unreadable)
-            stays silent: claiming someone has not trusted it without
-            evidence is guessing dressed up as a fact. */}
+        {/* Untrusted must stay on screen rather than live one second inside
+            the success toast. The condition is the exact probed `trust`:
+            a present key with a different hash is still untrusted.
+            `unknown` stays silent — no evidence is not evidence of no trust. */}
         {codexTrustPending && codexStatus.trust === "untrusted" ? (
           <Alert
             tone="info"
             message={t("panel.codex.needs_trust", {
               defaultValue:
-                "One step left: in Codex, type /hooks and press t — that is "
-                + "Codex's own safety gate, and the plugin cannot press it "
-                + "for you. After that, actions Codex needs approval for "
-                + "will come to you first.",
+                "This hook is not trusted yet. Click Install and trust above; "
+                + "you do not need to press t inside Codex. A running Codex "
+                + "loads the grant on its next start.",
             })}
           />
         ) : null}

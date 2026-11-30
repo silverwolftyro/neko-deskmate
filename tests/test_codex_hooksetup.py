@@ -30,6 +30,9 @@ from plugin.plugins.agent_deskmate.codex_hooksetup import (
     codex_hooks_path,
     codex_relay_script,
     installed_codex_relay_path,
+    grant_trust,
+    hook_trust_hash,
+    hook_trust_key,
     read_config,
     status,
     trust_state,
@@ -256,13 +259,12 @@ def test_codex_home_defaults_to_dot_codex(tmp_path: Path,
 # `<hooks.json 路径>:<事件>:<matcher 序号>:<handler 序号>`，值带
 # `trusted_hash = "sha256:…"`。本机实测形状：
 #
-#     [hooks.state.'C:\Users\demo\.codex\hooks.json:permission_request:0:0']
-#     trusted_hash = "sha256:6dc6b00a…"
+#     [hooks.state.'C:\fixture\codex\hooks.json:permission_request:0:0']
+#     trusted_hash = "sha256:deadbeef…"
 #
-# 哈希复现不了（试了 16 种组合都不命中），所以只判"有没有为我们这个文件
-# 授过信"。**为什么值得判**：2026-11-30 之前装配入口写死
-# `needs_trust: True`，面板于是永远显示"还差一步"——用户早就按过 `t`
-# 也照样显示。狼来了的提示等于没有提示。
+# 2026-11-30：算法已从 Codex 0.162.1 源码查明并在本机记录上验中，
+# 所以这里精确比较 key + hash，不再只判"有没有为我们这个文件授过信"。
+# 这条同时钉住一键授信：用户点「装配并授信」后，插件自己写对这条记录。
 
 
 def _config(home: Path, *, body: str) -> None:
@@ -297,8 +299,8 @@ def test_trust_is_trusted_when_our_file_is_recorded(
     # 第一版按 `":"` 切第一段，只会得到 `"C"`，于是 Windows 上永远 untrusted。
     _config(home, body=(
         "[hooks.state]\n"
-        f"[hooks.state.'{hooks}:permission_request:0:0']\n"
-        'trusted_hash = "sha256:6dc6b00a"\n'))
+        f"[hooks.state.'{hook_trust_key(hooks)}']\n"
+        f'trusted_hash = "{hook_trust_hash(hooks)}"\n'))
     assert trust_state(hooks) == "trusted"
 
 
@@ -317,7 +319,7 @@ def test_trust_does_not_match_a_path_that_only_starts_the_same(
     _config(home, body=(
         "[hooks.state]\n"
         f"[hooks.state.'{hooks}.bak:permission_request:0:0']\n"
-        'trusted_hash = "sha256:6dc6b00a"\n'))
+        'trusted_hash = "sha256:deadbeef"\n'))
     assert trust_state(hooks) == "untrusted"
 
 
@@ -337,9 +339,13 @@ def test_trust_ignores_entries_for_other_files(
     assert trust_state(hooks) == "untrusted"
 
 
-def test_trust_is_case_insensitive_about_the_path(
+def test_trust_key_is_case_sensitive_like_codex(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Windows 路径大小写不敏感——`c:/…` 与 `C:/…` 是同一个文件。"""
+    """Codex 的 key 比较大小写敏感——Windows 文件系统不敏感，但它的记录敏感。
+
+    源码 ``hooks/src/lib.rs`` 明确不做大小写折叠。我们若擅自折叠，
+    用户手改过大小写的记录会被误判成已授信。
+    """
     home = tmp_path / "codex"
     monkeypatch.setenv("CODEX_HOME", str(home))
     hooks = home / "hooks.json"
@@ -350,8 +356,8 @@ def test_trust_is_case_insensitive_about_the_path(
     _config(home, body=(
         "[hooks.state]\n"
         f"[hooks.state.'{flipped}:permission_request:0:0']\n"
-        'trusted_hash = "sha256:6dc6b00a"\n'))
-    assert trust_state(hooks) == "trusted"
+        'trusted_hash = "sha256:deadbeef"\n'))
+    assert trust_state(hooks) == "untrusted"
 
 
 def test_trust_is_unknown_when_the_config_cannot_be_read(
@@ -397,3 +403,125 @@ def test_status_carries_the_probed_trust(tmp_path: Path,
                     plugin_dir=plugin_dir)
     assert result["state"] == "ready", result
     assert result["trust"] == "untrusted"
+
+
+# ── 6. 一键授信（2026-11-30） ─────────────────────────────────────────
+
+def test_hook_trust_hash_matches_a_fixed_codex_vector(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """固定合成向量：算法必须逐字复现 Codex 0.162.1 的哈希。"""
+    import os
+    if os.name != "nt":
+        pytest.skip("这条向量是 Windows commandWindows 形状")
+    home = tmp_path / "codex"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    hooks = home / "hooks.json"
+    config = {
+        "hooks": {
+            "PermissionRequest": [{
+                "matcher": "*",
+                "hooks": [{
+                    "type": "command",
+                    "command": "python3 fake",
+                    "commandWindows": 'python "C:\\fixture\\codex\\hooks\\codex_hook_relay.py" 48921 --marker neko-deskmate-approval-relay',
+                    "timeout": 600,
+                    "onFailure": "continue",
+                    "statusMessage": "fixture",
+                }],
+            }],
+        },
+    }
+    _write_config(hooks, config)
+    assert hook_trust_hash(hooks) == (
+        "sha256:f59a7159082ad9f4bf86ce81888a61145310a777cf472a87de8e2ed05272d8c0")
+    assert hook_trust_key(hooks).endswith(":permission_request:0:0")
+
+
+def test_grant_trust_appends_a_record_and_preserves_comments(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """没有记录就追加；用户别的配置与注释一个字不动。"""
+    home = tmp_path / "codex"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    hooks = home / "hooks.json"
+    _write_config(hooks, build_config(script=SCRIPT, port=PORT))
+    original = "# keep this comment\n[tui]\nwhatever = 1\n"
+    _config(home, body=original)
+    backups = tmp_path / "backups"
+
+    result = grant_trust(hooks, backup_dir=backups)
+    assert result["ok"] is True, result
+    assert result["requires_restart"] is True
+    assert Path(result["backup"]).read_text(encoding="utf-8") == original
+    written = (home / "config.toml").read_text(encoding="utf-8")
+    assert written.startswith(original)
+    assert hook_trust_key(hooks) in written
+    assert hook_trust_hash(hooks) in written
+    assert trust_state(hooks) == "trusted"
+
+
+def test_grant_trust_updates_an_existing_record_in_place(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """记录已存在但 hash 旧了 → 改那一行，不新增第二张表。"""
+    home = tmp_path / "codex"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    hooks = home / "hooks.json"
+    _write_config(hooks, build_config(script=SCRIPT, port=PORT))
+    key = hook_trust_key(hooks)
+    _config(home, body=(
+        "# before\n[hooks.state]\n"
+        f"[hooks.state.'{key}']\n"
+        'trusted_hash = "sha256:old"  # keep inline\n'
+        "[tui]\nwhatever = 1\n"))
+    result = grant_trust(hooks)
+    assert result["ok"] is True, result
+    written = (home / "config.toml").read_text(encoding="utf-8")
+    assert written.count(f"[hooks.state.'{key}']") == 1
+    assert hook_trust_hash(hooks) in written
+    assert "# keep inline" in written
+    assert "[tui]\nwhatever = 1" in written
+    assert trust_state(hooks) == "trusted"
+
+
+def test_grant_trust_is_idempotent(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "codex"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    hooks = home / "hooks.json"
+    _write_config(hooks, build_config(script=SCRIPT, port=PORT))
+    _config(home, body="[tui]\nwhatever = 1\n")
+    first = grant_trust(hooks)
+    once = (home / "config.toml").read_bytes()
+    second = grant_trust(hooks)
+    twice = (home / "config.toml").read_bytes()
+    assert first["ok"] and second["ok"]
+    assert once == twice, "第二次授信不该改文件"
+    assert trust_state(hooks) == "trusted"
+
+
+def test_grant_trust_refuses_invalid_toml(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """用户的 config.toml 已经坏了 → 拒绝写入，不能越写越坏。"""
+    home = tmp_path / "codex"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    hooks = home / "hooks.json"
+    _write_config(hooks, build_config(script=SCRIPT, port=PORT))
+    broken = "[hooks.state\n这不是 toml"
+    _config(home, body=broken)
+    result = grant_trust(hooks)
+    assert result["ok"] is False
+    assert "不是合法 TOML" in result["reason"]
+    assert (home / "config.toml").read_text(encoding="utf-8") == broken
+
+
+def test_trust_becomes_untrusted_after_the_hook_content_changes(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """授信绑内容：改一个参与哈希的字段就从 trusted 变 untrusted。"""
+    home = tmp_path / "codex"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    hooks = home / "hooks.json"
+    _write_config(hooks, build_config(script=SCRIPT, port=PORT))
+    assert grant_trust(hooks)["ok"] is True
+    assert trust_state(hooks) == "trusted"
+    config = build_config(script=SCRIPT, port=PORT + 1)
+    _write_config(hooks, config)
+    assert trust_state(hooks) == "untrusted"

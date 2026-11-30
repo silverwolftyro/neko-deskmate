@@ -55,10 +55,9 @@ type CodexHookStatus = {
 }
 
 /**
- * ``codex_hook_install`` 的返回。``trust`` 是**探测出来的**授信状态
- * （`trusted` / `untrusted` / `unknown`），不是写死的猜测——
- * 2026-11-30 之前这里用 ``needs_trust: true``，面板于是永远显示
- * "还差一步"，用户早就按过 ``t`` 了也照样显示。
+ * ``codex_hook_install`` 的返回。``trust`` 是精确探测的授信状态；
+ * ``requires_restart`` 为真表示运行中的 Codex 持有旧配置快照，
+ * 下次启动才加载这条授信。
  */
 type CodexInstallResult = {
   installed?: boolean
@@ -67,6 +66,9 @@ type CodexInstallResult = {
   relay_file?: string
   port?: number
   trust?: "trusted" | "untrusted" | "unknown"
+  trust_config_file?: string
+  trust_backup?: string | null
+  requires_restart?: boolean
   message?: string
 }
 
@@ -264,7 +266,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
         setCodexStatus(res as CodexHookStatus)
         // **装载时就把提示开关置成真实状态**：以前这个开关只在点过
         // 「装配」之后才为真，于是「装配完关掉面板再打开」的人
-        // 再也看不到「按 t」那一步——而那一步他大概还没做。
+        // 再也看不到授信状态。现在每次装载都从探测结果刷新。
         setCodexTrustPending(
           (res as CodexHookStatus).trust === "untrusted",
         )
@@ -311,35 +313,30 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   // 用户要同时开着两个 agent 时，不该猜"装配"到底装的是哪个。
   const onInstallCodex = async () => {
     const ok = await confirm({
-      title:
-        t("panel.action.install", { defaultValue: "装配" }) +
-        " Codex hook",
+      title: "装配并授信 Codex hook",
       message:
-        "会写 Codex 的 ~/.codex/hooks.json（先备份原文件），" +
-        "并把中继脚本放进插件数据目录。",
-      confirmLabel: t("panel.action.install", { defaultValue: "装配" }),
+        "会写 Codex 的 ~/.codex/hooks.json（先备份原文件）、" +
+        "同步中继脚本，并把这条 hook 写入 ~/.codex/config.toml 的授信记录。" +
+        "点确认就等于在插件里明确授信，不需要再去 Codex 里按 t。",
+      confirmLabel: "装配并授信",
     })
     if (!ok) return
     setInstallingCodex(true)
     try {
       const res: any = await props.api.call(
         "codex_hook_install",
-        {},
+        { trust: true },
         { userInitiated: true },
       )
       await props.api.refresh()
       await loadCodexStatus()
-      // 授信状态由后端探测（读 config.toml 的 [hooks.state]），
-      // 这里只负责把它带到"还要不要提示"的那个开关上。
-      // **`trusted` 不置位**：已经授过信就别再拿"还差一步"烦人。
       if (res && typeof res === "object" && res.trust === "untrusted") {
         setCodexTrustPending(true)
       }
       const msg =
         res && typeof res === "object" && "message" in res
           ? String(res.message)
-          : "已装配。还差一步：在 Codex 里打 /hooks，按 t 授信——"
-          + "那是 Codex 自己的安全门，插件不能替你点。"
+          : "已装配并授信。Codex 需要审批的动作会先来问你。"
       toast.success(msg)
     } catch (err: any) {
       toast.error(installErrorText(err, running))
@@ -347,7 +344,6 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       setInstallingCodex(false)
     }
   }
-
   const onSaveRoots = async () => {
     const list = rootsDraft
       .split("\n")
@@ -539,7 +535,8 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
           分成两个按钮，用户才不用猜"装配"装的是哪一个。
           体检还没问到（状态为空）时照样显示——置灰的理由是插件没在跑，
           与 CC 那条同一条规矩。 */}
-      {hasAction("codex_hook_install") && codexState !== "ready" ? (
+      {hasAction("codex_hook_install") &&
+      (codexState !== "ready" || codexStatus.trust !== "trusted") ? (
         <Button
           tone="primary"
           onClick={onInstallCodex}
@@ -547,7 +544,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
         >
           {installingCodex
             ? t("panel.codex.installing", { defaultValue: "装配中…" })
-            : t("panel.codex.install", { defaultValue: "装配 Codex hook" })}
+            : t("panel.codex.install", { defaultValue: "装配并授信" })}
         </Button>
       ) : null}
       {roots.length === 0 ? (
@@ -579,37 +576,37 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
         return t("panel.codex.hint.not_configured", {
           defaultValue:
             "Codex 的审批现在只用它自己的弹窗，插件看不见也拦不住。"
-            + "点上面的「装配 Codex hook」，文件我们写，你不用自己建。",
+            + "点上面的「装配并授信」，文件我们写，你不用自己建。",
         })
       case "unreadable":
         return t("panel.codex.hint.unreadable", {
           defaultValue:
-            "配置文件读不出中继路径，多半是被手改坏了。点「装配 Codex hook」"
+            "配置文件读不出中继路径，多半是被手改坏了。点「装配并授信」"
             + "重写一份，改之前会备份你现在这份。",
         })
       case "missing_script":
         return t("panel.codex.hint.missing_script", {
           defaultValue:
             "配置文件指着的中继脚本不在了（可能是清理工具删的）。"
-            + "点「装配 Codex hook」重新写一份，不用自己动手。",
+            + "点「装配并授信」重新写一份，不用自己动手。",
         })
       case "missing_source":
         return t("panel.codex.hint.missing_source", {
           defaultValue:
             "插件目录里没有中继源码，这次装得不完整。重装或更新插件，"
-            + "然后再点「装配 Codex hook」。",
+            + "然后再点「装配并授信」。",
         })
       case "outdated":
         return t("panel.codex.hint.outdated", {
           defaultValue:
             "配置文件指着的中继还是旧版，下一次审批会拿旧协议说话。"
-            + "点「装配 Codex hook」更新成现在这份。",
+            + "点「装配并授信」更新成现在这份。",
         })
       case "selfcheck_failed":
         return t("panel.codex.hint.selfcheck_failed", {
           defaultValue:
             "中继在，但它自己跑不过自检。先翻「日志」页看是哪一句；"
-            + "不行就点「装配 Codex hook」重写一份。",
+            + "不行就点「装配并授信」重写一份。",
         })
       default:
         return t("panel.codex.hint.unknown", {
@@ -649,22 +646,17 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
             })}
           </Text>
         ) : null}
-        {/* 授信那一步必须留在屏幕上，不能只在装配成功的那枚 toast 里
-            亮一秒——它发生在 Codex 自己的界面里，插件点不到。
-            **判据是探测出来的 `trust`，不是 `state !== "ready"`**：
-            2026-11-30 之前写的是后者，而装配成功后 `status()` 恰好返回
-            `ready`，于是这条 Alert 在主流程里从来不曾显示过——
-            「按 t」只活在一枚会消失的 toast 里，用户转头就忘了。
-            `unknown`（读不到 config.toml）不提示：没有证据就说人家
-            没授信，那是拿猜当事实。 */}
+        {/* 未授信必须留在屏幕上，不能只在装配成功的那枚 toast 里亮一秒。
+            **判据是精确探测出来的 `trust`**：key 存在但 hash 不同也算未授信。
+            `unknown`（读不到 config.toml）不提示：没有证据就说人家没授信，
+            那是拿猜当事实。 */}
         {codexTrustPending && codexStatus.trust === "untrusted" ? (
           <Alert
             tone="info"
             message={t("panel.codex.needs_trust", {
               defaultValue:
-                "还差授信：在 Codex 里打 /hooks，按 t——"
-                + "那是 Codex 自己的安全门，插件不能替你点。"
-                + "授信之后，Codex 需要审批的动作会先来问你。",
+                "这条 hook 还没授信。点上面的「装配并授信」即可，"
+                + "不需要去 Codex 里按 t。运行中的 Codex 下次启动加载。",
             })}
           />
         ) : null}

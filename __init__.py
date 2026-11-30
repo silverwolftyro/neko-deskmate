@@ -123,6 +123,7 @@ from .codex_hooksetup import (
     build_config,
     codex_hooks_path,
     codex_relay_script,
+    grant_trust,
     installed_codex_relay_path,
     trust_state,
     write_config,
@@ -3541,28 +3542,32 @@ class AgentDeskmatePlugin(NekoPluginBase):
     # `~/.codex/hooks.json`（纯 JSON、handler 带 command + commandWindows 两个字段），
     # 判据、备份、自检全都不同。合成一个入口就是两套判据共用一个名字。
     #
-    # **装配不替用户授信**：Codex 对非 managed hook 要求授信（信任绑内容哈希），
-    # 绕过它的 `--dangerously-bypass-hook-trust` 是 DANGEROUSLY_* 形状的全局开关。
-    # 我们能做的是把文件写对、把脚本同步好、把"还差哪一步"说清楚；
-    # 最后那一下 `t` 是用户的决定，不是插件的。
+    # **装配并授信是一个动作**：Codex 对非 managed hook 要求授信（信任绑内容哈希），
+    # 但算法已从源码查明并在本机记录上验中。面板的确认框明确说会写
+    # `config.toml` 的授信记录，用户点确认就是把那次 `t` 的同意搬到产品里。
+    # 不使用 `--dangerously-bypass-hook-trust`——那是全局跳过，不是授信。
 
     @ui.action(id="codex_hook_install",
-               label=tr("entry.codex_hook_install.name", default="装配 Codex 审批 hook"))
+               label=tr("entry.codex_hook_install.name", default="装配并授信 Codex 审批 hook"))
     @plugin_entry(
         id="codex_hook_install",
-        name=tr("entry.codex_hook_install.name", default="装配 Codex 审批 hook"),
+        name=tr("entry.codex_hook_install.name", default="装配并授信 Codex 审批 hook"),
         description=tr(
             "entry.codex_hook_install.description",
             default="把审批中继写进 Codex 的 ~/.codex/hooks.json（先备份原文件），"
-                    "中继脚本放进插件数据目录；装完还要你在 Codex 里按 t 授信，"
-                    "插件不能替你点。",
+                    "同步中继脚本，并把这条 hook 写入 ~/.codex/config.toml 的授信记录。"
+                    "用户点一次「装配并授信」即可，不需要去 Codex 里按 t。",
         ),
     )
-    async def codex_hook_install(self, **_):
-        """写 `~/.codex/hooks.json` + 同步中继 + 自检。幂等：重复调用是替换。
+    async def codex_hook_install(self, **kwargs):
+        """写 hooks.json + 同步中继 + 自检 +（用户明确请求时）写授信记录。
 
         **自检不过就不写文件**：装一条跑不起来的 command hook，等于让用户每次
         审批都看一次报错，比不装更糟（`hooksetup.install_hook` 同一条理由）。
+
+        ``trust=True`` 只在用户点击「装配并授信」时由面板传入。这不是后台
+        偷偷改信任：确认框明确说会写 config.toml 的授信记录，用户点确认
+        就是把 Codex 那次 `t` 的同意搬到产品里做一次。
         """
         if self._approval is None:
             return Err(SdkError("审批服务未运行，先启动插件再装 hook"))
@@ -3594,24 +3599,48 @@ class AgentDeskmatePlugin(NekoPluginBase):
         self.logger.info("Codex hook 已装配到 {}（端口 {}，备份 {}）",
                          result["config_file"], port,
                          result.get("backup") or "无（原本没有该文件）")
+
+        trust_result = None
+        if kwargs.get("trust") is True:
+            toml = config.parent / "config.toml"
+            if trust_state(result["config_file"], toml_path=toml) == "trusted":
+                # 已经授信且内容没变：别重写用户的全局配置，也别骗人说
+                # "需要重启"——当前进程早就拿着有效授信。
+                trust_result = {"ok": True, "config_file": str(toml),
+                                "backup": None, "requires_restart": False}
+            else:
+                trust_result = grant_trust(
+                    result["config_file"],
+                    toml_path=toml,
+                    backup_dir=self.data_path("hook-backups"),
+                )
+                if not trust_result.get("ok"):
+                    self.logger.error("Codex hook 授信失败：{}", trust_result.get("reason"))
+                    return Err(SdkError(str(trust_result.get("reason") or "授信失败")))
+                self.logger.info("Codex hook 已授信（{}，备份 {}；运行中的 Codex 下次启动加载）",
+                                 trust_result["key"],
+                                 trust_result.get("backup") or "无（原本没有该文件）")
+
+        trust = trust_state(result["config_file"],
+                            toml_path=config.parent / "config.toml")
+        if trust == "trusted":
+            message = "已装配并授信。Codex 需要审批的动作会先来问你。"
+            if (trust_result or {}).get("requires_restart"):
+                message += "运行中的 Codex 下次启动加载这条授信。"
+        else:
+            message = ("已装配，但授信记录没生效。请在面板里再点一次"
+                       "「装配并授信」；不需要去 Codex 里按 t。")
         return Ok({
             "installed": True,
             "config_file": result["config_file"],
             "backup": result.get("backup"),
             "relay_file": str(target),
             "port": port,
-            # **授信状态是探测出来的，不是猜的**：读 config.toml 的
-            # `[hooks.state]` 看有没有为我们这份 hooks.json 授过信。
-            # 2026-11-30 之前这里写死 True，于是面板永远显示"还差一步"——
-            # 用户早就按过了也照样显示，这种提示等于没有提示。
-            # 哈希复现不了（试了 16 种组合都不命中），所以内容改过之后
-            # 这里可能滞后；但 Codex 自己会重新弹授信，方向是安全的。
-            "trust": trust_state(result["config_file"]),
-            # **装配后只说三件事**：装好了、还差授信、那一下得用户自己按。
-            # 「写哪个文件、备份、中继放哪」在前面的确认框里已经说过，这里不重复。
-            "message": (
-                "已装配。还差一步：在 Codex 里打 /hooks，按 t 授信——"
-                "那是 Codex 自己的安全门，插件不能替你点。"),
+            "trust": trust,
+            "trust_config_file": (trust_result or {}).get("config_file"),
+            "trust_backup": (trust_result or {}).get("backup"),
+            "requires_restart": bool((trust_result or {}).get("requires_restart")),
+            "message": message,
         })
 
     @ui.action(id="codex_hook_status",

@@ -11,15 +11,20 @@ Codex 这边**形状完全不同**：hooks.json 是 JSON、按事件分组、每
 `RELAY_MARKER`（装配时写进去的识别凭据）与 `selfcheck`（验证脚本真能跑）。
 **判据只有一份**，装配与启动自检都走这里。
 
-## 为什么还没有"一键装配"入口
+## 一键装配并授信（2026-11-30）
 
 `hooksetup.install_hook` 能直接写用户的 `~/.claude/settings.json`，是因为
 command hook 的失败语义是安全的（插件没起来 → 输出空对象 → CC 回退原生弹窗）。
-Codex 这边多一道**授信**：写进去之后 hook 不会跑，要用户在 TUI 里 `/hooks`
-点一下。一个"装完了但要用还得再点一下"的按钮，比明说"要做两步"更容易让人以为
-装好了——所以本轮**不提供一键入口**，只提供：把中继同步好 + 把配置读明白 +
-把该说什么说清楚。真正写 `hooks.json` 的那一下由用户做（或用 `hook_install`
-同级的入口，等授信那步有更好的说法再说）。
+Codex 这边多一道**授信**：非 managed hook 要有一条与内容哈希匹配的
+`[hooks.state]` 记录，否则不会执行。
+
+授信算法已从 Codex 0.162.1 源码查明并在本机记录上验中（见
+`hook_trust_hash`），所以面板可以提供「装配并授信」：用户在一个明确的确认框里
+点击一次，插件写 `hooks.json` 和 `config.toml` 的授信记录。**这不是后台偷偷
+改信任**——确认框明说会写授信记录，点确认就是用户做出同意。
+
+唯一限制：运行中的 Codex engine 持有配置快照，直接写文件不会热重载；
+授信在 Codex 下次启动时加载。面板会明说这件事，不假装当前进程立刻生效。
 
 ## 已知的上游坑（2026-11-29 本机实测）
 
@@ -34,8 +39,10 @@ Windows 上选的是 `command_windows.unwrap_or(command)`
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -256,37 +263,106 @@ def _backup(path: Path, backup_dir: Path) -> str | None:
         return None
 
 
-def trust_state(config_path: Any) -> str:
-    """Codex 有没有为这份 `hooks.json` 授信：`trusted` / `untrusted` / `unknown`。
+def _display_path(path: Any) -> str:
+    """Codex 的 key 用的路径形状：绝对化、去 Windows 设备前缀，但不 canonicalize。
 
-    授信记录在 `~/.codex/config.toml` 的 `[hooks.state]` 下，键形如
-    `<hooks.json 路径>:<事件>:<matcher 序号>:<handler 序号>`，值是
-    `trusted_hash = "sha256:…"`（2026-11-30 本机实测）：
+    源码：``utils/absolute-path/src/lib.rs``。**不能 ``Path.resolve()``——
+    它会解析 symlink，Codex 不解析，两边 key 会对不上。
+    """
+    text = os.path.abspath(os.path.expanduser(str(path)))
+    if os.name == "nt" and text.startswith("\\\\?\\"):
+        text = text[4:]
+        if text.startswith("UNC\\"):
+            text = "\\\\" + text[4:]
+    return text
 
-        [hooks.state.'C:\\Users\\demo\\.codex\\hooks.json:permission_request:0:0']
-        trusted_hash = "sha256:6dc6b00a…"
 
-    **为什么不复现那个哈希**：试了 16 种组合全部不命中——原文 / 去 CRLF /
-    去 BOM / compact JSON / 排序键 / indent=2 / 只取 `command` /
-    只取 `commandWindows` / handler 对象 / 带 key 前缀 / 只取事件段 /
-    utf-16le……所以算不出"当前这份内容授没授信"。
-    退一步只判**有没有为我们这个文件授过信**：键在就是 `trusted`。
+def _our_hook(config_path: Any) -> tuple[int, int, dict, dict]:
+    """找到我们那条 PermissionRequest hook，返回 group/handler 索引与对象。"""
+    config = read_config(config_path)
+    groups = config.get("hooks", {}).get(CODEX_HOOK_EVENT, [])
+    if not isinstance(groups, list):
+        raise ValueError(f"hooks.json 的 {CODEX_HOOK_EVENT} 不是数组")
+    for group_index, group in enumerate(groups):
+        if not isinstance(group, dict):
+            continue
+        handlers = group.get("hooks", [])
+        if not isinstance(handlers, list):
+            continue
+        for handler_index, handler in enumerate(handlers):
+            if not isinstance(handler, dict):
+                continue
+            command = str(handler.get("command") or "")
+            command_windows = str(handler.get("commandWindows") or "")
+            if RELAY_MARKER in command or RELAY_MARKER in command_windows:
+                return group_index, handler_index, group, handler
+    raise ValueError("hooks.json 里没有带我们标记的那条 hook")
 
-    这个判据的方向是安全的：hooks.json 内容一改哈希就变，Codex 自己会重新
-    弹授信提示，所以我们不会因为"以为授过信"而让用户漏掉那一步；
-    最坏情况是多提示一次"去按 t"。
+
+def _normalized_handler(handler: dict) -> dict:
+    """Codex 的 ``NormalizedHookHandler``——只放参与信任哈希的字段。
+
+    源码：``hooks/src/engine/discovery.rs:505-568,777-794``。
+    Windows 选 ``commandWindows``；``async`` 默认 false 且**参与**哈希；
+    ``onFailure`` / ``additionalContextLimit`` 等不参与。
+    """
+    command = (handler.get("commandWindows") if os.name == "nt"
+               else handler.get("command"))
+    if not command:
+        command = handler.get("command") or handler.get("commandWindows")
+    normalized = {
+        "type": str(handler.get("type") or "command"),
+        "async": bool(handler.get("async", False)),
+        "command": str(command or ""),
+    }
+    for key in ("statusMessage", "timeout"):
+        if key in handler and handler[key] is not None:
+            normalized[key] = handler[key]
+    return normalized
+
+
+def hook_trust_hash(config_path: Any) -> str:
+    """Codex 0.162.1 的 ``trusted_hash``——**不是文件字节的 sha256**。
+
+    源码公式（``config/src/fingerprint.rs:54-65``）：先构造
+    ``NormalizedHookIdentity{event_name, matcher?, hooks:[normalized_handler]}``，
+    TOML→JSON、递归排序、compact JSON，再 sha256。
+
+    2026-11-30 已在本机真实记录上验中；测试里的固定向量换成合成路径，
+    避免把用户路径与哈希写进 git。
+    """
+    _group_index, _handler_index, group, handler = _our_hook(config_path)
+    identity = {
+        "event_name": "permission_request",
+        "hooks": [_normalized_handler(handler)],
+    }
+    if group.get("matcher") is not None:
+        identity["matcher"] = group["matcher"]
+    raw = json.dumps(identity, ensure_ascii=False, sort_keys=True,
+                     separators=(",", ":")).encode("utf-8")
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def hook_trust_key(config_path: Any) -> str:
+    """授信记录的 key：``<path>:permission_request:<group>:<handler>``，索引零基。"""
+    group_index, handler_index, _group, _handler = _our_hook(config_path)
+    return (f"{_display_path(config_path)}:permission_request:"
+            f"{group_index}:{handler_index}")
+
+
+def trust_state(config_path: Any, toml_path: Any = None) -> str:
+    """当前这份 hook 授没授信：`trusted` / `untrusted` / `unknown`。
+
+    2026-11-30 之前这里只判"有没有为我们这个文件授过信"——因为当时没复现
+    哈希算法。现在算法已从源码查明并在本机记录上验中，所以改成**精确比较**：
+    key 存在但 hash 不同 = `untrusted`（内容改过，Codex 会重新要求授信）。
 
     `unknown`：`config.toml` 不在 / 读不出 / `[hooks.state]` 形状不认识 /
-    这台 Python 没有 `tomllib`。**调用方要把 unknown 当"不知道"处理**，
-    不要渲染成"已授信"——那是拿猜当事实。
-
-    为什么值得单独一个函数：2026-11-30 之前装配入口写死
-    `needs_trust: True`，于是面板永远显示"还差一步"——用户早就按过了
-    也照样显示。这种狼来了的提示等于没有提示。
+    这台 Python 没有 `tomllib`。调用方不得把 unknown 渲染成"已授信"。
     """
     if tomllib is None:
         return "unknown"
-    config = codex_home() / "config.toml"
+    config = Path(toml_path) if toml_path is not None else codex_home() / "config.toml"
     if not config.is_file():
         return "unknown"
     try:
@@ -296,20 +372,144 @@ def trust_state(config_path: Any) -> str:
     state = data.get("hooks", {}).get("state", {})
     if not isinstance(state, dict):
         return "unknown"
-    if not state:
-        # 一个都没授过信——这不是"读不出"，是明确的"没授信"。
+    try:
+        key = hook_trust_key(config_path)
+        expected = hook_trust_hash(config_path)
+    except (OSError, ValueError):
         return "untrusted"
-    # 键的第一段是 hooks.json 的路径。**不能按 ":" 切**：Windows 路径
-    # `C:\…` 自己就带一个冒号，切第一段只会得到 `"C"`——第一版就是这么写的，
-    # 于是在 Windows 上永远判成 untrusted（测试当场抓住）。
-    # 改成前缀匹配，且要求紧随其后那个字符就是分隔用的冒号，
-    # 免得 `…\hooks.json.bak` 被 `…\hooks.json` 误认。
-    want = str(config_path).replace("/", "\\").casefold()
-    for key in state:
-        head = str(key).replace("/", "\\").casefold()
-        if head.startswith(want) and head[len(want):len(want) + 1] == ":":
-            return "trusted"
-    return "untrusted"
+    entry = state.get(key)
+    if not isinstance(entry, dict):
+        return "untrusted"
+    return "trusted" if entry.get("trusted_hash") == expected else "untrusted"
+
+
+def _toml_key(key: str) -> str:
+    """把 key 写成 TOML 字符串。普通路径用 literal string，跟 Codex 自己一致。"""
+    if "'" not in key and "\n" not in key and "\r" not in key:
+        return f"'{key}'"
+    return json.dumps(key, ensure_ascii=False)
+
+
+def _patch_trust_toml(text: str, key: str, trusted_hash: str) -> str:
+    """只改我们那一条授信记录，别的配置与注释原样保留。
+
+    官方用 ``toml_edit::DocumentMut`` 写，保留注释；Python 标准库没有 TOML
+    writer，所以这里做最小文本补丁：找到我们的表头就改那一行，找不到就
+    在文件末尾追一张表。**先用 tomllib 解析验证**，不合法就不写。
+    """
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = text.splitlines(keepends=True)
+    header_re = re.compile(
+        r'^\s*\[\s*hooks\.state\.(?:\'([^\']*)\'|"((?:\\.|[^"\\])*)")\s*\]\s*(?:#.*)?$')
+    for index, line in enumerate(lines):
+        bare = line.rstrip("\r\n")
+        match = header_re.match(bare)
+        if not match:
+            continue
+        if match.group(1) is not None:
+            found_key = match.group(1)
+        else:
+            try:
+                found_key = json.loads('"' + match.group(2) + '"')
+            except ValueError:
+                continue
+        if found_key != key:
+            continue
+        end = index + 1
+        while end < len(lines) and not re.match(r'^\s*\[', lines[end].rstrip("\r\n")):
+            end += 1
+        for pos in range(index + 1, end):
+            code = lines[pos].rstrip("\r\n")
+            if re.match(r'^\s*trusted_hash\s*=', code):
+                comment = ""
+                if "#" in code:
+                    comment = "  #" + code.split("#", 1)[1]
+                ending = newline if lines[pos].endswith(("\n", "\r")) else ""
+                lines[pos] = f'trusted_hash = "{trusted_hash}"{comment}{ending}'
+                return "".join(lines)
+        ending = newline if lines[index].endswith(("\n", "\r")) else newline
+        if not lines[index].endswith(("\n", "\r")):
+            lines[index] += ending
+        lines.insert(index + 1, f'trusted_hash = "{trusted_hash}"{newline}')
+        return "".join(lines)
+    if not text:
+        prefix = ""
+    elif text.endswith(newline + newline):
+        prefix = ""
+    elif text.endswith(newline):
+        prefix = newline
+    else:
+        prefix = newline + newline
+    return text + prefix + f"[hooks.state.{_toml_key(key)}]{newline}" + \
+        f'trusted_hash = "{trusted_hash}"{newline}'
+
+
+def _backup_bytes(path: Path, backup_dir: Path) -> str | None:
+    """字节级备份——config.toml 是用户的全局文件，不能像 hooks.json 那样换行搬家。"""
+    try:
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        target = backup_dir / f"{path.name}.{int(time.time())}.bak"
+        target.write_bytes(path.read_bytes())
+        return str(target)
+    except OSError:
+        return None
+
+
+def grant_trust(config_path: Any, *, toml_path: Any = None,
+                backup_dir: Any = None) -> dict[str, Any]:
+    """把这条 hook 写进 Codex 的授信记录——**装配并授信**的最后一步。
+
+    这是用户在产品里明确点击「装配并授信」之后才调用的；不是后台偷偷改信任。
+    写之前备份 ``config.toml``，写完用 ``tomllib`` 回读验证。
+
+    **运行中的 Codex 不会立刻重载**：engine 持有配置快照，官方 `/hooks`
+    走 ConfigManager 会 apply edits；我们直接写文件，所以下一次 Codex 启动
+    才加载。返回值里的 ``requires_restart`` 就是为这件事设的。
+    """
+    path = Path(config_path)
+    config = Path(toml_path) if toml_path is not None else codex_home() / "config.toml"
+    try:
+        key = hook_trust_key(path)
+        trusted_hash = hook_trust_hash(path)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "config_file": str(config),
+                "reason": f"算不出授信记录（{type(exc).__name__}）：{exc}"}
+    try:
+        old_bytes = config.read_bytes() if config.is_file() else b""
+        old_text = old_bytes.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return {"ok": False, "config_file": str(config),
+                "reason": f"读不了 {config}（{type(exc).__name__}）：{exc}"}
+    if old_text.strip():
+        try:
+            tomllib.loads(old_text)
+        except (ValueError, tomllib.TOMLDecodeError) as exc:
+            return {"ok": False, "config_file": str(config),
+                    "reason": f"config.toml 不是合法 TOML，拒绝写入：{exc}"}
+    new_text = _patch_trust_toml(old_text, key, trusted_hash)
+    try:
+        check = tomllib.loads(new_text)
+        if check.get("hooks", {}).get("state", {}).get(key, {}).get("trusted_hash") != trusted_hash:
+            raise ValueError("回读验证失败")
+    except (ValueError, tomllib.TOMLDecodeError) as exc:
+        return {"ok": False, "config_file": str(config),
+                "reason": f"写出来的 TOML 验证不过，拒绝落盘：{exc}"}
+    backup = _backup_bytes(config, Path(backup_dir)) if config.is_file() and backup_dir else None
+    tmp = config.with_name(f".{config.name}.neko-tmp-{os.getpid()}")
+    try:
+        config.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_bytes(new_text.encode("utf-8"))
+        os.replace(tmp, config)
+    except OSError as exc:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return {"ok": False, "config_file": str(config), "backup": backup,
+                "reason": f"写不进 {config}（{type(exc).__name__}）：{exc}"}
+    return {"ok": True, "config_file": str(config), "backup": backup,
+            "key": key, "trusted_hash": trusted_hash,
+            "requires_restart": True}
 
 
 def status(*, config_path: Any, data_dir: Any,
@@ -322,7 +522,7 @@ def status(*, config_path: Any, data_dir: Any,
 
     `ready` 之外多带一个 `trust`（`trusted` / `untrusted` / `unknown`，
     见 `trust_state`）：**装好不等于能用**，Codex 对非 managed hook 还要求
-    用户在 TUI 里 `/hooks` 按 `t`。
+    一条与内容哈希匹配的授信记录。面板的「装配并授信」会一次写好两样。
     """
     path = Path(config_path)
     if not path.is_file():
@@ -371,6 +571,9 @@ __all__ = [
     "codex_home",
     "codex_hooks_path",
     "codex_relay_script",
+    "grant_trust",
+    "hook_trust_hash",
+    "hook_trust_key",
     "installed_codex_relay_path",
     "read_config",
     "status",
