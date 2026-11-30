@@ -2390,6 +2390,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
             command=command,
             upstream=request.upstream, warning=warning,
             logger=self.logger,
+            agent=request.agent,
+            timeout_seconds=self._approval.timeout_seconds,
         )
         try:
             card = await self.ctx.create_card(

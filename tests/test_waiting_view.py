@@ -166,21 +166,15 @@ def test_every_button_id_carries_its_own_request_id() -> None:
     )
     actions = build_waiting_actions(_state(cards))
     assert set(actions) == {
-        "always_r1", "session_r1", "once_r1", "deny_r1",
-        # 2026-11-29 起每条都带「这是什么」——四个变五个，但高危那条
-        # 反而从两个变三个（见 test_a_high_risk_row_keeps_explain…）。
-        "explain_r1",
-        "always_r2", "session_r2", "once_r2", "deny_r2",
-        "explain_r2",
+        "once_r1", "deny_r1", "explain_r1",
+        "once_r2", "deny_r2", "explain_r2",
     }, sorted(actions)
 
 
 def test_button_args_point_at_the_right_request_and_scope() -> None:
     cards = _cards(approvals=[_approval("r9")], sessions=[_session()])
     actions = build_waiting_actions(_state(cards))
-    assert actions["always_r9"]["args"] == {
-        "request_id": "r9", "decision": "allow", "scope": "always"}
-    assert actions["session_r9"]["args"]["scope"] == "session"
+    # 2026-12-01：hub 不再给宽授权按钮。
     assert actions["once_r9"]["args"] == {
         "request_id": "r9", "decision": "allow", "scope": "once"}
     assert actions["deny_r9"]["args"] == {
@@ -205,12 +199,18 @@ def test_html_buttons_match_the_actions_dict() -> None:
     assert in_html == set(build_waiting_actions(_state(cards)))
 
 
-def test_the_four_button_labels_are_the_official_wording() -> None:
-    """文案照官方那张图：始终允许 / 这件事里都允许 / 只这一次 / 拒绝。"""
+def test_the_hub_button_labels_are_the_safe_subset() -> None:
+    """hub 按钮：允许这一次 / 拒绝 / 这是什么。
+
+    2026-12-01：始终允许 / 这件事里都允许撤出 hub——这里只显示前 80 字，
+    用户没看全命令，不能在这儿给宽授权。
+    """
     cards = _cards(approvals=[_approval("r1")], sessions=[_session()])
     html_text = build_waiting_html(_state(cards))
-    for label in ("始终允许", "这件事里都允许", "只这一次", "拒绝"):
+    for label in ("允许这一次", "拒绝", "这是什么"):
         assert label in html_text
+    assert "始终允许" not in html_text
+    assert "这件事里都允许" not in html_text
 
 
 # ── 3. 没有输入框（官方那个我们够不到）──────────────────────────────
@@ -418,7 +418,7 @@ def test_a_risky_request_loses_the_two_one_click_buttons(risk: str) -> None:
     assert "这件事里都允许" not in html_text
     # 解释必须在：高危时它是最该显眼的那个
     assert "这是什么" in html_text
-    assert "只这一次" in html_text and "拒绝" in html_text
+    assert "允许这一次" in html_text and "拒绝" in html_text
 
 
 @pytest.mark.parametrize("risk", ["notice", "info"])
@@ -428,7 +428,7 @@ def test_a_low_risk_request_keeps_all_four(risk: str) -> None:
     cards = _cards(approvals=[_approval("r1", risk=risk)],
                    sessions=[_session()])
     assert set(build_waiting_actions(_state(cards))) == {
-        "always_r1", "session_r1", "once_r1", "deny_r1", "explain_r1"}
+        "once_r1", "deny_r1", "explain_r1"}
 
 
 def test_html_and_actions_agree_when_buttons_are_hidden() -> None:
@@ -444,7 +444,9 @@ def test_html_and_actions_agree_when_buttons_are_hidden() -> None:
     html_text = build_waiting_html(_state(cards))
     in_html = set(re.findall(r'data-neko-action="([^"]+)"', html_text))
     assert in_html == set(build_waiting_actions(_state(cards)))
-    assert "always_r1" in in_html and "always_r2" not in in_html
+    # 2026-12-01：hub 不再给宽授权按钮，所有风险档都只有
+    # 允许这一次 / 拒绝 / 这是什么。
+    assert "always_r1" not in in_html and "always_r2" not in in_html
 
 
 def test_an_unknown_risk_defaults_to_no_one_click() -> None:
@@ -535,7 +537,9 @@ def test_no_open_actions_means_no_doing_line() -> None:
 
 def test_the_card_shows_the_workspace_not_just_a_hash() -> None:
     """目录是"这是哪个项目"的唯一答案；只有哈希时用户什么都看不出来。"""
-    card = _cards(sessions=[_session(workspace=r"D:\work\neko")])[0]
+    # 有待审批才会展开；折叠行不展示目录，避免一张卡占半屏。
+    card = _cards(approvals=[_approval("r1")],
+                  sessions=[_session(workspace=r"D:\work\neko")])[0]
     html = build_waiting_html(_state([card]))
     assert r"在目录 D:\work\neko" in html
     assert "claude-code · s1" in html          # agent 名与短 id 仍在
@@ -550,7 +554,9 @@ def test_the_card_carries_the_resume_command() -> None:
     """
     card = _cards(sessions=[_session(session="7a75d333-d30a-47cb")])[0]
     assert card.resume == "claude --resume 7a75d333-d30a-47cb"
-    assert "claude --resume 7a75d333-d30a-47cb" in build_waiting_html(
+    # 2026-12-01：resume 命令从 hub 撤掉——长 UUID 会撑爆版面，
+    # 用户要看原会话自己回 Agent 里看。数据字段保留，HTML 不再展示。
+    assert "claude --resume 7a75d333-d30a-47cb" not in build_waiting_html(
         _state([card]))
 
 

@@ -1486,7 +1486,7 @@ def test_card_html_has_only_what_the_decision_needs() -> None:
     """
     html = _card()
     # 1) 标题
-    assert "同桌猫 · 审批请求" in html
+    assert "想执行" in html
     # 2) 事实摘要行（§5.1：第一行必须是能扫读的事实，不是结论）
     assert 'class="fact"' in html
     assert "删除文件：D:/other/x.txt" in html

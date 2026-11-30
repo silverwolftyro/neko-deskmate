@@ -1432,6 +1432,41 @@ def _human_size(size: int) -> str:
     return f"{size:.1f} TiB"
 
 
+def _format_timeout(seconds: int | None) -> str:
+    """570 -> ``9:30``。只用于卡片底部的到期提示。"""
+    try:
+        value = max(0, int(seconds or 0))
+    except (TypeError, ValueError):
+        return ""
+    if not value:
+        return ""
+    return f"{value // 60}:{value % 60:02d}"
+
+
+def compact_path(path: str, *, max_chars: int = 54) -> str:
+    """长路径压成单行：保留盘符与最后一两级，中间用省略号。
+
+    审批场景不能只给 tooltip（手机/触屏看不到），所以完整路径一定在
+    ``<details>`` 里还能展开。这里只负责**显示形状**，不改原路径。
+    """
+    text = str(path or "").replace("/", "\\")
+    if len(text) <= max_chars:
+        return text
+    drive = ""
+    rest = text
+    if re.match(r"^[A-Za-z]:\\", text):
+        drive, rest = text[:3], text[3:]
+    elif text.startswith("\\\\"):
+        drive, rest = "\\\\", text[2:].lstrip("\\")
+    parts = [part for part in rest.split("\\") if part]
+    if len(parts) <= 2:
+        return text
+    candidate = f"{drive}…\\" + "\\".join(parts[-2:])
+    if len(candidate) <= max_chars:
+        return candidate
+    return f"{drive}…\\{parts[-1]}"
+
+
 def build_card_html(*, subject: str, tool_summary: str, session_id: str,
                     working_directory: str | None,
                     advice_state: str = ADVICE_STATE_FALLBACK,
@@ -1439,7 +1474,9 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
                     action_class: str = DEFAULT_ACTION_CLASS,
                     command: str = "",
                     upstream: Any = (), warning: WarningPolicy | None = None,
-                    logger: Any = None) -> str:
+                    logger: Any = None,
+                    agent: str = "",
+                    timeout_seconds: int | None = None) -> str:
     """审批卡片的 HTML。纯函数——卡片文案是验收项，必须能单测。
 
     **只放决策需要的东西**（2026-11-22 真机反馈：原来半屏是免责声明与
@@ -1476,9 +1513,10 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     # ``index.css`` / ``dark-mode.css`` 给，**不写死**；兜底色取亮色那套，
     # 变量取不到时至少还是原来那个蓝，不会退化成浏览器默认。
     #
-    # **只改视觉**：标签、class、文案、顺序、``data-neko-action``，以及
-    # ``advice_state`` 兜底 / ``high_risk`` 判据 / ``WarningPolicy`` 分支 /
-    # 辅助行截断的逻辑，全部原样，一个都没动。
+    # **2026-12-01 按 ChatGPT / Claude 两份稿合并收口**：官方视觉 +
+    # 安全边界。决定按钮收敛成允许 / 拒绝，解释降成链接；高风险置顶；
+    # 长路径中间省略 + 原生展开；多动作只报一句数量与类别。
+    # 审批动作 id、审计、超时与自动审查逻辑不变。
     #
     # 容器（官方 box）：纵向排布，行距 5px
     box_style = ("display:flex;flex-direction:column;gap:5px;margin-top:6px;"
@@ -1495,18 +1533,16 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
         "color:var(--neko-popup-accent,#2a7bc4);"
         "background:var(--neko-popup-bg,rgba(255,255,255,.9))"
     )
+    # 主按钮：允许用实心 accent；拒绝用 error 描边。解释不再是按钮。
+    btn_primary_style = (btn_style
+                         + ";background:var(--neko-popup-accent,#2a7bc4)"
+                         + ";color:var(--neko-popup-bg,#fff)")
     # 拒绝（官方 DENY：只换边框与文字色，其余照基准）。
     # CSS 里后来者胜，所以覆盖项跟在基准后面拼，与官方
     # ``Object.assign({}, BUTTON, DENY)`` 是同一个意思。
     btn_deny_style = (btn_style
                       + ";border-color:var(--neko-popup-error,#dc2626)"
                       + ";color:var(--neko-popup-error,#dc2626)")
-    # 次要按钮（官方 PLAIN）：「这是什么」用——它不执行任何操作，
-    # 不该跟「允许」一样抢眼。
-    btn_plain_style = (btn_style
-                       + ";border-color:var(--neko-popup-border-color,"
-                         "rgba(0,0,0,.18))"
-                       + ";color:var(--neko-popup-text-sub,#666)")
     # 正文行默认最多三行（官方 ``task-ask-line`` 的 line-clamp）。
     # 全文在「这是什么」里——那条路是截断之后的退路，跟官方一样。
     clamp_style = ("overflow:hidden;display:-webkit-box;"
@@ -1525,19 +1561,21 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
                  or SEVERITY_ORDER.get(risk, 0) >= SEVERITY_ORDER["critical"])
     warn_kind = (warning or WarningPolicy()).kind() if high_risk else "none"
     if warn_kind == "banner":
-        # 红字是安全件：**永不截断**（红线「高风险永远呈现」），
-        # 颜色挂宿主的 error 变量，暗色下跟着变。
-        warn_html = (f'<p class="risk" style="{flat_style};'
-                     f'color:var(--neko-popup-error,#dc2626);{whole_style}">'
-                     f"<strong>{_escape(WARNING_BANNER)}</strong></p>")
+        # 高风险是**置顶横幅**：带底色、永不折叠。用户从上往下扫，
+        # 先看到风险，再看简述，最后才到按钮。
+        warn_html = (f'<div class="risk" style="{flat_style};'
+                     'padding:7px 9px;border-radius:7px;'
+                     'background:var(--neko-popup-error-bg,rgba(220,38,38,.08));'
+                     'border:1px solid var(--neko-popup-error-border,rgba(220,38,38,.2));'
+                     'color:var(--neko-popup-error,#dc2626);'
+                     f'{whole_style}">'
+                     f"<strong>{_escape(WARNING_BANNER)}</strong></div>")
     elif warn_kind == "badge":
-        # 徽标同理：边框与文字色都换到 error 变量上
-        # （CARD_CSS 里写死的是 #c0392b，暗色下不会跟着变）。
-        warn_html = (f'<p style="{flat_style};{whole_style}">'
+        warn_html = (f'<div style="{flat_style};{whole_style}">'
                      '<span class="badge" style="'
                      'color:var(--neko-popup-error,#dc2626);'
                      'border-color:var(--neko-popup-error,#dc2626)">'
-                     f"{_escape(WARNING_BADGE)}</span></p>")
+                     f"{_escape(WARNING_BADGE)}</span></div>")
     else:
         warn_html = ""
 
@@ -1583,29 +1621,10 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     auxiliary: list[str] = []
 
     # 认得的动作逐条列 + 认不出的报数量（commands.card_action_split）。
+    # 主卡不摊原始命令，只给一句「共 N 个动作：…」；每个动作仍然被说到。
     known_actions, unknown_count = card_action_split(
         command or tool_summary, working_directory=working_directory)
-    action_html = "".join(
-        f'<p class="act" style="{flat_style};font-size:12px;{clamp_style}">'
-        f"{_escape(text)}</p>"
-        for text in known_actions)
-    if unknown_count:
-        # 单复数分开：一条的时候说「1 条命令，本插件不认识它」，
-        # 多条的时候说「N 条命令，本插件不认识它们」。
-        # 这一行是 B3 的替身——它说的就是"还有你没看到的动作"。
-        # **⚠️ 必须留着**：它是"我们看不出这条要干什么"的扫读标记，
-        # 换成纯文字句子，用户在按钮上方扫一眼时抓不到那个信号。
-        noun = "它" if unknown_count == 1 else "它们"
-        action_html += (
-            f'<p class="act" style="{flat_style};font-size:12px;{clamp_style}">'
-            f"⚠️ 要运行 {unknown_count} 条命令，本插件不认识{noun}；"
-            f"原文在「这是什么」里</p>")
-    # 一条都不认识时给一句兜底：否则主卡只剩 outcome 一行，
-    # 用户不知道这条卡在说什么。
-    if not action_html:
-        action_html = (
-            f'<p class="act" style="{flat_style};font-size:12px;{clamp_style}">'
-            "⚠️ 这条命令本插件不认识</p>")
+    all_known_actions = known_actions[:]
     # 2026-11-24 真机验收 §5.1：第一行必须是**能扫读的事实摘要**，
     # 不是「建议拒绝 / 属于高风险」。用户要决策的是「这个文件删了要不要紧」。
     # 事实行与「这是什么」里的那一句同源（都走 ``commands.fact_line``），
@@ -1621,23 +1640,37 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
                             file_facts=file_facts(command))
         fact_html = (f'<p class="fact" style="{flat_style};{clamp_style}">'
                      f"{_escape(summary)}</p>")
-        # 事实行说的就是**最危险那一段**，所以动作行的第一条与它重复
-        # （「删除目录及其全部内容：a（…）」vs「⚠️ 它要删除目录及其全部内容 a」）。
-        # 收掉第一条，**后面几条留着**——那些是 B3 的安全件，说的是
-        # "还有别的动作"。老实现只在"只有一条动作"时收，于是多段命令
-        # 卡上永远有一行是复读；真机反馈"UI 拥挤"说的正是这个。
+        # 事实行说的就是**最危险那一段**，所以动作行的第一条与它重复。
+        # 主卡改用一句「共 N 个动作：…」交代全局，不再把每条动作各占一行。
         if known_actions:
             known_actions = known_actions[1:]
-            action_html = "".join(
-                f'<p class="act" style="{flat_style};font-size:12px;'
-                f'{clamp_style}">{_escape(text)}</p>'
-                for text in known_actions)
+
+    total_actions = len(all_known_actions) + unknown_count
+    action_html = ""
+    if total_actions:
+        if not all_known_actions and unknown_count:
+            noun = "它" if unknown_count == 1 else "它们"
+            text = (f"⚠️ 要运行 {unknown_count} 条命令，本插件不认识{noun}；"
+                    "原文在「这是什么」里")
+        elif lines["known"] and total_actions <= 1 and not unknown_count:
+            # 单动作且认得：事实行已经说完了，不再复读。
+            text = ""
+        else:
+            parts = [re.sub(r"^⚠️\s*", "", item) for item in all_known_actions]
             if unknown_count:
                 noun = "它" if unknown_count == 1 else "它们"
-                action_html += (
-                    f'<p class="act" style="{flat_style};font-size:12px;'
-                    f'{clamp_style}">⚠️ 要运行 {unknown_count} 条命令，'
-                    f"本插件不认识{noun}；原文在「这是什么」里</p>")
+                parts.append(f"{unknown_count} 条命令本插件不认识{noun}")
+            text = f"⚠️ 共 {total_actions} 个动作：" + "、".join(parts)
+            if unknown_count:
+                text += "；原文在「这是什么」里"
+        if text:
+            action_html = (
+                f'<p class="act" style="{flat_style};font-size:12px;{clamp_style}">'
+                f"{_escape(text)}</p>")
+    if not action_html and not lines["known"] and not total_actions:
+        action_html = (
+            f'<p class="act" style="{flat_style};font-size:12px;{clamp_style}">'
+            "⚠️ 这条命令本插件不认识</p>")
     # 2026-11-24 真机验收 §5.4/§5.7：**允许/拒绝分别会怎样**要进正文。
     # 原来它只出现在「这是什么」里，而用户点按钮之前就该知道。
     # 这两句都已真机验证过（§5.5），可以写死。
@@ -1654,40 +1687,71 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     # 80 字以上的 Windows 路径被切一刀，用户就以为删的是别处。
     cwd_html = ""
     if working_directory:
-        cwd_html = (f'<p class="cwd" style="{flat_style};font-size:11px;'
-                    f'opacity:.85;{whole_style}">在目录 '
-                    f"{_escape(working_directory)}</p>")
+        compact = compact_path(working_directory)
+        if compact != working_directory:
+            cwd_html = (
+                f'<div class="cwd" style="{flat_style};font-size:11px;'
+                f'opacity:.85;{whole_style}">在目录 {_escape(compact)}'
+                '<details style="display:inline-block;margin-left:6px">'
+                '<summary style="cursor:pointer;'
+                'color:var(--neko-popup-accent,#2a7bc4)">看全部</summary>'
+                '<code style="display:block;margin-top:4px;padding:6px 8px;'
+                'border-radius:6px;white-space:pre-wrap;word-break:break-all;'
+                'background:var(--neko-hud-subtle-bg,rgba(0,0,0,.06));'
+                'font:11px/1.5 Consolas,Menlo,monospace">'
+                f"{_escape(working_directory)}</code></details></div>")
+        else:
+            cwd_html = (f'<div class="cwd" style="{flat_style};font-size:11px;'
+                        f'opacity:.85;{whole_style}">在目录 '
+                        f"{_escape(working_directory)}</div>")
     # 结论行**置于最上**（规格 P2）：快速扫读时眼睛先落在哪里，
     # 结论就该在那里。P3 的四行样例把结论排在最后，与 P2 的"置于最上"冲突；
     # 这里按 P2 排，因为 P2 给了理由（误读），P3 只给了内容清单。
     # 事实摘要排在结论之前（§5.1）：结论是别人的判断，事实是自己的依据。
-    # 顺序照官方 sub-item：先说人话 → 在哪个目录 → 允许/拒绝分别会怎样 →
-    # 还有别的动作吗 → 高危警示。
-    body_lines = ([line for line in (fact_html, cwd_html, outcome_html) if line]
-                  + auxiliary + ([action_html] if action_html else [])
-                  + [warn_html])
+    # 顺序：高风险横幅 → 事实简述 → 目录 → 允许/拒绝 → 多动作摘要。
+    # 高风险永远置顶且不折叠；解释与完整命令不进主卡。
+    body_lines = ([warn_html] if warn_html else []) + \
+        [line for line in (fact_html, cwd_html, outcome_html) if line] + \
+        auxiliary + ([action_html] if action_html else [])
 
     # B7 第 3 条：执行者与上游**移出主卡**，进「这是什么」。
     # 它们回答"这是我自己开的吗"，属于定位信息；原来压在卡片最下面两行，
     # 把动作行挤得看不见。（真出现"可疑来源"这类需要警示的情况时，
     # 可以按同样的预算加回来——但那需要一个新的判据，今天没有。）
+    footer_text = "规则判断 · " + ("已接模型" if advice_state == ADVICE_STATE_READY
+                                   else "未接模型")
+    timeout_text = _format_timeout(timeout_seconds)
+    if timeout_text:
+        # 到期不等于拒绝（项目红线）：只说"到期"，不说"自动拒绝"。
+        footer_text += f" | {timeout_text} 后到期"
     return (
         "<section>"
         # 官方那张卡的根节点自己带样式；``<section>`` 这里必须保持光秃秃的
         # （CARD_CSS 靠 ``section`` 选样式，测试也钉着它开头），
         # 所以容器样式放进里面这一层 div。
         f'<div style="{box_style}">'
-        "<strong>同桌猫 · 审批请求</strong>"
+        # 标题行：谁想执行 + 状态徽章。官方 task-ask 的层级。
+        + '<div style="display:flex;align-items:center;gap:6px;'
+          'flex-wrap:wrap;margin-bottom:2px">'
+        + f"<strong>同桌猫 · {_escape(agent_display(agent) if agent else 'Agent')} 想执行</strong>"
+        + '<span class="status-badge" style="font-size:10px;padding:1px 6px;'
+          'border-radius:999px;color:var(--neko-popup-accent,#2a7bc4);'
+          'background:var(--neko-popup-accent-bg,rgba(42,123,196,.1))">'
+          '待你决定</span></div>'
         + "".join(body_lines)
-        # 三个按钮进同一行（官方 choices 行）：横排，不够宽就换行
+        # 决定按钮只剩两个：允许 / 拒绝。解释降成链接样式，避免误点。
         + f'<div style="{row_style}">'
         + f'<button data-neko-action="{ACTION_APPROVE}" '
-          f'style="{btn_style}">允许</button>'
+          f'style="{btn_primary_style}">允许</button>'
         + f'<button data-neko-action="{ACTION_DENY}" '
           f'style="{btn_deny_style}">拒绝</button>'
-        + f'<button data-neko-action="{ACTION_EXPLAIN}" '
-          f'style="{btn_plain_style}">这是什么</button>'
         + "</div>"
+        + f'<button data-neko-action="{ACTION_EXPLAIN}" '
+          'style="margin:0;padding:0;border:0;background:transparent;'
+          'cursor:pointer;font:inherit;font-size:11px;'
+          'color:var(--neko-popup-accent,#2a7bc4)">这是什么</button>'
+        + f'<div style="margin-top:3px;font-size:10px;'
+          f'color:var(--neko-popup-text-sub,#666)">{_escape(footer_text)}</div>'
         + "</div>"
         + "</section>"
     )

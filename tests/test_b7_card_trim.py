@@ -211,8 +211,9 @@ def test_a_compound_command_gets_two_action_lines() -> None:
     # 于是收掉；后面的「它要丢弃所有未提交的改动」留着，那才是
     # "还有别的动作"的那个安全件。真机反馈"UI 拥挤"说的正是那行复读。
     assert html.count('class="act"') == 1
+    assert "共 2 个动作" in html
+    assert "它要删除目录及其全部内容 a" in html
     assert "它要丢弃所有未提交的改动" in html
-    assert "它要删除目录及其全部内容 a" not in html, "第一条在复读事实行"
     assert "删除目录及其全部内容：a" in html, "事实行还在"
     assert 'class="verdict"' not in html
     assert "后果：" not in html

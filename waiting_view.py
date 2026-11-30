@@ -55,7 +55,7 @@ from __future__ import annotations
 import html
 from dataclasses import dataclass
 
-from .allowrules import BUTTON_SCOPES
+from .approval import compact_path
 from .broadcast import SEVERITY_LABEL
 from .commands import COMMAND_DISPLAY_MAX
 
@@ -83,67 +83,67 @@ MAX_NOTICES = 5
 #: 再短就开始和 tick 频率本身打架了。
 WAITING_RETRY_SECONDS = 30.0
 
-#: 哪些严重度才配拿「始终允许 / 这件事里都允许」这两个**一键放行**按钮。
-#:
-#: 2026-11-28 B 条。这个面板是一键放行面，而它原来只显示前 80 字的摘要——
-#: 尾巴上的 ``&& rm -rf ~`` 看不见，用户却在一个看不见全局的界面上点了
-#: "以后别再问"。上次 #1 修的是审批卡，这个面板是同一件事换了位置复发。
-#:
-#: 门槛取 **warn 以下**：notice 才是"删的是重建得回来的东西"。
-#: warn（工作区内的其他路径 / 看不懂的命令）与更重的一律只留
-#: 「只这一次 / 拒绝」——要建规则，去审批卡那儿看全文再点。
-#:
-#: **白名单而不是黑名单**：将来加一档严重度，默认是"不配一键放行"。
-#: 反过来的话新档位会自动继承最宽的权限，而没有人会注意到该改这里。
-_ONE_CLICK_ALLOW_RISKS = frozenset({"info", "notice"})
-
 WAITING_CSS = """
-section { padding: 12px; font-size: 13px; line-height: 1.5; }
+section { padding: 12px; font-size: 13px; line-height: 1.5;
+          color: var(--neko-popup-text, #333); }
 .head { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; }
-.count { color: #888; font-size: 12px; }
-.session { border: 1px solid #e4e4e7; border-radius: 8px;
-           padding: 8px 10px; margin: 0 0 8px; }
-.session.waiting { border-color: #f0b429; }
-.session.error { border-color: #e11d48; }
-.session.done { border-color: #a1a1aa; }
-.who { font-weight: 600; margin: 0 0 2px; }
-.badge { display: inline-block; font-size: 11px; padding: 1px 6px;
-         border-radius: 999px; margin-left: 6px; vertical-align: middle; }
-.badge.run { background: #dcfce7; color: #166534; }
-.badge.wait { background: #fef3c7; color: #92400e; }
-.badge.err { background: #ffe4e6; color: #9f1239; }
-.badge.idle { background: #f4f4f5; color: #52525b; }
-.badge.done { background: #f4f4f5; color: #3f3f46; }
-.badge.risk { background: #fee2e2; color: #991b1b; }
-.doing { color: #3f3f46; font-size: 12px; margin: 0 0 2px; }
-/* resume 行：**两行截断**。2026-11-30 真机反馈"显示不了完全 / UI 拥挤"——
-   老实现把 `claude --resume <完整 UUID>` 原样印，而 HUD 只有 320px 宽，
-   一个 UUID 自己能折成三四行；底下还挂着 5 个会话，iframe 有 640px 硬顶
-   （宿主 HtmlCardBlock.tsx:135），于是整块溢出不剪。
-   官方同款做法：static/app/app-nekopower-ask.js:425-430 用
-   `webkitLineClamp:3` 只显示三行，超过的进「看全部」。
-   这里取 2 行而不是官方的 3——HUD 比官方那个面板更窄，3 行仍会挤爆。
-   `overflow-wrap:anywhere` 让长 UUID 在词中间折，不然它永不换行、
-   直接横向冲出容器。 */
-.resume { color: #71717a; font-size: 11px; margin: 4px 0 0;
-          font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-          display: -webkit-box; -webkit-box-orient: vertical;
-          -webkit-line-clamp: 2; overflow-wrap: anywhere; }
-.meta { color: #71717a; font-size: 12px; margin: 0 0 6px; }
-.ask { background: #fafafa; border-radius: 6px; padding: 6px 8px;
-       margin: 6px 0 0; }
-/* 同上的三行截断，对象是工具摘要那一行。聊天审批卡那边
-   （approval.py:1512-1514）早就这么做了，HUD 这边漏了。 */
+.count { color: var(--neko-popup-text-sub, #888); font-size: 12px; }
+.session { border: 1px solid var(--neko-popup-border-color, #e4e4e7);
+           border-radius: 9px; padding: 8px 10px; margin: 0 0 8px;
+           background: var(--neko-popup-bg, rgba(255,255,255,.9)); }
+.session.expanded { max-height: 360px; overflow: auto; }
+.session.collapsed { padding: 6px 10px; }
+.session.waiting { border-color: var(--neko-popup-accent, #2a7bc4); }
+.session.error { border-color: var(--neko-popup-error, #dc2626); }
+.session.done { border-color: var(--neko-popup-border-color, #a1a1aa); }
+.who { font-weight: 600; margin: 0 0 2px; display: flex;
+      align-items: center; gap: 6px; flex-wrap: wrap; }
+.pending { color: var(--neko-popup-text-sub, #666); font-size: 11px;
+           font-weight: 400; }
+.badge { display: inline-block; font-size: 10px; padding: 1px 6px;
+         border-radius: 999px; vertical-align: middle; }
+.badge.run { background: var(--neko-popup-success-bg, #dcfce7);
+             color: var(--neko-popup-success, #166534); }
+.badge.wait { background: var(--neko-popup-accent-bg, #fef3c7);
+              color: var(--neko-popup-accent, #92400e); }
+.badge.err { background: var(--neko-popup-error-bg, #ffe4e6);
+             color: var(--neko-popup-error, #9f1239); }
+.badge.idle { background: var(--neko-hud-subtle-bg, #f4f4f5);
+              color: var(--neko-popup-text-sub, #52525b); }
+.badge.done { background: var(--neko-hud-subtle-bg, #f4f4f5);
+              color: var(--neko-popup-text-sub, #3f3f46); }
+.badge.risk { background: var(--neko-popup-error-bg, #fee2e2);
+              color: var(--neko-popup-error, #991b1b); }
+.risk-banner { background: var(--neko-popup-error-bg, rgba(220,38,38,.08));
+               border: 1px solid var(--neko-popup-error-border, rgba(220,38,38,.2));
+               color: var(--neko-popup-error, #dc2626);
+               padding: 6px 8px; border-radius: 6px; margin: 4px 0 6px; }
+.doing { color: var(--neko-popup-text, #3f3f46); font-size: 12px; margin: 0 0 2px; }
+.meta { color: var(--neko-popup-text-sub, #71717a); font-size: 12px; margin: 0 0 6px; }
+.ask { background: var(--neko-hud-subtle-bg, rgba(0,0,0,.04));
+       border-radius: 7px; padding: 7px 8px; margin: 6px 0 0; }
 .ask p { margin: 0 0 4px; display: -webkit-box; -webkit-box-orient: vertical;
          -webkit-line-clamp: 3; overflow-wrap: anywhere; }
-.ask .dir { color: #71717a; font-size: 12px; }
+.ask .dir, .dir { color: var(--neko-popup-text-sub, #71717a); font-size: 11px; }
+.path-more { display: inline-block; margin-left: 6px; }
+.path-more summary { cursor: pointer; color: var(--neko-popup-accent, #2a7bc4); }
+.path-more code { display: block; margin-top: 4px; padding: 6px 8px;
+                  border-radius: 6px; white-space: pre-wrap; word-break: break-all;
+                  background: var(--neko-popup-bg, rgba(255,255,255,.9));
+                  font: 11px/1.5 Consolas, Menlo, monospace; }
 .row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
-.row button { font-size: 12px; padding: 4px 10px; cursor: pointer; }
-.row button.deny { color: #be123c; }
-/* 「这是什么」用中性色：它不是决定，是"先看明白再决定"。
-   高危时一键放行那两个被藏掉，剩下的按钮里最该显眼的就是它。 */
-.row button.explain { color: #3f3f46; border-color: #a1a1aa; }
-.log { color: #52525b; font-size: 12px; margin: 8px 0 0; }
+.row button { font-size: 12px; padding: 4px 10px; cursor: pointer;
+              border-radius: 6px; border: 1px solid var(--neko-popup-accent, #2a7bc4);
+              background: var(--neko-popup-bg, rgba(255,255,255,.9));
+              color: var(--neko-popup-accent, #2a7bc4); }
+.row button.once { background: var(--neko-popup-accent, #2a7bc4);
+                   color: var(--neko-popup-bg, #fff); }
+.row button.deny { border-color: var(--neko-popup-error, #dc2626);
+                   color: var(--neko-popup-error, #dc2626);
+                   background: transparent; }
+.row button.explain { border: 0; background: transparent; padding-left: 0;
+                      color: var(--neko-popup-accent, #2a7bc4); }
+.log { color: var(--neko-popup-text-sub, #52525b); font-size: 12px; margin: 8px 0 0; }
 .log ul { margin: 4px 0 0; padding-left: 18px; }
 .log li { margin: 0 0 2px; }
 """
@@ -182,47 +182,24 @@ class ApprovalRow:
     wait_age: float = 0.0
 
     @property
-    def one_click_ok(self) -> bool:
-        """这条配不配那两个一键放行按钮。见 ``_ONE_CLICK_ALLOW_RISKS``。"""
-        return self.risk in _ONE_CLICK_ALLOW_RISKS
-
-    @property
     def buttons(self) -> dict[str, dict[str, object]]:
-        """四个按钮，高危时只剩两个。**id 前缀 request_id**——
-        ``actions`` 是字典，两条审批共用 "allow_once" 会互相覆盖，
-        屏幕上只有一个能点。"""
+        """Hub 只给「允许这一次 / 拒绝 / 这是什么」。
+
+        2026-12-01：撤掉「始终允许 / 这件事里都允许」。Hub 只显示前 80 字，
+        用户没看全命令，不能在这儿给宽授权；要看全文去聊天审批卡。
+        id 前缀 request_id，避免两条审批互相覆盖。
+        """
         rid = self.request_id
-        out: dict[str, dict[str, object]] = {}
-        if self.one_click_ok:
-            out[f"always_{rid}"] = {
+        return {
+            f"once_{rid}": {
                 "entry": "approval_decide",
                 "args": {"request_id": rid, "decision": "allow",
-                         "scope": BUTTON_SCOPES["allow_always"]}}
-            out[f"session_{rid}"] = {
-                "entry": "approval_decide",
-                "args": {"request_id": rid, "decision": "allow",
-                         "scope": BUTTON_SCOPES["allow_session"]}}
-        out[f"once_{rid}"] = {
-            "entry": "approval_decide",
-            "args": {"request_id": rid, "decision": "allow",
-                     "scope": "once"}}
-        out[f"deny_{rid}"] = {"entry": "approval_decide",
-                              "args": {"request_id": rid,
-                                       "decision": "deny"}}
-        # 「这是什么」——**每条都带，不分风险档**（2026-11-29 补）。
-        #
-        # 为什么必须补：这张 HUD 卡是**一键放行面**，而它从来只有四个决定按钮。
-        # 聊天审批卡早有「这是什么」（``approval.ACTION_EXPLAIN``），这张没有——
-        # 用户看着「critical」不知道那是什么，想解释没有入口，只能在不理解
-        # 的情况下点或者拒。高危时一键放行那两个被藏掉（``_ONE_CLICK_ALLOW_RISKS``），
-        # 剩下的「只这一次 / 拒绝」同样需要解释才敢点。
-        #
-        # 入口用 ``approval_explain``：它**另发一条**说明卡而不替换原卡
-        # （2026-11-22 两轮真机反馈的结论），所以从视图上下文调也安全。
-        out[f"explain_{rid}"] = {
-            "entry": "approval_explain",
-            "args": {"request_id": rid}}
-        return out
+                         "scope": "once"}},
+            f"deny_{rid}": {"entry": "approval_decide",
+                            "args": {"request_id": rid, "decision": "deny"}},
+            f"explain_{rid}": {"entry": "approval_explain",
+                               "args": {"request_id": rid}},
+        }
 
 
 @dataclass(frozen=True)
@@ -377,8 +354,16 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
             resume=_resume_command(key[0], key[1]),
         ))
 
-    # 有待决的排前面——这个面板首先要回答"要不要现在去点"。
-    cards.sort(key=lambda c: (not c.waiting, -c.elapsed))
+    # 有待决的排前面；同一档里**风险最高的排最前**，再按等待时间。
+    # 面板一次只展开第一张，所以这个顺序就是"先让你看最该看的那张"。
+    risk_rank = {"critical": 0, "high": 1, "warn": 2, "notice": 3, "info": 4}
+
+    def card_risk(card: SessionCard) -> int:
+        if not card.approvals:
+            return 99
+        return min(risk_rank.get(row.risk, 98) for row in card.approvals)
+
+    cards.sort(key=lambda c: (not c.waiting, card_risk(c), -c.elapsed))
     return tuple(cards[:max_sessions])
 
 
@@ -497,18 +482,53 @@ def build_waiting_html(state: WaitingState) -> str:
             if state.count else "在跑的会话")
     if state.count and state.oldest_age:
         head += f" · 最久的已等 {_elapsed(state.oldest_age)}"
-    body = "".join(_session_html(card) for card in state.cards)
+    # 一次只展开第一张待审批卡（风险最高 / 最旧），其余折成一行。
+    # SDK 视图没有 JavaScript 运行时，所以不做"点开"假交互——
+    # 展开哪张由后端按风险与等待时间决定，用户看这一张就够。
+    expanded = bool(state.cards and state.cards[0].waiting)
+    body = "".join(
+        _session_html(card, expanded=(expanded and index == 0))
+        for index, card in enumerate(state.cards)
+    )
     log = _log_html(state.notices)
     return (f"<section><p class=\"head\">{html.escape(head)}</p>"
             f"{body}{log}</section>")
 
 
-def _session_html(card: SessionCard) -> str:
+def _cwd_html(path: str) -> str:
+    """目录单行 + 原生展开；长路径不再把整张卡撑开。"""
+    if not path:
+        return ""
+    compact = compact_path(path)
+    if compact == path:
+        return f'<p class="dir">在目录 {html.escape(path)}</p>'
+    return (
+        f'<p class="dir">在目录 {html.escape(compact)}'
+        '<details class="path-more"><summary>看全部</summary>'
+        f'<code>{html.escape(path)}</code></details></p>'
+    )
+
+
+def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
     label, css = _STATUS.get(card.status, _STATUS["idle"])
     who = f"{html.escape(card.agent or '未知')}"
     short = card.session[:8]
     if short:
         who += f" · {html.escape(short)}"
+
+    if not expanded:
+        # 折叠行：会话 + 状态 + 待审批数 + 一句概括。没有假“点开”按钮——
+        # SDK 视图没有 JS 运行时，展开哪张由后端按风险决定。
+        pending = f" · {len(card.approvals)} 个待审批" if card.approvals else ""
+        detail = card.doing or card.summary
+        summary = f" · {html.escape(detail)}" if detail else ""
+        return (
+            f'<div class="session collapsed {css}">'
+            f'<p class="who">{who}<span class="badge {css}">{label}</span>'
+            f'<span class="pending">{pending}</span></p>'
+            f'<p class="meta">{summary.lstrip(" ·")}</p></div>'
+        )
+
     meta = []
     if card.elapsed:
         meta.append(f"最近动静 {_elapsed(card.elapsed)}前")
@@ -516,50 +536,36 @@ def _session_html(card: SessionCard) -> str:
         meta.append(html.escape(card.summary))
     meta_html = (f'<p class="meta">{html.escape(" · ".join(meta))}</p>'
                  if meta else "")
-    # 「正在执行 Bash」单独一行：它是"谁在跑什么"里最直接的那一半，
-    # 混在 meta 里会被计数挤掉。
     doing_html = (f'<p class="doing">{html.escape(card.doing)}</p>'
                   if card.doing else "")
-    # 目录：从 ``workspace`` 取，不再是只有一串看不出是谁的哈希。
-    # **完整路径可以直接显示**：这个面板是 ``create_view`` 的 HUD 视图，
-    # 底层是 blind 投递、不走模型（0.6.25 核过：零 key 也看得见），
-    # 所以不受 `[progress].workspace_mode` 管——那条管的是**送给模型**的
-    # 查询工具摘要。用户要的正是"这是哪个项目"，给了目录才答得上。
-    where_html = (f'<p class="meta">在目录 {html.escape(card.workspace)}</p>'
-                  if card.workspace else "")
-    resume_html = (f'<p class="resume">{html.escape(card.resume)}</p>'
-                   if card.resume else "")
+    where_html = _cwd_html(card.workspace)
     asks = "".join(_ask_html(row) for row in card.approvals)
-    return (f'<div class="session {css}">'
+    high_risk = any(row.risk in ("critical", "high") for row in card.approvals)
+    risk_html = (
+        '<div class="risk-banner">⚠ 高风险：当前请求正在等你确认。</div>'
+        if high_risk else ""
+    )
+    return (f'<div class="session expanded {css}">'
             f'<p class="who">{who}'
             f'<span class="badge {css}">{label}</span></p>'
-            f"{doing_html}{meta_html}{where_html}{resume_html}{asks}</div>")
+            f"{risk_html}{doing_html}{meta_html}{where_html}{asks}</div>")
 
 
 def _ask_html(row: ApprovalRow) -> str:
     line = html.escape(row.text or "未知工具")
     badge = _risk_badge(row)
-    where = (f'<p class="dir">在目录 {html.escape(row.working_directory)}</p>'
-             if row.working_directory else "")
-    # 2026-11-30：「命令共 N 字，只显示前 80 字」这句从 HUD 撤了，
-    # 与聊天审批卡同一轮、同一个理由——它说的是**我们的显示限制**，
-    # 不是这次操作，用户原话「你那个只显示前 80 字有用吗？这里只要展示简述」。
-    # 卡那边连截断一起撤了；HUD 这边仍然截断到 80 字（``_clip``），
-    # 所以那句的"前提"还在——但用户已经明说不要它，而去看全文的路是
-    # 「这是什么」按钮，那句话指的是这条路，不是唯一的路。
-    # 撤掉之后 HUD 每条审批少一行，5 个会话时那是 5 行。
-    # 按钮按 ``row.buttons`` 出，不按四个写死：高危时一键放行那两个
-    # 不在字典里（见 ``_ONE_CLICK_ALLOW_RISKS``），HTML 也就不该有。
-    # 两边同源才不会出现"屏幕上有、点了没反应"。
+    where = _cwd_html(row.working_directory)
+    # 宽授权按钮从 hub 撤掉：这里只显示前 80 字，用户没看全命令，
+    # 不能在这儿给「始终允许 / 这件事里都允许」。要去审批卡看全文再决定。
     labels = {
-        "always": "始终允许", "session": "这件事里都允许",
-        "once": "只这一次", "deny": "拒绝", "explain": "这是什么",
+        "once": "允许这一次", "deny": "拒绝", "explain": "这是什么",
     }
     buttons = "".join(
         f'<button class="{kind}" data-neko-action="{action_id}">'
         f'{labels[kind]}</button>'
         for action_id in row.buttons
         for kind in [action_id.split("_", 1)[0]]
+        if kind in labels
     )
     return (f'<div class="ask"><p>{line}{badge}</p>{where}'
             f'<div class="row">{buttons}</div></div>')

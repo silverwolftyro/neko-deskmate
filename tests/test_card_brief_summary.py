@@ -174,8 +174,10 @@ def test_later_actions_survive_but_the_duplicated_first_one_is_dropped() -> None
     收掉它就等于把第二个动作偷偷批了。
     """
     html = _card(command="rm -rf a && git reset --hard")
-    assert "⚠️ 它要丢弃所有未提交的改动" in _visible(html)
-    assert "⚠️ 它要删除目录及其全部内容 a" not in html
+    visible = _visible(html)
+    assert "共 2 个动作" in visible
+    assert "它要删除目录及其全部内容 a" in visible
+    assert "它要丢弃所有未提交的改动" in visible
 
 
 def test_a_single_segment_command_has_no_action_line_at_all() -> None:

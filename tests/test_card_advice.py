@@ -325,7 +325,7 @@ def test_every_failure_outcome_still_produces_a_card(
 
         assert len(ctx.cards) == 1, f"{outcome_state} 档位下卡片没出来"
         html = ctx.cards[0]["html"]
-        assert "同桌猫 · 审批请求" in html
+        assert "想执行" in html
         assert 'data-neko-action="deskmate_approve"' in html
         # 失败档位不编造结论：B7 之后连「无法判断」那一行都不渲染
         assert "建议：" not in html
@@ -352,7 +352,7 @@ def test_advisor_exploding_still_produces_a_card() -> None:
         asyncio.run(plugin._create_approval_card(_pending(gateway)))  # noqa: SLF001
 
         assert len(ctx.cards) == 1
-        assert "同桌猫 · 审批请求" in ctx.cards[0]["html"]
+        assert "想执行" in ctx.cards[0]["html"]
     finally:
         gateway.stop()
 
@@ -368,7 +368,7 @@ def test_zero_key_still_produces_a_card() -> None:
 
         assert len(ctx.cards) == 1
         html = ctx.cards[0]["html"]
-        assert "同桌猫 · 审批请求" in html
+        assert "想执行" in html
         # B7：零 key 没有结论，**也没有结论行**——不是显示一句"无法判断"
         assert 'class="verdict"' not in html
         assert "建议：" not in html
@@ -411,7 +411,7 @@ def test_unknown_advice_state_never_raises(state: str) -> None:
                            session_id="s", working_directory=None,
                            advice_state=state)
     assert html.startswith("<section>")
-    assert "同桌猫 · 审批请求" in html
+    assert "想执行" in html
     # 按钮永远在——卡片的核心功能不依赖建议
     for action in ("deskmate_approve", "deskmate_deny", "deskmate_explain"):
         assert f'data-neko-action="{action}"' in html
