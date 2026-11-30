@@ -127,13 +127,21 @@ def test_long_command_gets_a_truncation_note() -> None:
     assert "这是什么" in note
 
 
-def test_card_shows_the_truncation_note() -> None:
+def test_card_no_longer_shows_the_truncation_note() -> None:
+    """2026-11-30：那句"你没看全"从主卡撤了。
+
+    撤的理由不是"它说错了"，而是它的前提没了——主卡不再摊截断的原文。
+    用户原话：「你那个只显示前 80 字有用吗？……这里只要展示简述」。
+    全文仍在「这是什么」里（``test_the_tail_is_in_the_explanation``
+    与 ``full_command`` 那条都还在），一条没丢。
+    """
     html = build_card_html(
         subject="claude-code", tool_summary="Bash: …",
         session_id="sess-1234567890", working_directory=r"D:\demo",
         command=TAIL_COMMAND, risk="notice",
     )
-    assert "尾部未显示" in html
+    assert "尾部未显示" not in html
+    assert "命令共" not in html
 
 
 def test_short_command_card_has_no_note() -> None:
@@ -146,14 +154,27 @@ def test_short_command_card_has_no_note() -> None:
     assert "尾部未显示" not in html
 
 
-def test_note_appears_before_the_buttons() -> None:
-    """提示必须在按钮之前：用户点"允许"之前就该知道自己没看全。"""
+def test_the_warning_sits_above_the_buttons() -> None:
+    """警示必须在按钮之前：用户点"允许"之前就该知道自己没看全。
+
+    2026-11-30 换了警示的那一句：「尾部未显示」撤了（主卡不再摊截断原文），
+    但**这条不变**——认不出的命令仍然要在按钮上方说一句"我没看全它"。
+    探针换成一条认不出的命令：TAIL_COMMAND 是认得的长命令，现在它走事实行，
+    没有独立的警示行可断言。
+    """
     html = build_card_html(
         subject="claude-code", tool_summary="Bash: …",
         session_id="s", working_directory=None,
         command=TAIL_COMMAND, risk="notice",
     )
-    assert html.index("尾部未显示") < html.index("允许</button>")
+    assert "尾部未显示" not in html
+
+    unknown = build_card_html(
+        subject="claude-code", tool_summary="Bash: …",
+        session_id="s", working_directory=None,
+        command="npm run build", risk="notice",
+    )
+    assert unknown.index("不认识") < unknown.index("允许</button>")
 
 
 def test_explain_card_carries_the_unseen_tail_only() -> None:

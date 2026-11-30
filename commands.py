@@ -520,6 +520,33 @@ def card_actions(command: str, *, working_directory: str | None = None,
                                            working_directory=working_directory)[:limit]]
 
 
+def card_action_split(command: str, *, working_directory: str | None = None,
+                      limit: int = MAX_CARD_ACTIONS) -> tuple[list[str], int]:
+    """主卡动作行怎么排：``(认得的那几条, 认不出的段数)``。
+
+    2026-11-30 真机反馈后加的。用户原话：「拉总结不是让你显示所有……
+    这里只要展示简述」。而老实现对认不出的命令把**截到 80 字的原文**摊在
+    主卡上，一条命令能占两三行，把真正决策要用的那行挤到看不见。
+
+    所以分两类处理：
+
+    * **认得的那部分照旧逐条列**。它的"短语"是人话（「删除目录及其全部内容
+      X」），短，而且是 B3 的安全件——「没被描述的动作等于被默认批准」。
+      认得出的时候我们本来就能说人话，没有理由收起。
+    * **认不出的那部分只报数量**。它的"短语"只能是截断的原文，摊开就是噪声。
+      但**数量必须报**：不说"还有 2 条"，用户就不知道有第二条，
+      那正是 B3 要防的那件事。原文一条不少地在「这是什么」里
+      （``full_command`` + ``all_actions``）。
+
+    认得的那几条**不因为位置靠后被 limit 切掉**：先过滤再取 limit，
+    否则最危险的两段恰好认不出时，认得的那段会被连带藏起来。
+    """
+    facts = translate_segments(command, working_directory=working_directory)
+    unknown = sum(1 for fact in facts if not fact.known)
+    known = [action_phrase(fact) for fact in facts if fact.known][:limit]
+    return known, unknown
+
+
 def all_action_phrases(command: str,
                        working_directory: str | None = None) -> list[str]:
     """**全部**动作短语，一条不省。「这是什么」用——主卡装不下的得有地方看。"""

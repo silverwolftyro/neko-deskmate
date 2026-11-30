@@ -116,14 +116,27 @@ section { padding: 12px; font-size: 13px; line-height: 1.5; }
 .badge.done { background: #f4f4f5; color: #3f3f46; }
 .badge.risk { background: #fee2e2; color: #991b1b; }
 .doing { color: #3f3f46; font-size: 12px; margin: 0 0 2px; }
+/* resume 行：**两行截断**。2026-11-30 真机反馈"显示不了完全 / UI 拥挤"——
+   老实现把 `claude --resume <完整 UUID>` 原样印，而 HUD 只有 320px 宽，
+   一个 UUID 自己能折成三四行；底下还挂着 5 个会话，iframe 有 640px 硬顶
+   （宿主 HtmlCardBlock.tsx:135），于是整块溢出不剪。
+   官方同款做法：static/app/app-nekopower-ask.js:425-430 用
+   `webkitLineClamp:3` 只显示三行，超过的进「看全部」。
+   这里取 2 行而不是官方的 3——HUD 比官方那个面板更窄，3 行仍会挤爆。
+   `overflow-wrap:anywhere` 让长 UUID 在词中间折，不然它永不换行、
+   直接横向冲出容器。 */
 .resume { color: #71717a; font-size: 11px; margin: 4px 0 0;
-          font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+          font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+          display: -webkit-box; -webkit-box-orient: vertical;
+          -webkit-line-clamp: 2; overflow-wrap: anywhere; }
 .meta { color: #71717a; font-size: 12px; margin: 0 0 6px; }
 .ask { background: #fafafa; border-radius: 6px; padding: 6px 8px;
        margin: 6px 0 0; }
-.ask p { margin: 0 0 4px; }
+/* 同上的三行截断，对象是工具摘要那一行。聊天审批卡那边
+   （approval.py:1512-1514）早就这么做了，HUD 这边漏了。 */
+.ask p { margin: 0 0 4px; display: -webkit-box; -webkit-box-orient: vertical;
+         -webkit-line-clamp: 3; overflow-wrap: anywhere; }
 .ask .dir { color: #71717a; font-size: 12px; }
-.ask .note { color: #b45309; font-size: 12px; }
 .row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .row button { font-size: 12px; padding: 4px 10px; cursor: pointer; }
 .row button.deny { color: #be123c; }
@@ -395,25 +408,18 @@ def _risk_badge(row: ApprovalRow) -> str:
     return f'<span class="badge risk">{html.escape(label)}</span>'
 
 
-def _truncation_note(row: ApprovalRow) -> str:
-    """超长命令必须明说——这个面板是**一键放行面**。
-
-    上次 #1 修的是审批卡（``commands.command_display_note``）；这个面板
-    照着做了摘要，却没做那行提示，于是 ``&& rm -rf ~`` 挂在第 200 字上，
-    用户在一个只看得见前 80 字的界面上点了「始终允许」。
-    同一件事换了位置复发，所以这条也要有。
-
-    **不直接复用 ``command_display_note``**：它那句"完整命令在『这是什么』里"
-    指的是审批卡的解释卡，这个面板上没有那个入口——**2026-11-29 起有了**。
-    每条现在都带「这是什么」按钮（``ApprovalRow.buttons``），而解释卡本来
-    就带完整命令原文（``approval.py`` 的 A 批 A1：「主卡只显示前 80 字，
-    全文在这里」）。所以现在这句话在本面板上**指的是真东西**，
-    不再是"指向一个不存在的地方比不指更糟"。
-    """
-    if row.command_length <= COMMAND_DISPLAY_MAX:
-        return ""
-    return (f"命令共 {row.command_length} 字，只显示前 "
-            f"{COMMAND_DISPLAY_MAX} 字，尾部未显示；全文在「这是什么」里")
+# 2026-11-30：``_truncation_note`` 删了。它产出那句
+# 「命令共 N 字，只显示前 80 字，尾部未显示；全文在『这是什么』里」，
+# 而用户真机反馈的原话是「你那个只显示前 80 字有用吗？这里只要展示简述」。
+# 那句话说的是**我们的显示限制**，不是这次操作；且它在本面板上每一条审批
+# 占一行，5 个会话时占 5 行——那正是「Agent hub 显示不了完全」的直接原因。
+# 它原本还兼着指路（"全文在『这是什么』里"），路由「这是什么」按钮自己承担，
+# 那条按钮每条都在（tests/test_waiting_view.py 的
+# test_a_long_command_says_so_on_the_hud 钉着）。
+#
+# **它守的那件事没有因此失守**：本面板的摘要行有 80 字上限（``_clip``），
+# 超长时有 CSS 三行截断（见 WAITING_CSS 的 .ask p），
+# 而完整原文在「这是什么」里。少的只是一句元话，不是一条信息。
 
 
 def _doing_now(state: object) -> str:
@@ -535,8 +541,13 @@ def _ask_html(row: ApprovalRow) -> str:
     badge = _risk_badge(row)
     where = (f'<p class="dir">在目录 {html.escape(row.working_directory)}</p>'
              if row.working_directory else "")
-    note = _truncation_note(row)
-    note_html = (f'<p class="note">{html.escape(note)}</p>' if note else "")
+    # 2026-11-30：「命令共 N 字，只显示前 80 字」这句从 HUD 撤了，
+    # 与聊天审批卡同一轮、同一个理由——它说的是**我们的显示限制**，
+    # 不是这次操作，用户原话「你那个只显示前 80 字有用吗？这里只要展示简述」。
+    # 卡那边连截断一起撤了；HUD 这边仍然截断到 80 字（``_clip``），
+    # 所以那句的"前提"还在——但用户已经明说不要它，而去看全文的路是
+    # 「这是什么」按钮，那句话指的是这条路，不是唯一的路。
+    # 撤掉之后 HUD 每条审批少一行，5 个会话时那是 5 行。
     # 按钮按 ``row.buttons`` 出，不按四个写死：高危时一键放行那两个
     # 不在字典里（见 ``_ONE_CLICK_ALLOW_RISKS``），HTML 也就不该有。
     # 两边同源才不会出现"屏幕上有、点了没反应"。
@@ -550,7 +561,7 @@ def _ask_html(row: ApprovalRow) -> str:
         for action_id in row.buttons
         for kind in [action_id.split("_", 1)[0]]
     )
-    return (f'<div class="ask"><p>{line}{badge}</p>{where}{note_html}'
+    return (f'<div class="ask"><p>{line}{badge}</p>{where}'
             f'<div class="row">{buttons}</div></div>')
 
 

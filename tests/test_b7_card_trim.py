@@ -97,7 +97,10 @@ def test_the_main_card_never_shows_a_conclusion(state: str) -> None:
 def test_an_unknown_command_shows_neither_consequence_nor_scope() -> None:
     """任务书 B7 测试第三条：目标解析失败 → 两行都不显示，也不显示"未知"。"""
     html = _card(command="npm run build")
-    assert "未识别的命令" in html          # 动作行照旧——那是主体
+    # 2026-11-30：原文从主卡撤了，改成一句人话 + 数量。
+    # 判据没变——认不出就是认不出，只是不再摊原文。
+    assert "不认识" in html
+    assert "npm run build" not in _visible(html), "原文又回到主卡了"
     assert "后果：" not in html
     assert "范围：" not in html
     assert "看不出" not in html
@@ -202,7 +205,15 @@ def test_a_compound_command_gets_two_action_lines() -> None:
     没被描述的动作等于被默认批准。这条在 §5.4 之后更重要了：
     结论撤了，动作行是卡片上唯一说"它到底要干什么"的地方。"""
     html = _card(command="rm -rf a && git reset --hard")
-    assert html.count('class="act"') == 2
+    # 2026-11-30：从"恰好 2 条"改成"第二条必须在、第一条不许复读"。
+    # B3 的安全属性是**每一样都要被说到**——事实行已经说了最危险那段
+    # （「删除目录及其全部内容：a」），动作行的第一条只是它的另一种说法，
+    # 于是收掉；后面的「它要丢弃所有未提交的改动」留着，那才是
+    # "还有别的动作"的那个安全件。真机反馈"UI 拥挤"说的正是那行复读。
+    assert html.count('class="act"') == 1
+    assert "它要丢弃所有未提交的改动" in html
+    assert "它要删除目录及其全部内容 a" not in html, "第一条在复读事实行"
+    assert "删除目录及其全部内容：a" in html, "事实行还在"
     assert 'class="verdict"' not in html
     assert "后果：" not in html
     assert "范围：" not in html      # 范围折进事实行了，不再单列
@@ -215,12 +226,23 @@ def test_a_compound_command_gets_two_action_lines() -> None:
     assert "echo hi" in explanation["all_actions"]
 
 
-def test_the_over_limit_note_counts_as_an_auxiliary_line() -> None:
-    """「命令共 N 字，只显示前 80 字」是安全件，必须占得到一个位置。"""
+def test_the_over_limit_note_is_gone_from_the_main_card() -> None:
+    """「命令共 N 字，只显示前 80 字」整句从主卡删掉（2026-11-30 真机反馈）。
+
+    用户原话：「你那个只显示前 80 字有用吗？……这里只要展示简述」。
+    那句话说到底是**我们的显示限制**，不是这次操作，用户一眼就划过去；
+    而它原本的安全前提（"主卡把命令截断了"）已经不存在——
+    认不出的命令现在只报数量，认得的给人话短语，都没有截断。
+
+    安全件没有因此少一个：命令条数仍然写在主卡上（见
+    ``test_an_unknown_command_says_how_many_there_are``），
+    B3 的「没被描述的动作等于被默认批准」靠的是那句数量。
+    """
     long_command = "rm -rf " + " ".join(f"dir{i}" for i in range(60))
     html = _card(command=long_command)
-    assert "命令共" in html
-    assert "只显示前 80 字" in html
+    assert "命令共" not in html
+    assert "只显示前 80 字" not in html
+    assert "尾部未显示" not in html
 
 
 def test_an_over_limit_command_shows_no_conclusion() -> None:
@@ -233,4 +255,3 @@ def test_an_over_limit_command_shows_no_conclusion() -> None:
     html = _card(command=long_command)
     assert 'class="verdict"' not in html
     assert "建议允许" not in _visible(html)
-    assert "命令共" in html          # 但"你没看全"那句在

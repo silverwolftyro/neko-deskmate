@@ -178,9 +178,13 @@ def test_agent_supplied_text_is_escaped_not_tokenized_away() -> None:
     变成 `/p scr`——那看着像"转义掉了"，其实是把证据毁了，
     转义测试从此永远验不到东西（B3 实测踩过）。
     """
+    # 2026-11-30：探针字段从 command 换成 working_directory。
+    # 主卡不再渲染命令原文（认不出的只报数量），command 当探针已经没有
+    # 可见产物；working_directory 会渲染，而且是同一类 Agent 产出字符串。
     html = build_card_html(subject="claude-code",
                            tool_summary='</p><script>alert(1)</script>',
-                           session_id="s", working_directory=None,
+                           session_id="s",
+                           working_directory='</p><script>alert(1)</script>',
                            command='</p><script>alert(1)</script>')
     assert "<script>" not in html
     assert "&lt;script&gt;" in html

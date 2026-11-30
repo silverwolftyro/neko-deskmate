@@ -355,18 +355,27 @@ LONG_SUMMARY = "Bash: " + "x" * 300 + " && rm -rf ~"
 
 
 def test_a_long_command_says_so_on_the_hud() -> None:
-    """超长命令必须在面板上明说——不说的意思是"请你在信息不全时点允许"。"""
+    """超长命令不再在面板上摊"命令共 N 字"——但看全文的路还在。
+
+    2026-11-30 改。用户原话：「你那个只显示前 80 字有用吗？
+    这里只要展示简述」。那句说的是**我们的显示限制**，不是这次操作；
+    撤掉它每条审批少一行，5 个会话时少 5 行，而那正是真机反馈
+    "Agent hub 显示不了完全"的直接原因之一。
+
+    **没有连"看全文的路"一起撤**：那句话原本还兼着指路
+    （「全文在『这是什么』里」）。路现在由按钮自己承担——
+    每条审批都带「这是什么」，解释卡给完整命令原文。
+    指路的话可以不说，路不能没有。
+    """
     cards = _cards(approvals=[_approval("r1", summary=LONG_SUMMARY,
                                         command_length=316)],
                    sessions=[_session()])
     html_text = build_waiting_html(_state(cards))
-    assert "命令共 316 字" in html_text
-    assert "尾部未显示" in html_text
-    # 2026-11-29 起这句改指向本面板上真实存在的入口。改之前写的是
-    # 「全文在审批卡里」，而本面板没有那个入口——指向不存在的地方
-    # 比不指更糟。现在每条都带「这是什么」，解释卡带完整命令原文，
-    # 所以这句话指的是真东西。
-    assert "全文在「这是什么」里" in html_text
+    assert "命令共" not in html_text
+    assert "尾部未显示" not in html_text
+    # 指路的那句没了，但「这是什么」按钮必须在——那是看全文唯一的口
+    assert 'data-neko-action="explain_r1"' in html_text
+    assert "这是什么" in html_text
 
 
 def test_a_short_command_gets_no_note() -> None:

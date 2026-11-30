@@ -1629,16 +1629,20 @@ def test_card_unknown_command_is_not_guessed() -> None:
     而空话占着最显眼的位置——那一行让给「这是什么」。
     """
     html = _card(command="npm run build")
-    assert "未识别的命令" in html
-    assert "npm run build" in html
-    assert "看不出" not in html, "认不出命令还把空话写在卡片上"
+    # 2026-11-30：原文撤出主卡，换成一句人话 + 数量。
+    # 「不猜」这条判据没变——卡上仍然没有任何关于后果的话。
+    assert "不认识" in html
+    assert "npm run build" not in _visible(html), "原文又回到主卡了"
+    assert "建议允许" not in html, "模型结论不该被写进卡片"
 
 
 def test_card_echo_of_a_delete_is_not_a_delete() -> None:
     """规格 §5.2：echo "rm -rf C:\\" 不算删除——误报会训练用户无脑点确认。"""
     html = _card(command='echo "rm -rf C:\\"')
-    assert "未识别的命令" in html
-    assert "清空整个磁盘" not in html
+    # 2026-11-30：只换了认不出时的那句措辞（原文撤出主卡）。
+    # **真正的安全属性是第二条**：echo 里的 rm -rf 不许被当成真删除。
+    assert "不认识" in html
+    assert "不可恢复" not in html
 
 
 def test_card_highlights_high_risk_in_red() -> None:
@@ -1703,12 +1707,22 @@ def test_card_actions_map_three_buttons() -> None:
 
 
 def test_card_escapes_agent_supplied_text() -> None:
-    """工具参数是 Agent 产的：拼进 HTML 前必须转义，否则是注入面。"""
+    """工具参数是 Agent 产的：拼进 HTML 前必须转义，否则是注入面。
+
+    2026-11-30 改了探针字段：主卡不再渲染命令原文（认不出的只报数量，
+    真机反馈「这里只要展示简述」），所以原来拿 ``command`` 当探针
+    验不到东西了——转义仍然在做，只是没有可见产物。
+    改用 ``working_directory``：它现在**会**被渲染（目录行，官方同款），
+    而且是同一类 Agent 产出的字符串。
+    """
     html = build_card_html(subject="claude-code",
                            tool_summary='</p><script>alert(1)</script>',
-                           session_id="s", working_directory=None)
+                           session_id="s",
+                           working_directory='</p><script>alert(1)</script>')
+    assert "<script>" not in html, "Agent 给的字符串没转义就拼进 HTML 了"
+    assert "&lt;script&gt;" in html, "转义没发生——探针字段选错了"
+    # 命令那边同样不许漏：原文不进主卡，但也不许以未转义的形式漏出去
     assert "<script>" not in html
-    assert "&lt;script&gt;" in html
 
 
 def test_result_card_says_expired_not_auto_denied() -> None:

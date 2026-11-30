@@ -99,9 +99,9 @@ from .commands import (
     TIER_EXTREME,
     TIER_UNKNOWN,
     all_action_phrases,
+    card_action_split,
     card_lines,
     command_body_unknown,
-    command_display_note,
     command_length,
     conclusion_for,
     delete_targets,
@@ -1548,12 +1548,10 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     # 只能写空话；「执行 / 上游」两行多数场景用户根本不看。
     # 用户原话：这些东西对 UI 的侵占过于厉害，去掉才能凸显主体。
     #
-    # 预算：**动作（1–2 行）+ 至多两行辅助 + 三个按钮**，超出的一律进「这是什么」。
+    # 预算：**一句人话 + 目录 + 允许/拒绝 + 至多两行辅助 + 三个按钮**，
+    # 超出的一律进「这是什么」。
     lines = card_lines(command=command or tool_summary,
                        working_directory=working_directory)
-    # 命令超过展示上限时那一行提示（A 批 A1）。它是关于"你看全了吗"的警告，
-    # 算一行辅助——安全件，优先级高于后果/范围。
-    note = command_display_note(command or tool_summary)
 
     # 2026-11-24 真机验收 §5.4：**模型的结论整行从主卡撤出**，搬进「这是什么」。
     # 理由：正文只留「删哪个文件 + 允许/拒绝分别会怎样」，而结论是别人的判断，
@@ -1564,24 +1562,50 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     # 命令超长时结论必须为空）**跟着搬到了 explain_request**——那也是渲染边界，
     # 而且是结论现在唯一的去处。闸门留在已经没人看的函数里，比没有更危险：
     # 它会让人以为还守着什么。
+    # 2026-11-30 真机反馈后整段重写。用户原话：「你那个只显示前 80 字有用吗？
+    # 拉总结不是让你显示所有……要看原始指令也不需要看这里，自己就回去他的
+    # Agent 里面看这些指令了，这里只要展示简述」。
+    #
+    # 老实现把「命令共 N 字，只显示前 80 字」和截断的原文摊在主卡上，
+    # 一条认不出的命令能占三四行，把决策要用的那行挤到看不见。
+    #
+    # **删掉的两样**：
+    # 1. 「命令共 N 字，只显示前 80 字」整句。它是安全件，但安全前提是
+    #    "主卡把命令截断了"——现在主卡不再摊原文（认不出的只报数量，
+    #    认得的给人话短语），没有截断就没有这句的必要。
+    #    它说的是我们的显示限制，不是这次操作，用户一眼就划过去。
+    # 2. 认不出的命令那几条**截断原文**。原文一条不少地在「这是什么」里
+    #    （``full_command`` + ``all_actions``），主卡只说数量。
+    #
+    # **保住的**：B3 的安全件——「没被描述的动作等于被默认批准」。
+    # 认得的动作照旧逐条列人话短语；认不出的报数量（「要运行 2 条命令，
+    # 本插件不认识它们」）。用户因此仍然知道"还有第二条"。
     auxiliary: list[str] = []
-    if note:
-        # 「你看全了吗」也是安全件：**不许截断**。它自己就是关于
-        # "上面被截了"的那句警告，把它截掉等于把唯一提醒藏起来。
-        auxiliary.append(f'<p class="src" style="{flat_style};font-size:11px;'
-                         f'color:var(--neko-popup-text-sub,#666);'
-                         f'{whole_style}">{_escape(note)}</p>')
-    auxiliary = auxiliary[:MAX_CARD_AUX_LINES]
 
-    # B3：一条命令里有多个动作时（`rm a && git reset --hard`），**每一段都要
-    # 列出来**，最危险的在前。老实现只列第一个——没被描述的动作等于被默认
-    # 批准，用户点"允许"时根本不知道还有第二个。超出的进「这是什么」。
+    # 认得的动作逐条列 + 认不出的报数量（commands.card_action_split）。
+    known_actions, unknown_count = card_action_split(
+        command or tool_summary, working_directory=working_directory)
     action_html = "".join(
         f'<p class="act" style="{flat_style};font-size:12px;{clamp_style}">'
         f"{_escape(text)}</p>"
-        for text in lines["actions"]) or \
-        (f'<p class="act" style="{flat_style};font-size:12px;{clamp_style}">'
-         f"{_escape(lines['action'])}</p>")
+        for text in known_actions)
+    if unknown_count:
+        # 单复数分开：一条的时候说「1 条命令，本插件不认识它」，
+        # 多条的时候说「N 条命令，本插件不认识它们」。
+        # 这一行是 B3 的替身——它说的就是"还有你没看到的动作"。
+        # **⚠️ 必须留着**：它是"我们看不出这条要干什么"的扫读标记，
+        # 换成纯文字句子，用户在按钮上方扫一眼时抓不到那个信号。
+        noun = "它" if unknown_count == 1 else "它们"
+        action_html += (
+            f'<p class="act" style="{flat_style};font-size:12px;{clamp_style}">'
+            f"⚠️ 要运行 {unknown_count} 条命令，本插件不认识{noun}；"
+            f"原文在「这是什么」里</p>")
+    # 一条都不认识时给一句兜底：否则主卡只剩 outcome 一行，
+    # 用户不知道这条卡在说什么。
+    if not action_html:
+        action_html = (
+            f'<p class="act" style="{flat_style};font-size:12px;{clamp_style}">'
+            "⚠️ 这条命令本插件不认识</p>")
     # 2026-11-24 真机验收 §5.1：第一行必须是**能扫读的事实摘要**，
     # 不是「建议拒绝 / 属于高风险」。用户要决策的是「这个文件删了要不要紧」。
     # 事实行与「这是什么」里的那一句同源（都走 ``commands.fact_line``），
@@ -1597,27 +1621,49 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
                             file_facts=file_facts(command))
         fact_html = (f'<p class="fact" style="{flat_style};{clamp_style}">'
                      f"{_escape(summary)}</p>")
-        # 事实行已经点名了目标，**单个动作时动作行就是重复**
-        # （「删除文件：X（…）」vs「⚠️ 它要删除文件 X」）。
-        # 多段命令不撤——那时动作行是 B3 的安全件，列的是"还有别的动作"。
-        if len(lines["actions"]) <= 1:
-            action_html = ""
-        # 范围/后果与事实行同源冗余：括号里已经写着「本会话工作目录内 ·
-        # 不可恢复」。B7 自己就说过"删除类的后果基本是同一句"——
-        # 有了这句具体的，那句通用的更没有留存价值。
-        # 只留 auxiliary[0]：要么是结论，要么是「你看全了吗」那条安全提示。
-        auxiliary = auxiliary[:1]
+        # 事实行说的就是**最危险那一段**，所以动作行的第一条与它重复
+        # （「删除目录及其全部内容：a（…）」vs「⚠️ 它要删除目录及其全部内容 a」）。
+        # 收掉第一条，**后面几条留着**——那些是 B3 的安全件，说的是
+        # "还有别的动作"。老实现只在"只有一条动作"时收，于是多段命令
+        # 卡上永远有一行是复读；真机反馈"UI 拥挤"说的正是这个。
+        if known_actions:
+            known_actions = known_actions[1:]
+            action_html = "".join(
+                f'<p class="act" style="{flat_style};font-size:12px;'
+                f'{clamp_style}">{_escape(text)}</p>'
+                for text in known_actions)
+            if unknown_count:
+                noun = "它" if unknown_count == 1 else "它们"
+                action_html += (
+                    f'<p class="act" style="{flat_style};font-size:12px;'
+                    f'{clamp_style}">⚠️ 要运行 {unknown_count} 条命令，'
+                    f"本插件不认识{noun}；原文在「这是什么」里</p>")
     # 2026-11-24 真机验收 §5.4/§5.7：**允许/拒绝分别会怎样**要进正文。
     # 原来它只出现在「这是什么」里，而用户点按钮之前就该知道。
     # 这两句都已真机验证过（§5.5），可以写死。
     outcome_html = (f'<p class="outcome" style="{flat_style};{clamp_style}">'
                     "允许 → 执行这次操作；"
                     "拒绝 → 这次调用不执行，会话继续</p>")
+    # 目录行（2026-11-30 补回，照官方 `app-nekopower-ask.js` 的
+    # `task-ask-cwd`）。官方原话理由：「同一条命令在另一个项目里做的
+    # 是另一件事，所以它要挨着被批准的东西说」——目录是决策依据。
+    # 这与 B7「把工作目录挪出主卡」是**相反的决定**，这里按用户
+    # 2026-11-30 的明示要求（"就用这个 UI 模式"）改回来。
+    # 换来的代价是净减一行：删掉的两行噪声比这一行多。
+    # **不许截断**（官方的 `cwd` 行同样 overflow-wrap:anywhere）：
+    # 80 字以上的 Windows 路径被切一刀，用户就以为删的是别处。
+    cwd_html = ""
+    if working_directory:
+        cwd_html = (f'<p class="cwd" style="{flat_style};font-size:11px;'
+                    f'opacity:.85;{whole_style}">在目录 '
+                    f"{_escape(working_directory)}</p>")
     # 结论行**置于最上**（规格 P2）：快速扫读时眼睛先落在哪里，
     # 结论就该在那里。P3 的四行样例把结论排在最后，与 P2 的"置于最上"冲突；
     # 这里按 P2 排，因为 P2 给了理由（误读），P3 只给了内容清单。
     # 事实摘要排在结论之前（§5.1）：结论是别人的判断，事实是自己的依据。
-    body_lines = ([line for line in (fact_html, outcome_html) if line]
+    # 顺序照官方 sub-item：先说人话 → 在哪个目录 → 允许/拒绝分别会怎样 →
+    # 还有别的动作吗 → 高危警示。
+    body_lines = ([line for line in (fact_html, cwd_html, outcome_html) if line]
                   + auxiliary + ([action_html] if action_html else [])
                   + [warn_html])
 

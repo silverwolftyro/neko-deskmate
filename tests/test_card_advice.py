@@ -234,6 +234,10 @@ def test_successful_advice_survives_the_whole_card_path() -> None:
         assert pending.advice["conclusion"] == CONCLUSION_ALLOW
         # 主卡上不再有结论行（§5.4：正文只留「删哪个文件 + 允许/拒绝会怎样」）
         assert 'class="verdict"' not in html
+        # 认不出命令时那个扫读标记仍在（2026-11-30：原文收进了
+        # 「这是什么」，但「我们看不出这条要干什么」的 ⚠️ 不能丢）
+        assert "⚠️" in html
+        assert "不认识" in html
         # 解释卡上必须有——信息不丢，搬个地方而已
         explanation = explain_request(
             tool_name="Bash", tool_summary="Bash: ls", working_directory=None,
@@ -715,7 +719,16 @@ def _pending_with_command(gateway: ApprovalGateway, command: str,
 
 
 def test_card_warns_when_the_command_is_longer_than_it_shows() -> None:
-    """超长命令 → 卡片必须说「尾部未显示」，并指去向哪里看全文。"""
+    """超长命令不再印"命令共 N 字，只显示前 80 字"（2026-11-30 真机反馈）。
+
+    用户原话：「你那个只显示前 80 字有用吗？……这里只要展示简述」。
+    那句话的安全前提是"主卡把命令截断了"；现在认不出的只报数量、
+    认得的给人话短语，都没有截断，于是它成了纯噪声。
+
+    它原本守的另一半——**超长命令不许出现"建议允许"**——没有撤，
+    搬到 ``test_b7_card_trim.py::test_an_over_limit_command_shows_no_conclusion``，
+    那边直接断言结论不在卡上。
+    """
     advisor, server = _live_advisor("ALLOW\n理由：只读命令，无副作用")
     gateway = _gateway(ai_judgement=True, has_api_key=True)
     try:
@@ -727,10 +740,11 @@ def test_card_warns_when_the_command_is_longer_than_it_shows() -> None:
         asyncio.run(plugin._create_approval_card(pending))  # noqa: SLF001
 
         html = ctx.cards[0]["html"]
-        assert "尾部未显示" in html
-        assert f"命令共 {len(TAIL_COMMAND)} 字" in html
-        # 提示必须出现在按钮之前：点"允许"之前就该知道自己没看全
-        assert html.index("尾部未显示") < html.index("允许</button>")
+        assert "尾部未显示" not in html
+        assert "命令共" not in html
+        # 结论仍然不许出现（安全件没撤，只是换了守它的地方）
+        assert 'class="verdict"' not in html
+        assert "建议允许" not in html
     finally:
         server.shutdown()
         server.server_close()
