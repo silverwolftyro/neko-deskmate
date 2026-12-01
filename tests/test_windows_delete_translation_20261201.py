@@ -6,6 +6,7 @@ from plugin.plugins.agent_deskmate.approval import (
     build_card_html,
     build_request,
     explain_request,
+    file_facts,
 )
 from plugin.plugins.agent_deskmate.commands import translate
 
@@ -50,6 +51,36 @@ def test_powershell_wrapper_is_unwrapped() -> None:
         "powershell -NoProfile -Command \"Remove-Item -LiteralPath 'D:\\outside\\x.txt' -Force\"")
     assert facts.known is True
     assert facts.action == "删除文件"
+
+
+def test_remove_item_quoted_path_with_spaces_and_parentheses(
+    tmp_path,
+) -> None:
+    target = tmp_path / "folder with spaces" / "report (final).docx"
+    target.parent.mkdir()
+    target.write_bytes(b"x")
+    command = f"Remove-Item -LiteralPath '{target}' -Force"
+
+    facts = translate(command)
+    assert facts.raw_targets == (str(target),)
+    assert file_facts(command) == "1 B"
+
+
+def test_remove_item_double_quoted_path_stays_one_target(tmp_path) -> None:
+    target = tmp_path / "folder with spaces" / "report (final).docx"
+    command = f'Remove-Item -LiteralPath "{target}" -Force'
+
+    assert translate(command).raw_targets == (str(target),)
+
+
+def test_powershell_wrapper_keeps_quoted_target_intact(tmp_path) -> None:
+    target = tmp_path / "folder with spaces" / "report (final).docx"
+    command = (
+        "powershell -NoProfile -Command "
+        f"\"Remove-Item -LiteralPath '{target}' -Force\""
+    )
+
+    assert translate(command).raw_targets == (str(target),)
 
 
 def test_main_card_no_longer_says_unknown_for_remove_item() -> None:

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ntpath
 import re
+import shlex
 from dataclasses import dataclass
 from typing import Any
 
@@ -295,6 +296,60 @@ def _rm_facts(command: str) -> CommandFacts | None:
         raw_targets=raw)
 
 
+def _strip_wrapping_quotes(token: str) -> str:
+    """只脱掉**成对**的外层引号；路径内部的空格与括号原样保留。"""
+    text = str(token or "").strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        return text[1:-1]
+    return text
+
+
+def _split_windows_tokens(text: str) -> list[str]:
+    """Windows 命令专用分词：保留反斜杠，识别引号内的空格。
+
+    通用 ``_raw_tokens`` 把括号当分隔符，且不感知引号；直接用它会把
+    ``'D:\\folder with spaces\\report (final).docx'`` 拆成三段。这里只在
+    Windows 删除翻译这一层使用，避免改动全局闸门的既有语义。
+    """
+    try:
+        return [_strip_wrapping_quotes(item)
+                for item in shlex.split(str(text or ""), posix=False)]
+    except ValueError:
+        return []
+
+
+def _windows_delete_token_bodies(command: str) -> list[list[str]]:
+    """取出 Windows 删除命令的 token，并剥掉 PowerShell / cmd 包装层。"""
+    text = strip_heredocs(str(command or ""))
+    text = _join_quoted_newlines(text)
+    text = _REDIRECT_RE.sub(" ", text)
+    bodies: list[list[str]] = []
+    for part in _SIMPLE_SPLIT.split(text):
+        tokens = _split_windows_tokens(part)
+        while tokens and is_assignment(tokens[0]):
+            tokens = tokens[1:]
+        if not tokens:
+            continue
+        name = basename(tokens[0]).lower()
+        if name in ("powershell", "pwsh"):
+            for index, token in enumerate(tokens[1:], 1):
+                if token.lower() in ("-command", "-c"):
+                    rest = tokens[index + 1:]
+                    tokens = (_split_windows_tokens(rest[0])
+                              if len(rest) == 1 else rest)
+                    break
+        elif name in ("cmd", "cmd.exe"):
+            for index, token in enumerate(tokens[1:], 1):
+                if token.lower() in ("/c", "/k"):
+                    rest = tokens[index + 1:]
+                    tokens = (_split_windows_tokens(rest[0])
+                              if len(rest) == 1 else rest)
+                    break
+        if tokens:
+            bodies.append(tokens)
+    return bodies
+
+
 def _windows_delete_facts(command: str) -> CommandFacts | None:
     """PowerShell / cmd 的删除命令翻译。
 
@@ -302,19 +357,25 @@ def _windows_delete_facts(command: str) -> CommandFacts | None:
     但 ``translate`` 只专门解析 ``rm``，于是主卡判成高风险，
     「这是什么」却说「未识别的命令」。风险判定与人话翻译必须同一套事实。
 
-    复用现有切段、包装词剥离与目标提取；不另写正则猜路径。
+    目标分词必须感知引号：带空格、括号的 Windows 路径是一个参数，
+    拆错后会拿半截路径去 stat，把仍存在的文件误报成「目标不存在」。
     """
-    for segment in _command_bodies(command):
-        body = _normalise_pairs(segment)
-        if not body:
+    for tokens in _windows_delete_token_bodies(command):
+        if not tokens:
             continue
-        name = basename(body[0][1]).lower()
+        name = basename(tokens[0]).lower()
         if name not in DELETE_TOKENS:
             continue
-        recursive = any(norm in ("-recurse", "/s") for _raw, norm in body)
-        raw_targets = tuple(_bare_target(item) for item in _segment_targets(segment))
-        raw_targets = tuple(item for item in raw_targets if item)
-        targets = tuple(_clean_target(item) for item in raw_targets)
+        recursive = any(token.lower() in ("-recurse", "/s")
+                        for token in tokens[1:])
+        raw_targets = tuple(
+            token for token in tokens[1:]
+            if token and not token.startswith("-")
+            and not _WINDOWS_SWITCH_RE.match(token)
+            and not is_assignment(token)
+        )
+        targets = tuple(_clip(item, COMMAND_DISPLAY_MAX)
+                        for item in raw_targets)
         if recursive:
             return CommandFacts(
                 action="删除目录及其全部内容",
