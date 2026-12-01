@@ -429,21 +429,8 @@ _PRINT_ONLY_RE = re.compile(r"^\s*(?:echo|printf|write-output|write-host)\b",
                             re.IGNORECASE)
 
 
-def translate(command: str) -> CommandFacts:
-    """把一条命令翻译成事实。认不出来就明说，不猜。
-
-    **单条命令用这个**。一条命令里有多个动作时（`rm a && git reset --hard`）
-    用 ``translate_segments``——那个才会把每一段都翻译出来。
-    """
-    text = " ".join(str(command or "").split())
-    if not text:
-        return CommandFacts(action=UNKNOWN_ACTION,
-                            consequence=UNKNOWN_CONSEQUENCE, known=False)
-    if _PRINT_ONLY_RE.match(text):
-        return CommandFacts(
-            action=f"{UNKNOWN_ACTION}：{_clip(text, COMMAND_DISPLAY_MAX)}",
-            consequence="这一步只是打印一句话，不会真的动文件",
-            known=False)
+def _direct_command_facts(text: str) -> CommandFacts | None:
+    """不看打印豁免，直接把一段文本翻成词典事实。"""
     rm = _rm_facts(text)
     if rm is not None:
         return rm
@@ -457,6 +444,70 @@ def translate(command: str) -> CommandFacts:
                                 targets=(), known=True,
                                 irreversible=rule.irreversible,
                                 scope=rule.scope)
+    return None
+
+
+def _substitution_facts(command: str, depth: int) -> CommandFacts | None:
+    """命令替换/未加引号 heredoc 里先执行的不可恢复动作。"""
+    prepared = _strip_shell_comments(str(command or ""))
+    bodies = [body for _start, _end, body in _command_substitutions(prepared)]
+    bodies.extend(_heredoc_substitutions(command))
+    for body in bodies:
+        if not body.strip():
+            continue
+        facts = translate(body, depth + 1)
+        if facts.known and facts.irreversible:
+            return facts
+    return None
+
+
+def translate(command: str, _depth: int = 0) -> CommandFacts:
+    """把一条命令翻译成事实。认不出来就明说，不猜。
+
+    **单条命令用这个**。一条命令里有多个动作时（`rm a && git reset --hard`）
+    用 ``translate_segments``——那个才会把每一段都翻译出来。
+    """
+    raw_text = str(command or "")
+    text = " ".join(raw_text.split())
+    if not text:
+        return CommandFacts(action=UNKNOWN_ACTION,
+                            consequence=UNKNOWN_CONSEQUENCE, known=False)
+    if _depth > _MAX_SUBSTITUTION_DEPTH:
+        return CommandFacts(action=UNKNOWN_ACTION,
+                            consequence=UNKNOWN_CONSEQUENCE, known=False)
+    substitution_facts = _substitution_facts(raw_text, _depth)
+    if substitution_facts is not None:
+        return substitution_facts
+    if _PRINT_ONLY_RE.match(text):
+        # 打印类只豁免"参数真的是数据"。命令替换会在 shell 里先执行，
+        # echo "$(rm -rf ~)" 不是打印一句话，而是先删再打印结果。
+        # 这里必须用**未折叠换行的原文**：未闭合引号要靠下一行露出来。
+        for segment in _segments(raw_text):
+            segment_text = " ".join(raw for raw, _norm in segment)
+            facts = _direct_command_facts(segment_text)
+            if facts is not None:
+                return facts
+        if command_body_unknown(raw_text):
+            return CommandFacts(
+                action=f"{UNKNOWN_ACTION}：{_clip(text, COMMAND_DISPLAY_MAX)}",
+                consequence=UNKNOWN_CONSEQUENCE,
+                known=False)
+        return CommandFacts(
+            action=f"{UNKNOWN_ACTION}：{_clip(text, COMMAND_DISPLAY_MAX)}",
+            consequence="这一步只是打印一句话，不会真的动文件",
+            known=False)
+    direct_text = " ".join(_strip_shell_comments(
+        strip_heredocs(raw_text)).split())
+    facts = _direct_command_facts(direct_text)
+    if facts is not None:
+        return facts
+    # 未闭合引号、注释、命令替换都可能让真正的动作不在第一段。这里按
+    # 闸门的同一份 _segments 找动作段，避免翻译层又说"只是打印/认不出"。
+    for segment in _segments(raw_text):
+        segment_text = " ".join(raw for raw, _norm in segment)
+        facts = _direct_command_facts(segment_text)
+        if facts is not None:
+            return facts
     return CommandFacts(action=f"{UNKNOWN_ACTION}：{_clip(text, COMMAND_DISPLAY_MAX)}",
                         consequence=UNKNOWN_CONSEQUENCE, known=False)
 
@@ -474,6 +525,7 @@ def _split_actions(text: str) -> list[str]:
     当分隔符吃掉，拼回来就把 `</p><script>` 变成了 `/p scr`——
     那不是转义，那是把证据毁了（实测踩过：转义测试因此永远验不到东西）。
     """
+    text = _strip_shell_comments(str(text or ""))
     parts: list[str] = []
     current: list[str] = []
     quote = ""
@@ -482,11 +534,20 @@ def _split_actions(text: str) -> list[str]:
         char = text[index]
         if quote:
             current.append(char)
+            if char == "\\" and quote != "'" and index + 1 < len(text):
+                current.append(text[index + 1])
+                index += 2
+                continue
             if char == quote:
                 quote = ""
             index += 1
             continue
-        if char in "\"'":
+        if char == "\\" and index + 1 < len(text):
+            current.append(char)
+            current.append(text[index + 1])
+            index += 2
+            continue
+        if char in "'\"`":
             quote = char
             current.append(char)
             index += 1
@@ -503,6 +564,10 @@ def _split_actions(text: str) -> list[str]:
             continue
         current.append(char)
         index += 1
+    if quote:
+        # 未闭合引号不能继续当好引号用；退回保守切法，让下一行真命令露出来。
+        return [part.strip() for part in re.split(r";|&&|\|\||\n", text)
+                if part.strip()]
     parts.append("".join(current))
     return [part.strip() for part in parts if part.strip()]
 
@@ -577,6 +642,15 @@ def translate_segments(command: str, *,
     return [fact for _, _, fact in pairs]
 
 
+def _without_command_substitutions(text: str) -> str:
+    """把命令替换跨度替换成字面量，供 discard_facts 检查同一单元的其余动作。"""
+    prepared = _strip_shell_comments(str(text or ""))
+    spans = _command_substitutions(prepared)
+    for start, end, _body in reversed(spans):
+        prepared = prepared[:start] + "true" + prepared[end:]
+    return prepared
+
+
 def discard_facts(command: str) -> tuple[CommandFacts, ...]:
     """**非删除段**里词典认得的不可恢复动作。给 ``approval._classify`` 合并段用。
 
@@ -599,10 +673,12 @@ def discard_facts(command: str) -> tuple[CommandFacts, ...]:
     """
     out: list[CommandFacts] = []
     for unit in action_units(command):
-        pairs = [(raw, normalise_token(raw)) for raw in _raw_tokens(unit)]
-        if _segment_has_delete(pairs):
-            continue
-        facts = translate(unit)
+        candidate = unit
+        if is_delete_command(unit):
+            candidate = _without_command_substitutions(unit)
+            if candidate == unit or is_delete_command(candidate):
+                continue
+        facts = translate(candidate)
         if facts.known:
             out.append(facts)
     return tuple(out)
@@ -1230,61 +1306,284 @@ def _raw_tokens(text: str) -> list[str]:
     return [t for t in _SEPARATORS.split(str(text or "")) if t]
 
 
-def _join_quoted_newlines(text: str) -> str:
-    """把**引号内**的换行换成空格。
+def _is_escaped(text: str, index: int) -> bool:
+    """``index`` 处的字符是否被奇数个反斜杠转义。"""
+    backslashes = 0
+    cursor = index - 1
+    while cursor >= 0 and text[cursor] == "\\":
+        backslashes += 1
+        cursor -= 1
+    return backslashes % 2 == 1
 
-    ## 为什么需要（2026-11-29 真机误报，本机实测 6 次以上）
 
-    ``_segments`` 按换行/分号切段，而它**不感知引号**——这一点是成文的
-    （``_REDIRECT_RE`` 的注释：「真要写一套引号感知的扫描器，复杂度比它防住的
-    问题大得多」）。heredoc 正文靠 ``strip_heredocs`` 整段剥掉，但
-    ``python -c "…"`` 不是 heredoc，它的多行字符串体活着：
+def _strip_shell_comments(text: str) -> str:
+    """把 shell 行注释换成等长空白，保留换行与引号状态。
 
-        python -c "
-        for cmd in ['rm -rf ~', 'rm -rf build/']:
-            print(cmd)
-        "
-
-    按行切开后第 2 段是 ``for cmd in ['rm -rf ~', 'rm -rf build/']:``，
-    里面有一个**裸的 ``rm`` token 落在命令位**，``delete_targets`` 于是把
-    ``~',`` 抽成删除目标 → 档位 irreversible → **【严重】+ 让 Yui 念出来**。
-    而这条命令什么都没删，它只是打印两个字符串。
-
-    本机实录：写测试夹具（``cat > tests/… <<'PYEOF'`` 与 ``python -c "…"``）
-    时会反复撞上，主转录里 ``rm -rf ~`` 作为**文本**出现 243 次。
-
-    ## 为什么是"换行→空格"而不是"引号感知扫描"
-
-    顺着项目已成文的方向走：**多剥，不是漏剥**。把引号内的换行折成空格后，
-    整个字符串体回到同一个段里，``rm`` 不再是任何一段的命令位首词，
-    ``delete_targets`` 自然抽不到它。不新造判据、不加状态机，
-    和 ``strip_heredocs`` / ``_REDIRECT_RE`` 是同一个手法。
-
-    ## 不会放过真删除
-
-    折的只是**引号内部**的换行。``;`` / ``&&`` / 裸换行照旧切段，
-    所以 ``echo a; rm -rf ~`` 这类照样判 irreversible（有回归钉着）。
+    ``#`` 只有在词首（行首或空白/分隔符之后）才是注释；路径里的 ``#``、
+    引号里的 ``#`` 都不能动。注释里的引号尤其不能再打开引号状态——真机绕过
+    ``# don't\\nrm -rf ~`` 就是被注释里的单引号带偏的。
     """
     out: list[str] = []
-    quote: str | None = None
-    for ch in text:
-        if quote is not None:
-            if ch == quote:
-                quote = None
-                out.append(ch)
-            elif ch == "\n":
-                out.append(" ")          # 引号内的换行：折成空格，不切段
-            else:
-                out.append(ch)
-        elif ch in ("'", '"'):
-            quote = ch
-            out.append(ch)
-        else:
-            out.append(ch)
+    quote = ""
+    substitution_ends = {start: end for start, end, _body
+                         in _command_substitutions(str(text or ""))}
+    index = 0
+    while index < len(text):
+        if index in substitution_ends:
+            end = substitution_ends[index]
+            out.append(text[index:end])
+            index = end
+            continue
+        char = text[index]
+        if quote:
+            out.append(char)
+            if char == "\\" and quote != "'" and index + 1 < len(text):
+                out.append(text[index + 1])
+                index += 2
+                continue
+            if char == quote:
+                quote = ""
+            index += 1
+            continue
+        if char == "\\":
+            out.append(char)
+            if index + 1 < len(text):
+                out.append(text[index + 1])
+                index += 2
+                continue
+            index += 1
+            continue
+        if char in "'\"`":
+            quote = char
+            out.append(char)
+            index += 1
+            continue
+        if (char == "#" and (index == 0 or text[index - 1].isspace()
+                             or text[index - 1] in ";|&()")
+                and not _is_escaped(text, index)
+                and not (index > 0 and _is_escaped(text, index - 1))):
+            out.append(" ")
+            index += 1
+            while index < len(text) and text[index] != "\n":
+                out.append(" ")
+                index += 1
+            continue
+        out.append(char)
+        index += 1
     return "".join(out)
 
 
-def _segments(command: str) -> list[list[tuple[str, str]]]:
+def _quote_spans(text: str) -> list[tuple[int, int, str]]:
+    """返回成对引号的 ``(start, end, quote)``；引号内的转义按 shell 规则处理。"""
+    spans: list[tuple[int, int, str]] = []
+    index = 0
+    while index < len(text):
+        if text[index] not in "'\"`":
+            index += 1
+            continue
+        quote = text[index]
+        start = index
+        index += 1
+        while index < len(text):
+            if text[index] == "\\" and quote != "'" and index + 1 < len(text):
+                index += 2
+                continue
+            if text[index] == quote:
+                spans.append((start, index + 1, quote))
+                index += 1
+                break
+            index += 1
+    return spans
+
+
+def _code_string_quote_spans(text: str) -> list[tuple[int, int]]:
+    """引号串是否属于 ``bash -c`` / ``eval`` 等会执行代码的包装词。
+
+    这些引号里的换行是**另一层 shell 的命令分隔**，不能为消除误报而折掉。
+    普通 ``python -c '…'`` 不在此列——那是 Python 源码，折行仍用于避免把
+    字符串里的 rm 当命令。
+    """
+    protected: list[tuple[int, int]] = []
+    for start, end, _quote in _quote_spans(text):
+        segment_start = max(text.rfind(sep, 0, start) for sep in ";|&\n") + 1
+        prefix = text[segment_start:start]
+        tokens = [normalise_token(token) for token in _raw_tokens(prefix)]
+        if any(basename(token) in _CODE_STRING_OWNERS for token in tokens):
+            protected.append((start, end))
+    return protected
+
+
+def _join_quoted_newlines(text: str) -> str:
+    """把**成对引号内**的换行换成空格；未闭合时原样返回。
+
+    2026-11-29 的真机误报靠这条修掉：``python -c "…"`` 的多行字符串体
+    不能被按行切开，否则字符串里的 ``rm`` 会落到命令位。
+
+    但“看到引号就折”本身又是一个漏判：未闭合引号、反斜杠转义、注释里的
+    引号都会让状态机偏掉，把下一行真命令折进“引号内”。因此这里先认注释与
+    转义，再只折叠**最终闭合**的引号；状态没闭合就放弃折叠，让换行继续
+    分段——下一行真命令必须留在命令位。
+    """
+    text = _strip_shell_comments(str(text or ""))
+    quote = ""
+    newline_positions: list[int] = []
+    substitution_spans = _command_substitutions(text)
+    code_string_spans = _code_string_quote_spans(text)
+    substitution_ends = {start: end for start, end, _body in substitution_spans}
+    index = 0
+    while index < len(text):
+        if index in substitution_ends:
+            # 命令替换是另一层 shell：内部引号不能改变外层引号状态，
+            # 内部换行也不能在这里折掉。
+            index = substitution_ends[index]
+            continue
+        char = text[index]
+        if quote:
+            if char == "\\" and quote != "'" and index + 1 < len(text):
+                index += 2
+                continue
+            if char == quote:
+                quote = ""
+            elif char == "\n":
+                # bash -c / eval 等代码串里的换行是真命令分隔。
+                if not any(start < index < end for start, end in code_string_spans):
+                    newline_positions.append(index)
+        else:
+            if char == "\\" and index + 1 < len(text):
+                index += 2
+                continue
+            if char in "'\"`":
+                quote = char
+        index += 1
+    if quote:
+        return text
+    if not newline_positions:
+        return text
+    out = list(text)
+    for position in newline_positions:
+        out[position] = " "
+    return "".join(out)
+
+
+def _parse_parenthesized_substitution(text: str, start: int) -> tuple[int, str]:
+    """解析 ``$(…)``，返回 ``(结束下标, 内部原文)``。支持嵌套与引号。"""
+    depth = 1
+    quote = ""
+    index = start + 2
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == "\\" and quote != "'" and index + 1 < len(text):
+                index += 2
+                continue
+            if char == quote:
+                quote = ""
+            index += 1
+            continue
+        if char == "\\" and index + 1 < len(text):
+            index += 2
+            continue
+        if (char == "#" and (index == start + 2 or text[index - 1].isspace()
+                             or text[index - 1] in ";|&()")
+                and not _is_escaped(text, index)
+                and not _is_escaped(text, index - 1)):
+            while index < len(text) and text[index] != "\n":
+                index += 1
+            continue
+        if char in "'\"`":
+            quote = char
+            index += 1
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return index + 1, text[start + 2:index]
+        index += 1
+    return len(text), text[start + 2:]
+
+
+def _parse_backtick_substitution(text: str, start: int) -> tuple[int, str]:
+    """解析反引号命令替换，返回 ``(结束下标, 内部原文)``。"""
+    index = start + 1
+    while index < len(text):
+        if text[index] == "\\" and index + 1 < len(text):
+            index += 2
+            continue
+        if text[index] == "`":
+            return index + 1, text[start + 1:index]
+        index += 1
+    return len(text), text[start + 1:]
+
+
+def _command_substitutions(text: str) -> list[tuple[int, int, str]]:
+    """抽出 shell **会执行**的 ``$(…)``、反引号与 ``<(…)`` / ``>(…)``。
+
+    单引号内不执行；双引号内 ``$()`` 与反引号会执行，但进程替换不会；
+    反斜杠转义的标记不执行。只返回最外层跨度，嵌套由调用方递归解析，
+    避免同一段命令重复计两次。
+    """
+    found: list[tuple[int, int, str]] = []
+    quote = ""
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == "\\" and quote != "'" and index + 1 < len(text):
+                index += 2
+                continue
+            if char == quote:
+                quote = ""
+                index += 1
+                continue
+            if quote == "`":
+                index += 1
+                continue
+            if quote == '"' and char == "`":
+                end, body = _parse_backtick_substitution(text, index)
+                found.append((index, end, body))
+                index = end
+                continue
+            if (quote == '"' and text.startswith("$(", index)
+                    and not text.startswith("$((", index)):
+                end, body = _parse_parenthesized_substitution(text, index)
+                found.append((index, end, body))
+                index = end
+                continue
+            index += 1
+            continue
+        if char == "\\" and index + 1 < len(text):
+            index += 2
+            continue
+        if char in "'\"":
+            quote = char
+            index += 1
+            continue
+        if char == "`":
+            end, body = _parse_backtick_substitution(text, index)
+            found.append((index, end, body))
+            index = end
+            continue
+        if char in "<>" and index + 1 < len(text) and text[index + 1] == "(":
+            end, body = _parse_parenthesized_substitution(text, index)
+            found.append((index, end, body))
+            index = end
+            continue
+        if text.startswith("$(", index) and not text.startswith("$((", index):
+            end, body = _parse_parenthesized_substitution(text, index)
+            found.append((index, end, body))
+            index = end
+            continue
+        index += 1
+    return found
+
+
+_NESTED_SUBSTITUTION_MARKER = "__neko_nested_substitution__"
+_MAX_SUBSTITUTION_DEPTH = 32
+
+
+def _segments(command: str, _depth: int = 0) -> list[list[tuple[str, str]]]:
     """每段是 ``[(原文, 归一化), …]``。原文给展示层，归一化给判定层。
 
     **heredoc 正文在这里整段丢掉**（见 ``strip_heredocs``）——这是所有判定的
@@ -1296,22 +1595,43 @@ def _segments(command: str) -> list[list[tuple[str, str]]]:
     不剥的话它会被当成删除目标，而它是绝对路径且在工作区外，
     于是**任何带 ``> /dev/null`` 的 rm 都顶【严重】**。
     """
+    if _depth > _MAX_SUBSTITUTION_DEPTH:
+        return [[(_NESTED_SUBSTITUTION_MARKER, _NESTED_SUBSTITUTION_MARKER)]]
+    heredoc_substitutions = _heredoc_substitutions(command)
     text = strip_heredocs(str(command or ""))
     # 折引号内换行**必须排在切段之前**：切段一旦发生，多行字符串体已经被
     # 拆成"看起来像命令"的几段，再想救就得认引号——那正是上面避免的方向。
     text = _join_quoted_newlines(text)
+    substitutions = _command_substitutions(text)
+    if substitutions:
+        # 外层只留壳，命令替换本体作为独立段递归判定。这样 echo "$(rm -rf ~)"
+        # 不会因为"echo 是打印类"被豁免，delete_targets 也能拿到真正的 ~。
+        # 跨度本身留一个"目标被替换藏住"的占位符：rm -rf $(cat pathlist) 的
+        # 外层仍然必须是一个 unparseable 目标，不能被替换成空目标。
+        outer = text
+        for start, end, _body in reversed(substitutions):
+            outer = outer[:start] + "$NEKO_SUBSTITUTION" + outer[end:]
+        text = outer
+    # 命令替换必须先抽走：<(...) / >(...) 是进程替换，不是普通重定向，
+    # 不能被 _REDIRECT_RE 连本体一起剥掉。
     text = _REDIRECT_RE.sub(" ", text)
     out: list[list[tuple[str, str]]] = []
     for part in _SIMPLE_SPLIT.split(text):
         pairs = [(raw, normalise_token(raw)) for raw in _raw_tokens(part)]
         if pairs:
             out.append(pairs)
+    for _start, _end, body in substitutions:
+        if body.strip():
+            out.extend(_segments(body, _depth + 1))
+    for body in heredoc_substitutions:
+        if body.strip():
+            out.extend(_segments(body, _depth + 1))
     return out
 
 
 #: heredoc 开头：``<<EOF`` / ``<<-EOF`` / ``<<'EOF'`` / ``<<"EOF"``。
 #: 结束标记可以是引号包着的，也可以不包；``<<-`` 只是允许正文行首有 Tab。
-_HEREDOC_OPEN = re.compile(r"<<(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+_HEREDOC_OPEN = re.compile(r"<<(-?)[ \t]*(['\"\\]?)([A-Za-z_][A-Za-z0-9_]*)\2")
 
 #: shell 重定向：**操作符 + 它指向的那个文件名**，一起丢掉。
 #:
@@ -1359,6 +1679,69 @@ def has_redirect(command: str) -> bool:
     ``sort < a.txt`` 这种纯读命令也会被拒。
     """
     return bool(_HAS_REDIRECT_RE.search(str(command or "")))
+
+
+def _heredoc_expansion_substitutions(body: str) -> list[str]:
+    """未加引号的 heredoc 正文里真正会执行的 ``$()`` 与反引号。
+
+    heredoc 正文不像普通 shell 代码：单引号/双引号都是普通字符，不能挡住
+    命令替换；反斜杠可以转义 ``$``、反引号和反斜杠。进程替换不在这里执行。
+    """
+    found: list[str] = []
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if char == "\\" and index + 1 < len(body):
+            index += 2
+            continue
+        if char == "`":
+            end, inner = _parse_backtick_substitution(body, index)
+            found.append(inner)
+            index = end
+            continue
+        if body.startswith("$(", index):
+            end, inner = _parse_parenthesized_substitution(body, index)
+            found.append(inner)
+            index = end
+            continue
+        index += 1
+    return found
+
+
+def _heredoc_substitutions(command: str) -> list[str]:
+    """抽出未加引号 heredoc 正文中的可执行命令替换。
+
+    ``<<'EOF'`` / ``<<"EOF"`` / ``<<\\EOF`` 禁止展开，正文里的 ``$()`` 是数据；
+    ``<<EOF`` 会展开，必须先把替换本体交给闸门，再让 ``strip_heredocs`` 丢掉正文。
+    """
+    command = str(command or "")
+    if "<<" not in command:
+        return []
+    found: list[str] = []
+    delimiter: str | None = None
+    quoted = False
+    strip_tabs = False
+    body: list[str] = []
+    for line in str(command or "").split("\n"):
+        if delimiter is not None:
+            probe = line.lstrip("\t") if strip_tabs else line.strip()
+            if probe == delimiter:
+                if not quoted:
+                    found.extend(_heredoc_expansion_substitutions("\n".join(body)))
+                delimiter = None
+                body = []
+            else:
+                body.append(line)
+            continue
+        match = _HEREDOC_OPEN.search(line)
+        if match:
+            delimiter = match.group(3)
+            quoted = bool(match.group(2))
+            strip_tabs = bool(match.group(1))
+            body = []
+    if delimiter is not None and not quoted:
+        found.extend(_heredoc_expansion_substitutions("\n".join(body)))
+    return found
 
 
 def strip_heredocs(command: str) -> str:
@@ -1502,7 +1885,7 @@ def _normalise_pairs(segment: list[tuple[str, str]]) -> list[tuple[str, str]]:
 _CODE_STRING_OWNERS = frozenset({
     "bash", "sh", "dash", "zsh", "fish", "ksh", "csh", "tcsh",
     "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
-    "busybox", "at",
+    "busybox", "at", "eval",
     # 在别处跑 shell 的：尾参数或 -c 后面那一整串都是命令
     "ssh", "docker", "podman", "kubectl", "vagrant", "winrs", "psexec", "plink",
 })
@@ -1565,6 +1948,8 @@ def _command_position_tokens(body: list[tuple[str, str]]) -> list[str]:
             out.append(norm)
         elif quote:
             pass                    # 引号内部：数据，不是命令
+        elif raw.startswith("'`"):
+            pass                    # 单引号里的反引号是数据，不是命令名
         elif _is_quoted_word(raw) and raw != command_raw:
             pass                    # 非命令位的整词引号：值，不是命令名
         else:
@@ -1645,12 +2030,23 @@ def _advance_quote(quote: str, text: str) -> str:
     ``_normalise_pairs`` 只知道"这段之后闭没闭合"，
     而命令位判定需要知道"这个 token **进来之前**闭没闭合"。
     """
-    for char in str(text or ""):
+    index = 0
+    text = str(text or "")
+    while index < len(text):
+        char = text[index]
         if quote:
+            if char == "\\" and quote != "'" and index + 1 < len(text):
+                index += 2
+                continue
             if char == quote:
                 quote = ""
-        elif char in "\"'`":
-            quote = char
+        else:
+            if char == "\\" and index + 1 < len(text):
+                index += 2
+                continue
+            if char in "'\"`":
+                quote = char
+        index += 1
     return quote
 
 
@@ -1669,7 +2065,8 @@ def command_body_unknown(command: str) -> bool:
     segments = simple_commands(command)
     if not segments:
         return bool(str(command or "").strip())
-    return any(not segment for segment in segments)
+    return any(not segment or segment[0] == _NESTED_SUBSTITUTION_MARKER
+               for segment in segments)
 
 
 def _segment_targets(segment: list[tuple[str, str]]) -> tuple[str, ...]:

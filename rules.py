@@ -89,10 +89,10 @@ HELP_FLAGS = frozenset({"--help", "-h", "/?", "-?"})
 L2_READONLY_COMMANDS = frozenset({
     "ls", "dir", "pwd", "cd", "echo", "printf", "cat", "type", "more",
     "less", "head", "tail", "which", "where", "whoami", "hostname",
-    "date", "printenv", "env", "grep", "egrep", "fgrep", "findstr",
+    "date", "printenv", "grep", "egrep", "fgrep", "findstr",
     "rg", "select-string", "get-content", "get-location", "get-childitem",
-    "jq", "git status", "git log", "git diff", "git show", "git branch",
-    "git remote", "git config --list", "npm ls", "pip list", "pip show",
+    "jq", "git status", "git log", "git diff", "git show",
+    "git config --list", "npm ls", "pip list", "pip show",
     "uv pip list", "uv pip show",
 })
 
@@ -123,6 +123,12 @@ def l2_readonly_allowed(command: str) -> bool:
             return False
         head = body[0]
         pair = f"{body[0]} {body[1]}" if len(body) > 1 else head
+        if head == "git" and any(
+            token.startswith("--output")
+            or token in {"--ext-diff", "--textconv"}
+            for token in body[1:]
+        ):
+            return False
         if pair in L2_READONLY_COMMANDS or head in L2_READONLY_COMMANDS:
             continue
         return False

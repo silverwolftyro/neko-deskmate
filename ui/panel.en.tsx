@@ -330,7 +330,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     const ok = await confirm({
       title: "Install and trust Codex hook",
       message:
-        "Writes Codex's ~/.codex/hooks.json (backing up the current file), " +
+        "Merges into Codex's ~/.codex/hooks.json (keeping other hooks, with a backup first), " +
         "syncs the relay scripts, and writes this hook's trust record into " +
         "~/.codex/config.toml. Confirming is your explicit trust grant here; " +
         "you do not need to press t inside Codex.",
@@ -602,12 +602,12 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       case "unreadable":
         return t("panel.codex.hint.unreadable", {
           defaultValue:
-            "The config file yields no relay path, most likely hand-edited into something broken. Click \"Install Codex hook\" to write a fresh one — your current file is backed up first.",
+            "The config file is not valid JSON. The plugin backed it up and refused to overwrite it. Repair or move the broken file, then click \"Install Codex hook\"; other hooks will not be deleted.",
         })
       case "missing_script":
         return t("panel.codex.hint.missing_script", {
           defaultValue:
-            "The relay script the config points at is gone (a cleanup tool may have removed it). Click \"Install Codex hook\" to write it again — nothing to do by hand.",
+            "The relay script the config points at is gone (a cleanup tool may have removed it). Click \"Install Codex hook\" to update only our hook — nothing to do by hand.",
         })
       case "missing_source":
         return t("panel.codex.hint.missing_source", {
@@ -622,7 +622,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       case "selfcheck_failed":
         return t("panel.codex.hint.selfcheck_failed", {
           defaultValue:
-            "The relay is there but does not pass its own self-check. Check the Log tab for which line failed; if that does not settle it, click \"Install Codex hook\" to rewrite it.",
+            "The relay is there but does not pass its own self-check. Check the Log tab for which line failed; if that does not settle it, click \"Install Codex hook\" to update only our hook.",
         })
       default:
         return t("panel.codex.hint.unknown", {

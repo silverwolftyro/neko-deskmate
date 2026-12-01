@@ -591,7 +591,9 @@ def auto_review_gate(*, severity: str, rule: str, risk_tier: str,
         return False, "目标属极高危档位，任何配置不得自动放行"
     if rule == RULE_DISCARD:
         return False, "词典已认定它不可恢复，不让模型一句话放行"
-    length = command_length(command)
+    # 长度按**原文**算，不能走 command_length 的折叠空白口径：换行是 shell
+    # 语义，折叠后长度变短，等于让模型只看到半条命令就放行。
+    length = len(str(command or "").strip())
     if length > REVIEW_MAX_COMMAND_CHARS:
         return False, (f"命令 {length} 字超过自动审查上限 "
                        f"{REVIEW_MAX_COMMAND_CHARS} 字，中间段模型看不见")

@@ -315,7 +315,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     const ok = await confirm({
       title: "装配并授信 Codex hook",
       message:
-        "会写 Codex 的 ~/.codex/hooks.json（先备份原文件）、" +
+        "会合并进 Codex 的 ~/.codex/hooks.json（保留其他 hook，写之前先备份）、" +
         "同步中继脚本，并把这条 hook 写入 ~/.codex/config.toml 的授信记录。" +
         "点确认就等于在插件里明确授信，不需要再去 Codex 里按 t。",
       confirmLabel: "装配并授信",
@@ -581,14 +581,14 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       case "unreadable":
         return t("panel.codex.hint.unreadable", {
           defaultValue:
-            "配置文件读不出中继路径，多半是被手改坏了。点「装配并授信」"
-            + "重写一份，改之前会备份你现在这份。",
+            "配置文件不是合法 JSON，插件已备份并拒绝覆盖。先修复或移走这份"
+            + "损坏配置，再点「装配并授信」；其他 hook 不会被删。",
         })
       case "missing_script":
         return t("panel.codex.hint.missing_script", {
           defaultValue:
             "配置文件指着的中继脚本不在了（可能是清理工具删的）。"
-            + "点「装配并授信」重新写一份，不用自己动手。",
+            + "点「装配并授信」更新我们这条 hook，不用自己动手。",
         })
       case "missing_source":
         return t("panel.codex.hint.missing_source", {
@@ -606,7 +606,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
         return t("panel.codex.hint.selfcheck_failed", {
           defaultValue:
             "中继在，但它自己跑不过自检。先翻「日志」页看是哪一句；"
-            + "不行就点「装配并授信」重写一份。",
+            + "不行就点「装配并授信」更新我们这条 hook。",
         })
       default:
         return t("panel.codex.hint.unknown", {

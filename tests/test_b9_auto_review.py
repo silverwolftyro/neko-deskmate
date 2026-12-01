@@ -212,6 +212,27 @@ def test_a_long_command_keeps_its_head_and_tail() -> None:
     assert "中间省略" in prompt
 
 
+def test_multiline_command_reaches_the_reviewer_with_newlines_intact() -> None:
+    """真机回归：折行会把「下一行删除」误变成「echo 的参数」。"""
+    command = "bash -c 'echo x\nrm -rf \"build/\"'"
+    prompt = build_review_prompt(tool_name="Bash", command=command, cwd=WD,
+                                 tier="normal", facts="build：目录，在工作目录内")
+    assert command in prompt
+    assert "echo x rm -rf" not in prompt
+
+
+def test_batch_review_also_preserves_multiline_command_semantics() -> None:
+    from plugin.plugins.agent_deskmate.auto_review import build_review_batch_prompt
+
+    command = "bash -c 'echo x\nrm -rf \"build/\"'"
+    prompt = build_review_batch_prompt([{
+        "rule": "delete", "severity": "warn", "matched": "rm",
+        "cwd": WD, "facts": "build：目录，在工作目录内", "command": command,
+    }])
+    assert command in prompt
+    assert "echo x rm -rf" not in prompt
+
+
 # ── 3. 目标本地事实（B10 第 3 类） ──────────────────────────────────────
 
 def test_local_facts_describe_what_exists(tmp_path: Path) -> None:
@@ -334,6 +355,18 @@ def test_the_gate_opens_for_the_borderline_cases(severity: str,
                                      risk_tier=tier, enabled=True,
                                      authorized_scopes=(AUTH_SCOPE_REVIEW,))
     assert eligible is True, why
+
+
+def test_the_gate_counts_raw_newlines_in_the_prompt_budget() -> None:
+    """折叠空白会把长命令伪装成短命令，绕过 400 字审查预算。"""
+    command = "echo x\n" + " " * 390 + "rm -rf ~"
+    assert len(" ".join(command.split())) < 400
+    assert len(command) > 400
+    eligible, why = auto_review_gate(
+        severity="warn", rule="delete", risk_tier="normal", enabled=True,
+        authorized_scopes=(AUTH_SCOPE_REVIEW,), command=command)
+    assert eligible is False
+    assert "超过自动审查上限" in why
 
 
 # ── 5. 客户端：任何失败都不放行 ─────────────────────────────────────────

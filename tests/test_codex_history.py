@@ -15,7 +15,8 @@
 3. 游标增量（只读新行，且不会因为"空库跳完还是 0"而永久读不到）；
 4. 只读的两种模式（有 `-wal` 走 `mode=ro`，没有走 `immutable=1`）——
    分不分得清靠的是 **WAL 模式但无 `-wal` 文件**的库，普通 rollback 库
-   两个分支都不新建文件，那条用例会空转；
+   两个分支都不新建文件，那条用例会空转；文件名含 `#` / `%` 也必须
+   先按 URI 编码；
 5. 投影为空而磁盘有 rollout → `stale_note` 说实话；
 6. 毫秒时间戳不会 OverflowError；
 7. 适配器优先读投影，且**不双播**；
@@ -26,6 +27,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 from pathlib import Path
 
@@ -34,6 +36,7 @@ import pytest
 from plugin.plugins.agent_deskmate.adapters.codex import CodexAdapter
 from plugin.plugins.agent_deskmate.adapters.codex_history import (
     HistoryReadError,
+    _sqlite_uri,
     current_cursor,
     history_db_path,
     iter_history_dbs,
@@ -174,7 +177,9 @@ def _blob(event: object) -> str:
 
 def _plant(value: object, label: str, poisons: dict[str, str]) -> None:
     """把一棵 JSON 值里所有毒丸登记下来（毒丸格式 `POISON::…`）。"""
-    if isinstance(value, str) and value.startswith(POISON):
+    if isinstance(value, int) and value == POISON_INT:
+        poisons[str(value)] = label
+    elif isinstance(value, str) and value.startswith(POISON):
         poisons[value] = label
     elif isinstance(value, list):
         for index, item in enumerate(value):
@@ -612,6 +617,68 @@ def test_a_db_without_a_wal_is_opened_immutable(tmp_path: Path) -> None:
     assert events, "immutable 把整个库忽略了——那是另一条分支的坏法"
 
 
+@pytest.mark.parametrize("with_wal", [False, True])
+def test_a_db_path_with_hash_and_percent_is_read_only(
+        tmp_path: Path, with_wal: bool) -> None:
+    """URI 保留字符必须编码，且两种只读模式都能打开真实存在的库。"""
+    path = _db(tmp_path, name="thread_history_#%.sqlite")
+    writer = sqlite3.connect(path) if with_wal else None
+    try:
+        if writer is None:
+            _feed(path, [_item_row(10, _item(10), call_id="call_uri")])
+        else:
+            writer.execute("PRAGMA journal_mode=WAL")
+            with writer:
+                writer.execute(
+                    "INSERT INTO thread_items (thread_id, turn_id, item_id, "
+                    "rollout_ordinal, created_at_ms, item_json, item_type) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    _item_row(10, _item(10), call_id="call_uri"))
+        before = {p.name for p in tmp_path.iterdir()}
+        events, items, _ = read_new_history_events(path, 0)
+        after = {p.name for p in tmp_path.iterdir()}
+    finally:
+        if writer is not None:
+            writer.close()
+    assert after == before, f"只读却新建了文件：{after - before}"
+    assert items == 1
+    assert "call_uri" in {
+        event.tool_use_id for event in events if event.event == EVENT_TOOL_USE}
+
+
+def test_unc_path_uses_empty_sqlite_authority() -> None:
+    uri = _sqlite_uri(Path(r"\\server\share\db.sqlite"), "mode=ro")
+    assert uri.startswith("file:////server/share/db.sqlite?")
+    assert "invalid uri authority" not in uri
+
+
+def test_wal_without_shm_is_read_from_a_private_copy(tmp_path: Path) -> None:
+    source = _db(tmp_path, name="source.sqlite")
+    writer = sqlite3.connect(source)
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        with writer:
+            writer.execute(
+                "INSERT INTO thread_items (thread_id, turn_id, item_id, "
+                "rollout_ordinal, created_at_ms, item_json, item_type) "
+                "VALUES (?,?,?,?,?,?,?)",
+                _item_row(10, _item(10), call_id="call_no_shm"))
+        target_dir = tmp_path / "copied"
+        target_dir.mkdir()
+        target = target_dir / "thread_history_1.sqlite"
+        shutil.copy2(source, target)
+        shutil.copy2(str(source) + "-wal", str(target) + "-wal")
+    finally:
+        writer.close()
+
+    before = {p.name for p in target_dir.iterdir()}
+    events, _, _ = read_new_history_events(target, 0)
+    after = {p.name for p in target_dir.iterdir()}
+    assert after == before, f"只读却新建了文件：{after - before}"
+    assert "call_no_shm" in {
+        event.tool_use_id for event in events if event.event == EVENT_TOOL_USE}
+
+
 def test_projection_state_and_stale_note_do_not_create_wal_or_shm(
         tmp_path: Path) -> None:
     """这两个入口也开库、走同一个 `_connect`。
@@ -864,6 +931,43 @@ def test_a_broken_projection_falls_back_and_says_so(tmp_path: Path) -> None:
                             if e.event == EVENT_TOOL_USE}
     assert any("历史投影不可用" in text for text in log.warnings), (
         "投影废了却没告诉用户")
+
+
+def test_a_projection_broken_after_startup_falls_back_to_jsonl(tmp_path: Path) -> None:
+    """健康构造后再坏，也必须走运行期异常回退，而不是两个源一起静默。"""
+    codex_home = tmp_path / ".codex"
+    sessions = codex_home / "sessions"
+    sessions.mkdir(parents=True, exist_ok=True)
+    db = _db(codex_home)
+
+    class _Log:
+        def __init__(self) -> None:
+            self.warnings: list[str] = []
+
+        def warning(self, message: str, *args: object) -> None:
+            self.warnings.append(str(message).format(*args) if args
+                                 else str(message))
+
+    log = _Log()
+    adapter = CodexAdapter(sessions, logger=log)
+    connection = sqlite3.connect(db)
+    try:
+        connection.execute("DROP TABLE thread_items")
+        connection.commit()
+    finally:
+        connection.close()
+
+    (sessions / "2026" / "11" / "30").mkdir(parents=True, exist_ok=True)
+    (sessions / "2026" / "11" / "30" / "rollout-a.jsonl").write_text(
+        json.dumps({"type": "response_item",
+                    "timestamp": "2026-11-30T04:30:40Z",
+                    "payload": {"type": "function_call", "call_id": "runtime_call",
+                                "name": "shell"}}) + "\n",
+        encoding="utf-8")
+    events = adapter.poll()
+    assert "runtime_call" in {e.tool_use_id for e in events
+                              if e.event == EVENT_TOOL_USE}
+    assert any("历史投影读不了" in text for text in log.warnings)
 
 
 def test_the_projection_cursor_advances_across_polls(tmp_path: Path) -> None:

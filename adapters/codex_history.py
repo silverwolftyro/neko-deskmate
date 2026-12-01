@@ -96,9 +96,13 @@ rowid 是**两套独立序列**，合成一个整数会让其中一张表永远�
 
 from __future__ import annotations
 
+import shutil
 import sqlite3
+import tempfile
+import weakref
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from ..events import (
     AGENT_CODEX,
@@ -163,6 +167,18 @@ def history_db_path(codex_home: Any) -> Path | None:
     return found[0] if found else None
 
 
+class _TempCopyConnection(sqlite3.Connection):
+    """可被 weakref 的连接，用于在对象回收时删掉私有 WAL 副本。"""
+
+
+def _sqlite_uri(path: Path, query: str) -> str:
+    uri_path = quote(path.as_posix(), safe='/:')
+    if uri_path.startswith("//"):
+        # SQLite 把 file://server 当成 authority；Windows UNC 需要空 authority。
+        uri_path = "//" + uri_path
+    return f"file:{uri_path}?{query}"
+
+
 def _connect(path: Path) -> sqlite3.Connection:
     """只读打开。
 
@@ -171,11 +187,29 @@ def _connect(path: Path) -> sqlite3.Connection:
     没有 `-wal` 的库上**新建** `-wal` 与 `-shm`，为了"只读"去动用户的库不行。
     而 `immutable=1` 在**有** `-wal` 的库上会整个忽略 WAL（直接 `no such table`），
     所以两种模式按 `-wal` 在不在选，不能只用一个。
+
+    WAL 存在但 SHM 缺失（崩溃恢复形态）时，`mode=ro` 仍会新建 SHM。此时把
+    DB+WAL 复制到私有临时目录再读，副作用只落在副本上。
     """
     wal = path.with_name(path.name + "-wal")
+    shm = path.with_name(path.name + "-shm")
+    if wal.is_file() and not shm.is_file():
+        temp_dir = Path(tempfile.mkdtemp(prefix="neko-codex-history-"))
+        try:
+            copied = temp_dir / path.name
+            shutil.copy2(path, copied)
+            shutil.copy2(wal, copied.with_name(copied.name + "-wal"))
+            connection = sqlite3.connect(
+                _sqlite_uri(copied, "mode=ro"), uri=True,
+                factory=_TempCopyConnection)
+        except Exception:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            raise
+        weakref.finalize(connection, shutil.rmtree, temp_dir, True)
+        return connection
     if wal.is_file():
-        return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    return sqlite3.connect(f"file:{path}?immutable=1", uri=True)
+        return sqlite3.connect(_sqlite_uri(path, "mode=ro"), uri=True)
+    return sqlite3.connect(_sqlite_uri(path, "immutable=1"), uri=True)
 
 
 def _text(value: Any) -> str:

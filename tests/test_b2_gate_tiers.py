@@ -241,6 +241,12 @@ def test_readonly_commands_are_whitelisted(command: str) -> None:
     "VAR=x",                   # 看不懂
     "",                        # 空
     "git commit -m x",         # git 只收明确的只读子命令
+    "git branch -D feature",   # 删分支，不是只读
+    "git remote remove origin",# 改配置，不是只读
+    "git log --output=D:/demo/proj/x",  # 写文件
+    "git diff --ext-diff",     # 会执行外部 diff 程序
+    "env rm -rf ~",            # env 带参数会执行命令
+    "sqlite3 db 'delete from t'",  # 会写数据库
     "curl https://x",          # 发起网络请求，不收
     # ── 输出重定向：每一步都在写文件（2026-11-28）──
     # bash-classify 对照测试（2026-11-24）点出的**潜在 P0**：只读白名单把

@@ -7,7 +7,6 @@ from xml.etree import ElementTree
 
 from plugin.plugins.agent_deskmate.waiting_view import WAITING_CSS, _cwd_html
 
-
 LONG_PATH = (
     r"D:\demo\workspace\packages\application\frontend\src\features\agent-deskmate\host"
     r"\plugin\plugins\agent_deskmate"

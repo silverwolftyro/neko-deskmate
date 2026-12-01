@@ -56,15 +56,17 @@ def _session(agent="claude-code", session="s1", light="running",
 
 def _approval(request_id="r1", agent="claude-code", session="s1",
               summary="Bash: rm -rf build/", working=r"D:\work\proj",
-              state="pending", age=60.0, risk="notice", command_length=0):
+              state="pending", age=60.0, risk="notice", command_length=0,
+              action_class="recoverable"):
     return {
         "request_id": request_id, "agent": agent, "session_id": session,
         "state": state, "created_at": NOW - age,
         "tool_name": "Bash", "tool_summary": summary,
         "working_directory": working,
-        # 真实快照一直带这两个（``PendingApproval.as_dict``）。老夹具漏了它们，
+        # 真实快照一直带这三个（``PendingApproval.as_dict``）。老夹具漏了它们，
         # 于是"面板上看不见风险"这件事在测试里全绿。
         "risk": risk, "command_length": command_length,
+        "action_class": action_class,
     }
 
 
@@ -398,6 +400,52 @@ def test_no_risk_means_no_badge() -> None:
     """人人都有一个的时候，徽标只是噪音。"""
     cards = _cards(approvals=[_approval("r1", risk="")], sessions=[_session()])
     assert 'class="badge risk"' not in build_waiting_html(_state(cards))
+
+
+def test_an_irreversible_warn_request_shows_the_banner() -> None:
+    """动作类别独立于严重度：warn 但不可恢复，也必须显示高风险横幅。"""
+    cards = _cards(
+        approvals=[_approval("r1", risk="warn", action_class="irreversible")],
+        sessions=[_session()],
+    )
+    assert cards[0].approvals[0].action_class == "irreversible"
+    assert 'class="risk-banner"' in build_waiting_html(_state(cards))
+
+
+def test_irreversible_warn_is_expanded_before_recoverable_critical() -> None:
+    cards = _cards(
+        approvals=[
+            _approval("r1", session="a", risk="critical",
+                      action_class="recoverable", age=10),
+            _approval("r2", session="b", risk="warn",
+                      action_class="irreversible", age=100),
+        ],
+        sessions=[_session(session="a"), _session(session="b")],
+    )
+    assert cards[0].session == "b"
+    html = build_waiting_html(_state(cards))
+    assert html.count('class="session expanded') == 1
+    assert "高风险" in html
+
+
+def test_a_recoverable_notice_request_has_no_banner() -> None:
+    cards = _cards(
+        approvals=[_approval("r1", risk="notice", action_class="recoverable")],
+        sessions=[_session()],
+    )
+    assert 'class="risk-banner"' not in build_waiting_html(_state(cards))
+
+
+def test_the_signature_tracks_the_action_class() -> None:
+    recoverable = _state(_cards(
+        approvals=[_approval("r1", risk="warn", action_class="recoverable")],
+        sessions=[_session()],
+    ))
+    irreversible = _state(_cards(
+        approvals=[_approval("r1", risk="warn", action_class="irreversible")],
+        sessions=[_session()],
+    ))
+    assert recoverable.signature() != irreversible.signature()
 
 
 @pytest.mark.parametrize("risk", ["warn", "critical"])

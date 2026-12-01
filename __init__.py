@@ -3556,7 +3556,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         name=tr("entry.codex_hook_install.name", default="装配并授信 Codex 审批 hook"),
         description=tr(
             "entry.codex_hook_install.description",
-            default="把审批中继写进 Codex 的 ~/.codex/hooks.json（先备份原文件），"
+            default="把审批中继合并进 Codex 的 ~/.codex/hooks.json（保留其他 hook，写之前先备份），"
                     "同步中继脚本，并把这条 hook 写入 ~/.codex/config.toml 的授信记录。"
                     "用户点一次「装配并授信」即可，不需要去 Codex 里按 t。",
         ),

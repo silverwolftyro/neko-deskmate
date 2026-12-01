@@ -232,21 +232,25 @@ _FENCE_SAFE = {
 
 
 def _clip(text: Any) -> str:
-    """压成一行，超长时头尾保留、中间省略，并做定界符消毒。
+    """保留命令原文的换行，超长时头尾保留、中间省略，并做定界符消毒。
 
-    刻意不复用 ``model_advice._clip``：那是私有函数，跨模块够进去用，
-    改一头就会静默改坏另一头。这里要的是同一意图、不同预算
-    （B9 的 prompt 比建议那条宽松，因为它不带 token 行的整行匹配约束）。
+    **换行是 shell 语义，不是排版**：``bash -c 'echo x\\nrm -rf x'`` 与
+    ``bash -c 'echo x rm -rf x'`` 一条会删、一条只打印。老实现先
+    ``" ".join(split())``，把审查器看到命令改成了另一条命令，真机上因此
+    把多行删除误判成「只是 echo」并自动放行。这里必须原样保留。
+
+    刻意不复用 ``model_advice._clip``：那条链路还要防命令伪造模型的
+    整行 token，形状不同；这里只保留命令语义。
     """
-    flat = " ".join(str(text or "").split())
-    for raw, safe in _FENCE_SAFE.items():
-        flat = flat.replace(raw, safe)
-    if len(flat) <= PROMPT_HEAD_CHARS + PROMPT_TAIL_CHARS:
-        return flat
-    omitted = len(flat) - PROMPT_HEAD_CHARS - PROMPT_TAIL_CHARS
-    return (f"{flat[:PROMPT_HEAD_CHARS]}\n"
+    raw = str(text or "").strip()
+    for raw_fence, safe in _FENCE_SAFE.items():
+        raw = raw.replace(raw_fence, safe)
+    if len(raw) <= PROMPT_HEAD_CHARS + PROMPT_TAIL_CHARS:
+        return raw
+    omitted = len(raw) - PROMPT_HEAD_CHARS - PROMPT_TAIL_CHARS
+    return (f"{raw[:PROMPT_HEAD_CHARS]}\n"
             f"…（中间省略 {omitted} 字）…\n"
-            f"{flat[-PROMPT_TAIL_CHARS:]}")
+            f"{raw[-PROMPT_TAIL_CHARS:]}")
 
 
 # ── B11：播报压制审查（2026-11-26） ─────────────────────────────────────

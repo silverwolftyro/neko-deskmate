@@ -55,7 +55,7 @@ from __future__ import annotations
 import html
 from dataclasses import dataclass
 
-from .approval import compact_path
+from .approval import IRREVERSIBLE_CLASSES, compact_path
 from .broadcast import SEVERITY_LABEL
 from .commands import COMMAND_DISPLAY_MAX
 
@@ -180,6 +180,9 @@ class ApprovalRow:
     #: 这条已经等了多久。**不是会话的"最近动静"**——会话可能刚跑完一步，
     #: 而那张卡从一步之前就挂在那儿了。用户问的是"这事等了我多久"。
     wait_age: float = 0.0
+    #: L0 判定的动作类别（``recoverable`` / ``irreversible``）。
+    #: 与严重度独立：可恢复不等于低风险，横幅必须同时看这一维。
+    action_class: str = ""
 
     @property
     def buttons(self) -> dict[str, dict[str, object]]:
@@ -230,15 +233,15 @@ class SessionCard:
         return bool(self.approvals)
 
     def signature(self) -> tuple:
-        # 严重度与命令长度也进来：它们变了，屏幕上那一行就变了
-        # （徽标、截断说明、按钮个数），不变签名就不会重画。
+        # 严重度、动作类别与命令长度也进来：它们变了，屏幕上那一行就变了
+        # （徽标、横幅、截断说明、按钮个数），不变签名就不会重画。
         #
         # 年龄按**分钟**取整——每秒变的话就是每秒一次投递，而这个面板
         # 挂在审批 tick 上（见 ``_sync_waiting_view``）。老实现把年龄整个
         # 漏在签名外，于是「等了 N 分钟」是冻结的：分钟数改了签名不变，
         # 早退那条先 return，update 永远走不到。
         return (self.agent, self.session, self.status,
-                tuple((a.request_id, a.risk, a.command_length)
+                tuple((a.request_id, a.risk, a.action_class, a.command_length)
                       for a in self.approvals),
                 _age_bucket(self.elapsed),
                 tuple(_age_bucket(a.wait_age) for a in self.approvals),
@@ -306,6 +309,7 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
             text=_clip(str(row.get("tool_summary") or "")),
             working_directory=str(row.get("working_directory") or ""),
             risk=str(row.get("risk") or ""),
+            action_class=str(row.get("action_class") or ""),
             command_length=int(row.get("command_length") or 0),
             wait_age=max(0.0, now - created) if created else 0.0,
         ))
@@ -358,10 +362,13 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
     # 面板一次只展开第一张，所以这个顺序就是"先让你看最该看的那张"。
     risk_rank = {"critical": 0, "high": 1, "warn": 2, "notice": 3, "info": 4}
 
-    def card_risk(card: SessionCard) -> int:
+    def card_risk(card: SessionCard) -> tuple[int, int]:
         if not card.approvals:
-            return 99
-        return min(risk_rank.get(row.risk, 98) for row in card.approvals)
+            return (1, 99)
+        irreversible = any(row.action_class in IRREVERSIBLE_CLASSES
+                           for row in card.approvals)
+        return (0 if irreversible else 1,
+                min(risk_rank.get(row.risk, 98) for row in card.approvals))
 
     cards.sort(key=lambda c: (not c.waiting, card_risk(c), -c.elapsed))
     return tuple(cards[:max_sessions])
@@ -520,12 +527,17 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
         # 折叠行：会话 + 状态 + 待审批数 + 一句概括。没有假“点开”按钮——
         # SDK 视图没有 JS 运行时，展开哪张由后端按风险决定。
         pending = f" · {len(card.approvals)} 个待审批" if card.approvals else ""
+        risk_badge = (
+            '<span class="badge risk">高风险</span>'
+            if any(row.action_class in IRREVERSIBLE_CLASSES
+                   for row in card.approvals) else ""
+        )
         detail = card.doing or card.summary
         summary = f" · {html.escape(detail)}" if detail else ""
         return (
             f'<div class="session collapsed {css}">'
             f'<p class="who">{who}<span class="badge {css}">{label}</span>'
-            f'<span class="pending">{pending}</span></p>'
+            f'{risk_badge}<span class="pending">{pending}</span></p>'
             f'<p class="meta">{summary.lstrip(" ·")}</p></div>'
         )
 
@@ -540,7 +552,11 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
                   if card.doing else "")
     where_html = _cwd_html(card.workspace)
     asks = "".join(_ask_html(row) for row in card.approvals)
-    high_risk = any(row.risk in ("critical", "high") for row in card.approvals)
+    high_risk = any(
+        row.risk in ("critical", "high")
+        or row.action_class in IRREVERSIBLE_CLASSES
+        for row in card.approvals
+    )
     risk_html = (
         '<div class="risk-banner">⚠ 高风险：当前请求正在等你确认。</div>'
         if high_risk else ""

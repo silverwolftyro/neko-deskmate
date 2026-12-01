@@ -17,10 +17,12 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
 
+from plugin.plugins.agent_deskmate import codex_hooksetup
 from plugin.plugins.agent_deskmate.codex_hooksetup import (
     CC_RELAY_SCRIPT_NAME,
     CODEX_HOOK_EVENT,
@@ -29,10 +31,10 @@ from plugin.plugins.agent_deskmate.codex_hooksetup import (
     codex_home,
     codex_hooks_path,
     codex_relay_script,
-    installed_codex_relay_path,
     grant_trust,
     hook_trust_hash,
     hook_trust_key,
+    installed_codex_relay_path,
     read_config,
     status,
     trust_state,
@@ -219,6 +221,10 @@ def test_write_is_idempotent_and_backs_up(tmp_path: Path) -> None:
     # 别人的配置被留底了（不是被静默丢掉）
     assert "SessionStart" in Path(first["backup"]).read_text(encoding="utf-8")
 
+    # 别人的配置不只在备份里，合并后也必须留在原文件
+    written_after_first = json.loads(path.read_text(encoding="utf-8"))
+    assert "SessionStart" in written_after_first["hooks"]
+
     second = write_config(path, build_config(script=SCRIPT, port=PORT),
                           backup_dir=backups)
     assert second["ok"] is True
@@ -226,8 +232,150 @@ def test_write_is_idempotent_and_backs_up(tmp_path: Path) -> None:
     written = json.loads(path.read_text(encoding="utf-8"))
     assert len(written["hooks"][CODEX_HOOK_EVENT]) == 1
     assert len(written["hooks"][CODEX_HOOK_EVENT][0]["hooks"]) == 1
+    assert "SessionStart" in written["hooks"]
     # 而它认得回来
     assert codex_relay_script(path) == SCRIPT
+
+
+def test_write_merges_foreign_permission_request_handlers(tmp_path: Path) -> None:
+    path = tmp_path / "hooks.json"
+    foreign = {
+        "type": "command",
+        "command": "someone-elses-tool.exe",
+        "commandWindows": "someone-elses-tool.exe",
+    }
+    original = {
+        "version": 7,
+        "hooks": {
+            CODEX_HOOK_EVENT: [
+                {"matcher": "Bash", "hooks": [foreign]},
+            ],
+            "SessionStart": [{"hooks": []}],
+        },
+    }
+    _write_config(path, original)
+
+    result = write_config(path, build_config(script=SCRIPT, port=PORT))
+    assert result["ok"] is True, result
+    written = json.loads(path.read_text(encoding="utf-8"))
+    assert written["version"] == 7
+    assert written["hooks"]["SessionStart"] == original["hooks"]["SessionStart"]
+    groups = written["hooks"][CODEX_HOOK_EVENT]
+    assert any(group.get("matcher") == "Bash" and group["hooks"] == [foreign]
+               for group in groups)
+    assert codex_relay_script(path) == SCRIPT
+
+
+def test_write_keeps_our_group_index_stable(tmp_path: Path) -> None:
+    """授信 key 含 group/handler 索引；更新不能把旧 key 挪到别人的 hook 上。"""
+    path = tmp_path / "hooks.json"
+    old = build_config(script=Path("C:/tools/old/codex_hook_relay.py"), port=PORT)
+    foreign_group = {"matcher": "Bash", "hooks": [
+        {"type": "command", "command": "foreign-tool.exe"}]}
+    old["hooks"][CODEX_HOOK_EVENT].append(foreign_group)
+    _write_config(path, old)
+    before = hook_trust_key(path)
+
+    result = write_config(path, build_config(script=SCRIPT, port=PORT))
+    assert result["ok"] is True, result
+    written = json.loads(path.read_text(encoding="utf-8"))
+    assert written["hooks"][CODEX_HOOK_EVENT][1] == foreign_group
+    assert hook_trust_key(path) == before
+    assert codex_relay_script(path) == SCRIPT
+
+
+def test_mixed_group_keeps_foreign_and_trust_indices(tmp_path: Path) -> None:
+    path = tmp_path / "hooks.json"
+    foreign = {"type": "command", "command": "foreign-tool.exe"}
+    old = build_config(script=Path("C:/tools/old/codex_hook_relay.py"), port=PORT)
+    mixed = old["hooks"][CODEX_HOOK_EVENT][0]
+    mixed["hooks"].insert(0, foreign)
+    later = {"matcher": "Bash", "hooks": [foreign]}
+    old["hooks"][CODEX_HOOK_EVENT].append(later)
+    _write_config(path, old)
+    before = hook_trust_key(path)
+
+    result = write_config(path, build_config(script=SCRIPT, port=PORT))
+    assert result["ok"] is True, result
+    written = json.loads(path.read_text(encoding="utf-8"))
+    groups = written["hooks"][CODEX_HOOK_EVENT]
+    assert len(groups) == 2
+    assert groups[0]["hooks"][0] == foreign
+    assert groups[1] == later
+    assert hook_trust_key(path) == before
+
+
+def test_write_rejects_nonstandard_json_constants(tmp_path: Path) -> None:
+    path = tmp_path / "hooks.json"
+    path.write_text('{"hooks": {}, "x": NaN}', encoding="utf-8")
+    result = write_config(path, build_config(script=SCRIPT, port=PORT))
+    assert result["ok"] is False
+    assert "非标准 JSON" in result["reason"]
+    assert path.read_text(encoding="utf-8") == '{"hooks": {}, "x": NaN}'
+
+
+def test_write_rejects_foreign_handler_without_command(tmp_path: Path) -> None:
+    path = tmp_path / "hooks.json"
+    _write_config(path, {"hooks": {CODEX_HOOK_EVENT: [
+        {"matcher": "*", "hooks": [
+            {"type": "command", "commandWindows": "foreign.exe"}]}]}})
+    result = write_config(path, build_config(script=SCRIPT, port=PORT))
+    assert result["ok"] is False
+    assert "缺 command" in result["reason"]
+
+
+def test_write_aborts_when_backup_fails(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "hooks.json"
+    _write_config(path, {"hooks": {}})
+    monkeypatch.setattr(codex_hooksetup, "_backup", lambda *_args: None)
+    result = write_config(path, build_config(script=SCRIPT, port=PORT),
+                          backup_dir=tmp_path / "backups")
+    assert result["ok"] is False
+    assert "备份失败" in result["reason"]
+    assert json.loads(path.read_text(encoding="utf-8")) == {"hooks": {}}
+
+
+def test_write_aborts_if_file_changes_during_install(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "hooks.json"
+    _write_config(path, {"hooks": {"SessionStart": [{"hooks": []}]}})
+    changed = '{"hooks": {}}  # changed by user during install\n'
+    real_fsync = os.fsync
+
+    def fsync_then_change(fd: int) -> None:
+        real_fsync(fd)
+        path.write_text(changed, encoding="utf-8")
+
+    monkeypatch.setattr(os, "fsync", fsync_then_change)
+    result = write_config(path, build_config(script=SCRIPT, port=PORT))
+    assert result["ok"] is False
+    assert "装配期间被修改" in result["reason"]
+    assert path.read_text(encoding="utf-8") == changed
+
+
+def test_write_refuses_to_overwrite_invalid_json(tmp_path: Path) -> None:
+    path = tmp_path / "hooks.json"
+    path.write_text("{ 这不是 json", encoding="utf-8")
+    backups = tmp_path / "backups"
+    result = write_config(path, build_config(script=SCRIPT, port=PORT),
+                          backup_dir=backups)
+    assert result["ok"] is False
+    assert "拒绝覆盖" in result["reason"]
+    assert result["backup"] is not None
+    assert Path(result["backup"]).read_text(encoding="utf-8") == "{ 这不是 json"
+    assert path.read_text(encoding="utf-8") == "{ 这不是 json"
+
+
+def test_write_handles_pathological_json_without_crashing(tmp_path: Path) -> None:
+    path = tmp_path / "hooks.json"
+    path.write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+    result = write_config(path, build_config(script=SCRIPT, port=PORT))
+    assert result["ok"] is False
+
+    path.write_text('{"hooks": {}, "x": "\\ud800"}', encoding="utf-8")
+    result = write_config(path, build_config(script=SCRIPT, port=PORT))
+    assert result["ok"] is False
 
 
 def test_write_into_a_directory_that_does_not_exist_yet(tmp_path: Path) -> None:

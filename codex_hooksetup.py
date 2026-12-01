@@ -39,10 +39,12 @@ Windows 上选的是 `command_windows.unwrap_or(command)`
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
 import re
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -198,6 +200,15 @@ def _script_of(command: str) -> Path:
     return Path(kept[1].strip('"'))
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"非标准 JSON 常量：{value}")
+
+
+def _strict_json_loads(text: str) -> Any:
+    """Codex 用严格 JSON；Python 默认接受 NaN/Infinity，这里必须拒绝。"""
+    return json.loads(text, parse_constant=_reject_json_constant)
+
+
 def codex_relay_script(config_path: Any) -> Path | None:
     """读配置文件，返回它引用的中继脚本路径；没有我们的 hook 就返回 None。
 
@@ -208,7 +219,7 @@ def codex_relay_script(config_path: Any) -> Path | None:
     if not path.is_file():
         return None
     try:
-        config = json.loads(path.read_text(encoding="utf-8"))
+        config = _strict_json_loads(path.read_text(encoding="utf-8"))
     except ValueError as exc:
         raise ValueError(f"不是合法 JSON：{exc}") from exc
     found = _iter_our_commands(config)
@@ -223,41 +234,189 @@ def read_config(config_path: Any) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        config = json.loads(path.read_text(encoding="utf-8"))
+        config = _strict_json_loads(path.read_text(encoding="utf-8"))
     except (ValueError, OSError):
         return {}
     return config if isinstance(config, dict) else {}
 
 
+def _handler_is_ours(handler: Any) -> bool:
+    if not isinstance(handler, dict):
+        return False
+    command = str(handler.get("command") or "")
+    command_windows = str(handler.get("commandWindows") or "")
+    return RELAY_MARKER in command or RELAY_MARKER in command_windows
+
+
+def merge_config(existing: dict[str, Any], ours: dict[str, Any]) -> dict[str, Any]:
+    """把我们的 hook **合并**进现有配置，别人的事件与 handler 原样保留。
+
+    只替换带 ``RELAY_MARKER`` 的旧 handler；其他顶层键、其他事件、同事件的
+    外来 group/handler 都不碰。重复装配不会多出一条，也不会把用户配置重置成
+    我们这一小块。形状不合法就抛错——装配不能拿"覆盖"修坏配置。
+    """
+    if not isinstance(existing, dict) or not isinstance(ours, dict):
+        raise ValueError("hooks 配置必须是 JSON 对象")
+    merged = copy.deepcopy(existing)
+    hooks = merged.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        raise ValueError("hooks.json 的 hooks 必须是对象")
+    our_hooks = ours.get("hooks")
+    if not isinstance(our_hooks, dict):
+        raise ValueError("待写入的 hooks 必须是对象")
+    for event, our_groups in our_hooks.items():
+        if not isinstance(our_groups, list):
+            raise ValueError(f"hooks.json 的 {event} 必须是数组")
+        current = hooks.get(event, [])
+        if current is None:
+            current = []
+        if not isinstance(current, list):
+            raise ValueError(f"hooks.json 的 {event} 必须是数组")
+        cleaned: list[Any] = []
+        installed = False
+        for group in current:
+            if not isinstance(group, dict):
+                cleaned.append(group)
+                continue
+            handlers = group.get("hooks")
+            if not isinstance(handlers, list):
+                cleaned.append(group)
+                continue
+            foreign = [handler for handler in handlers
+                       if not _handler_is_ours(handler)]
+            has_ours = any(_handler_is_ours(handler) for handler in handlers)
+            if not has_ours:
+                cleaned.append(group)
+                continue
+            if foreign:
+                # 混合 group 必须在原索引替换我们的 handler，不能删后再追加：
+                # group/handler 索引是 Codex 授信 key 的一部分，挪位会让别人的
+                # 已授信 hook 突然失效。多余重复项才删除。
+                our_indices = [index for index, handler in enumerate(handlers)
+                               if _handler_is_ours(handler)]
+                new_group = copy.deepcopy(group)
+                new_handlers = copy.deepcopy(handlers)
+                our_handlers = our_groups[0].get("hooks", []) if our_groups else []
+                if our_handlers:
+                    new_handlers[our_indices[0]] = copy.deepcopy(our_handlers[0])
+                for index in reversed(our_indices[1:]):
+                    del new_handlers[index]
+                new_group["hooks"] = new_handlers
+                cleaned.append(new_group)
+                installed = True
+            else:
+                # 整个 group 都是我们的：原位替换，group/handler 索引不变，
+                # 旧授信 key 不会突然指向别人的 hook。
+                if not installed:
+                    cleaned.extend(copy.deepcopy(our_groups))
+                    installed = True
+        if not installed:
+            cleaned.extend(copy.deepcopy(our_groups))
+        hooks[event] = cleaned
+    return merged
+
+
+def _validate_hooks_config(config: dict[str, Any]) -> None:
+    """写入前验证 Codex 最小 schema，避免把本来可用的配置配成整份不可解析。"""
+    hooks = config.get("hooks")
+    if not isinstance(hooks, dict):
+        raise ValueError("hooks.json 的 hooks 必须是对象")
+    for event, groups in hooks.items():
+        if not isinstance(groups, list):
+            raise ValueError(f"hooks.json 的 {event} 必须是数组")
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                raise ValueError(f"hooks.json 的 {event} group 必须带 hooks 数组")
+            for handler in group["hooks"]:
+                if not isinstance(handler, dict):
+                    raise ValueError(f"hooks.json 的 {event} handler 必须是对象")
+                if str(handler.get("type") or "command") == "command":
+                    command = handler.get("command")
+                    if not isinstance(command, str) or not command.strip():
+                        raise ValueError(
+                            f"hooks.json 的 {event} handler 缺 command；"
+                            "Codex 会拒绝整份配置")
+
+
 def write_config(config_path: Any, config: dict[str, Any],
                  backup_dir: Any = None) -> dict[str, Any]:
-    """写配置。**幂等**：重复写是替换，不会多出一条 hook。
+    """合并写入我们的 hook，幂等、备份、同目录临时文件原子替换。
 
-    写之前先备份到 `backup_dir`（原本没有文件就不备份）。
-    自检不过就不写：装一条跑不起来的 command hook，等于让用户每次审批
-    都看一次报错，比不装更糟（`hooksetup.install_hook` 同一条理由）。
+    现有文件不是合法 JSON 时**拒绝覆盖**。写入失败不会留下半份配置：
+    先写同目录临时文件并 ``fsync``，再用 ``os.replace`` 原子换上去。
     """
     path = Path(config_path)
+    if path.is_symlink():
+        return {"ok": False, "config_file": str(path), "backup": None,
+                "reason": "hooks.json 是符号链接，拒绝替换；请先改为普通文件"}
+    if path.exists() and path.stat().st_nlink > 1:
+        return {"ok": False, "config_file": str(path), "backup": None,
+                "reason": "hooks.json 有多个硬链接，拒绝原子替换；请先解除硬链接"}
+    existing: dict[str, Any] = {}
+    original_bytes: bytes | None = None
+    if path.is_file():
+        try:
+            original_bytes = path.read_bytes()
+            loaded = _strict_json_loads(original_bytes.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+            backup = (_backup(path, Path(backup_dir), original_bytes)
+                      if original_bytes is not None and backup_dir is not None
+                      else None)
+            return {"ok": False, "config_file": str(path), "backup": backup,
+                    "reason": f"现有 {path} 不是合法 JSON，拒绝覆盖（{exc}）"}
+        if not isinstance(loaded, dict):
+            backup = (_backup(path, Path(backup_dir), original_bytes)
+                      if original_bytes is not None and backup_dir is not None
+                      else None)
+            return {"ok": False, "config_file": str(path), "backup": backup,
+                    "reason": f"现有 {path} 不是 JSON 对象，拒绝覆盖"}
+        existing = loaded
+    try:
+        merged = merge_config(existing, config)
+        _validate_hooks_config(merged)
+    except ValueError as exc:
+        return {"ok": False, "config_file": str(path), "backup": None,
+                "reason": str(exc)}
     backup = None
-    if path.is_file() and backup_dir is not None:
-        backup = _backup(path, Path(backup_dir))
+    if original_bytes is not None and backup_dir is not None:
+        backup = _backup(path, Path(backup_dir), original_bytes)
+        if backup is None:
+            return {"ok": False, "config_file": str(path), "backup": None,
+                    "reason": "备份失败，拒绝写入 hooks.json"}
+    temporary: str | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n",
-                        encoding="utf-8")
-    except OSError as exc:
+        fd, temporary = tempfile.mkstemp(prefix=path.name + ".",
+                                         suffix=".tmp", dir=path.parent)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(merged, ensure_ascii=False, indent=2) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        current_bytes = path.read_bytes() if path.exists() else None
+        if current_bytes != original_bytes:
+            return {"ok": False, "config_file": str(path), "backup": backup,
+                    "reason": f"{path} 在装配期间被修改，已中止写入；请重试"}
+        os.replace(temporary, path)
+        temporary = None
+    except (OSError, UnicodeEncodeError) as exc:
         return {"ok": False, "config_file": str(path), "backup": backup,
                 "reason": f"写不进 {path}（{type(exc).__name__}）：{exc}"}
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
     return {"ok": True, "config_file": str(path), "backup": backup}
 
 
-def _backup(path: Path, backup_dir: Path) -> str | None:
-    """备份旧配置。备份失败**不阻止写入**——那是用户的全局文件，
+def _backup(path: Path, backup_dir: Path, content: bytes) -> str | None:
+    """备份实际读到的旧配置字节。备份失败**不阻止写入**——那是用户的全局文件，
     为了留个副本把它整个写失败更糟。"""
     try:
         backup_dir.mkdir(parents=True, exist_ok=True)
-        target = backup_dir / f"{path.name}.{int(time.time())}.bak"
-        target.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+        target = backup_dir / f"{path.name}.{time.time_ns()}.bak"
+        target.write_bytes(content)
         return str(target)
     except OSError:
         return None
