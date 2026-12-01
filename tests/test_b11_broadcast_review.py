@@ -248,6 +248,13 @@ def test_warn_and_notice_are_reviewable(command: str) -> None:
     assert _reviewable_broadcast(hit) is True
 
 
+def test_overlong_and_unclosed_commands_are_not_sent_to_batch_review() -> None:
+    from plugin.plugins.agent_deskmate import _reviewable_broadcast
+
+    assert _reviewable_broadcast(_hit("rm -rf " + "x" * 500 + " build")) is False
+    assert _reviewable_broadcast(_hit('rm -rf "build')) is False
+
+
 def test_failure_rule_hits_are_reviewable_too() -> None:
     """失败类也能送审——"请求失败（状态 400）"同样可能是噪音。"""
     from plugin.plugins.agent_deskmate import _reviewable_broadcast

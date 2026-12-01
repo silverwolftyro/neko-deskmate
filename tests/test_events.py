@@ -426,7 +426,9 @@ def test_gateway_tolerates_bad_status() -> None:
     for bad in (None, "x"):
         event = parse_gateway_row(dict(GATEWAY_OK_ROW, status_code=bad))
         assert event is not None
-        assert event.event == EVENT_TURN_END
+        assert event.event == EVENT_ERROR
+        assert event.is_error is True
+        assert event.status_code is None
 
 
 def test_gateway_rejects_non_dict() -> None:

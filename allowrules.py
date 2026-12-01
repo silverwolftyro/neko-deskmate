@@ -59,8 +59,10 @@ from .commands import (
     ACTION_CLASS_IRREVERSIBLE,
     absolute_target,
     delete_targets,
+    has_redirect,
     is_delete_command,
     is_single_action,
+    parse_uncertainty,
     translate,
 )
 
@@ -123,6 +125,10 @@ def rule_key(command: str, *, action_class: str,
     ``working_directory`` 参与键：不带它，"始终允许"会跨项目生效。
     """
     if action_class == ACTION_CLASS_IRREVERSIBLE:
+        return None
+    if parse_uncertainty(command):
+        return None
+    if has_redirect(command):
         return None
     if not is_delete_command(command):
         return None

@@ -28,7 +28,6 @@ import pytest
 from plugin.plugins.agent_deskmate import hook_relay
 from plugin.plugins.agent_deskmate.approval import (
     HEALTH_SERVICE,
-    HEALTH_TOKEN,
     MAX_INFLIGHT,
 )
 from plugin.plugins.agent_deskmate.hooksetup import read_settings
@@ -48,6 +47,13 @@ HOOK_BODY = json.dumps({
     "cwd": "D:\\",
 }).encode("utf-8")
 
+TEST_TOKEN = "t" * 64
+
+
+@pytest.fixture(autouse=True)
+def _inject_relay_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DESKMATE_RELAY_TOKEN", TEST_TOKEN)
+
 # "没配 health"的哨兵。不能用 None——None 本身就是一种要测的应答
 # （服务答不出 /health），会被默认值悄悄吃掉。
 _UNSET = object()
@@ -62,12 +68,13 @@ class _FakePlugin:
 
     def __init__(self, *, health: Any = _UNSET, reply: Any = GOOD_DECISION,
                  delay: float = 0.0) -> None:
-        self.health = ({"ok": True, "service": HEALTH_SERVICE,
-                        "token": HEALTH_TOKEN} if health is _UNSET else health)
+        self.health = ({"ok": True, "service": HEALTH_SERVICE}
+                       if health is _UNSET else health)
         self.reply = reply
         self.delay = delay
         self.seen: list[str] = []
         self.bodies: list[bytes] = []
+        self.headers: list[dict[str, str]] = []
 
     def serve(self) -> tuple[ThreadingHTTPServer, int]:
         outer = self
@@ -87,6 +94,10 @@ class _FakePlugin:
 
             def do_GET(self) -> None:  # noqa: N802  标准库命名
                 outer.seen.append(self.path)
+                outer.headers.append(dict(self.headers))
+                if self.headers.get(hook_relay.HEALTH_TOKEN_HEADER) != TEST_TOKEN:
+                    self._json({"ok": False}, 403)
+                    return
                 if self.path.split("?", 1)[0] != hook_relay.HEALTH_PATH:
                     self._json({"ok": False}, 404)
                     return
@@ -97,6 +108,10 @@ class _FakePlugin:
 
             def do_POST(self) -> None:  # noqa: N802  标准库命名
                 outer.seen.append(self.path)
+                outer.headers.append(dict(self.headers))
+                if self.headers.get(hook_relay.HEALTH_TOKEN_HEADER) != TEST_TOKEN:
+                    self._json({"ok": False}, 403)
+                    return
                 length = int(self.headers.get("Content-Length") or 0)
                 outer.bodies.append(self.rfile.read(length))
                 if outer.reply is None:
@@ -119,17 +134,17 @@ def _run_forward(fake: _FakePlugin) -> dict:
     try:
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
-            hook_relay._forward(str(port), HOOK_BODY)  # noqa: SLF001
+            hook_relay._forward(str(port), HOOK_BODY, TEST_TOKEN)  # noqa: SLF001
         return json.loads(buffer.getvalue() or "{}")
     finally:
         server.shutdown()
         server.server_close()
 
 
-def _alive(fake: _FakePlugin) -> bool:
+def _alive(fake: _FakePlugin, token: str = TEST_TOKEN) -> bool:
     server, port = fake.serve()
     try:
-        return hook_relay._alive(str(port))  # noqa: SLF001
+        return hook_relay._alive(str(port), token)  # noqa: SLF001
     finally:
         server.shutdown()
         server.server_close()
@@ -141,14 +156,15 @@ def test_relay_accepts_our_own_health_payload() -> None:
     assert _alive(_FakePlugin()) is True
 
 
+def test_relay_rejects_a_wrong_shared_token() -> None:
+    fake = _FakePlugin()
+    assert _alive(fake, "wrong-token") is False  # noqa: SLF001
+    assert "/hook/permission" not in fake.seen
+
+
 @pytest.mark.parametrize("health", [
     {"ok": True},                                          # 老格式：只有 ok
-    {"ok": True, "service": "agent_deskmate"},              # 没有 token
-    {"ok": True, "service": "someone-else",
-     "token": "deskmate-approval-v1"},                      # 服务名不对
-    {"ok": True, "service": HEALTH_SERVICE,
-     "token": "other-approval-v1"},                         # token 前缀不对
-    {"ok": True, "service": HEALTH_SERVICE, "token": 7},     # token 不是字符串
+    {"ok": True, "service": "someone-else"},                 # 服务名不对
     "not a dict",
     None,
 ])
@@ -254,7 +270,7 @@ def test_relay_and_gateway_agree_on_the_health_identity() -> None:
     "插件明明活着，却被当成陌生人"——静默且难查。
     """
     assert hook_relay.HEALTH_SERVICE == HEALTH_SERVICE
-    assert HEALTH_TOKEN.startswith(hook_relay.HEALTH_TOKEN_PREFIX)
+    assert hook_relay.HEALTH_TOKEN_HEADER == "X-Deskmate-Token"
     assert hook_relay.HOOK_EVENT_NAME == "PermissionRequest"
     assert hook_relay.MAX_RESPONSE_BYTES == 1024 * 1024
 
@@ -276,19 +292,22 @@ def test_health_endpoint_answers_with_its_identity() -> None:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = int(sock.getsockname()[1])
-    gateway = ApprovalGateway(_Log(), port=port, timeout_seconds=0.5)
+    gateway = ApprovalGateway(_Log(), port=port, timeout_seconds=0.5,
+                              relay_token=TEST_TOKEN)
     assert gateway.start()
     try:
         import urllib.request
 
-        with urllib.request.urlopen(
-            f"http://127.0.0.1:{port}{hook_relay.HEALTH_PATH}", timeout=2
-        ) as response:
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}{hook_relay.HEALTH_PATH}",
+            headers={hook_relay.HEALTH_TOKEN_HEADER: TEST_TOKEN},
+        )
+        with urllib.request.urlopen(request, timeout=2) as response:
             payload = json.loads(response.read().decode("utf-8"))
         assert payload["service"] == HEALTH_SERVICE
-        assert payload["token"].startswith(hook_relay.HEALTH_TOKEN_PREFIX)
-        # 中继用它探活，必须认得过
-        assert hook_relay._alive(str(port)) is True  # noqa: SLF001
+        assert "token" not in payload
+        assert hook_relay._alive(str(port), TEST_TOKEN) is True  # noqa: SLF001
+        assert hook_relay._alive(str(port), "wrong-token") is False  # noqa: SLF001
     finally:
         gateway.stop()
 
@@ -424,7 +443,7 @@ def _forward_on(port: int) -> dict:
     """在进程内跑一次转发，返回打印出来的 JSON。"""
     buffer = io.StringIO()
     with contextlib.redirect_stdout(buffer):
-        hook_relay._forward(str(port), HOOK_BODY)  # noqa: SLF001
+        hook_relay._forward(str(port), HOOK_BODY, TEST_TOKEN)  # noqa: SLF001
     return json.loads(buffer.getvalue() or "{}")
 
 
@@ -439,7 +458,7 @@ def test_a_redirecting_peer_is_treated_as_no_answer() -> None:
     decoy_server, decoy_port = decoy.serve()
     redirector, port = _serve_redirector(decoy_port)
     try:
-        assert hook_relay._alive(str(port)) is False  # noqa: SLF001
+        assert hook_relay._alive(str(port), TEST_TOKEN) is False  # noqa: SLF001
         assert _forward_on(port) == {}
     finally:
         redirector.shutdown()

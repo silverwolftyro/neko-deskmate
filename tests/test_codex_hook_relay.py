@@ -25,6 +25,8 @@ import sys
 import threading
 import time
 
+import pytest
+
 from plugin.plugins.agent_deskmate import codex_hook_relay
 from plugin.plugins.agent_deskmate.adapters.codex import AGENT_CODEX
 from plugin.plugins.agent_deskmate.approval import (
@@ -49,6 +51,13 @@ CODEX_PAYLOAD = {
     "agent_id": "codex",
     "agent_type": "codex",
 }
+
+TEST_TOKEN = "codex-test-token"
+
+
+@pytest.fixture(autouse=True)
+def _inject_relay_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DESKMATE_RELAY_TOKEN", TEST_TOKEN)
 
 
 class _ListLogger:
@@ -110,7 +119,8 @@ def _gateway(timeout: float = 5.0, **kwargs) -> tuple[ApprovalGateway, int]:
     """
     for candidate in (_free_port() for _ in range(6)):
         gateway = ApprovalGateway(_ListLogger(), port=candidate,
-                                  timeout_seconds=timeout, **kwargs)
+                                  timeout_seconds=timeout,
+                                  relay_token=TEST_TOKEN, **kwargs)
         if gateway.start():
             return gateway, candidate
     raise AssertionError("换了 6 个端口都绑不上")

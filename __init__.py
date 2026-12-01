@@ -29,6 +29,7 @@ import subprocess
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -105,7 +106,7 @@ from .approval import (
     warning_key,
     warning_mode_for_tier,
 )
-from .auto_review import REVIEW_BATCH_MAX, AutoReviewer
+from .auto_review import REVIEW_BATCH_MAX, REVIEW_MAX_COMMAND_CHARS, AutoReviewer
 from .broadcast import (
     NOTICE_MERGE_SECONDS,
     NOTICE_PRIORITY,
@@ -137,6 +138,7 @@ from .commands import (
     command_length,
     destroys_irreversible_state,
     opacity_is_the_only_reason,
+    parse_uncertainty,
 )
 from .events import (
     AGENT_CLAUDE_CODE,
@@ -152,6 +154,7 @@ from .gated import (
 )
 from .hookhealth import SERVICE_DOWN, classify_hook, refine_with_relay
 from .hooksetup import (
+    ensure_relay_token,
     install_hook,
     installed_hook,
     relay_matches,
@@ -266,6 +269,68 @@ SPEAK_TEST_MAX = 80
 # 这个队列只是兜持续洪水的。超顶时丢**最旧**的——正在发生的动作比
 # 30 秒前发生过的更值得被看见，而两边都还在审计里可查。
 MAX_PENDING_PUSHES = 50
+
+# 积压任务超过这个年龄直接丢弃：恢复/重载时不应该把几分钟前的旧播报
+# 一次性倒出来。审计仍保留事实，Hub 只显示真正发成功的通知。
+PUSH_JOB_TTL_SECONDS = 15.0
+# 自动放行通知的最低间隔；同一批只播一条，其余去审计看。
+AUTO_ALLOW_NOTICE_INTERVAL = 5.0
+
+
+def _prune_pending_jobs(jobs: list[Callable[[], str]], now: float) -> list[Callable[[], str]]:
+    """丢掉超过 TTL 的旧任务，避免恢复时集中释放。"""
+    return [
+        job for job in jobs
+        if now - float(getattr(job, "created_at", now)) <= PUSH_JOB_TTL_SECONDS
+    ]
+
+
+@dataclass
+class _PushJob:
+    """带创建时间的推送任务；旧任务在恢复时直接过期。"""
+
+    fn: Callable[[], str]
+    created_at: float
+
+    def __call__(self) -> str:
+        return self.fn()
+
+
+class _NoticeJob:
+    """执行时才决定是否语音，并在真正发送成功后记入 Hub。"""
+
+    def __init__(self, plugin: "AgentDeskmatePlugin", notice: Notice, *,
+                 created_at: float, voice_on: bool, has_key: bool) -> None:
+        self.plugin = plugin
+        self.notice = notice
+        self.created_at = created_at
+        self.voice_on = voice_on
+        self.has_key = has_key
+
+    def __call__(self) -> str:
+        plugin = self.plugin
+        broadcaster = plugin._broadcaster
+        if broadcaster is None:
+            return "dropped"
+        speakable = (_should_speak(self.notice) and self.has_key
+                     and self.voice_on and broadcaster.speak)
+        behavior = broadcaster.resolve_ai_behavior() if speakable else "blind"
+        if speakable and behavior == "respond":
+            result = _speak_notice(
+                plugin.push_message, self.notice,
+                source=SOURCE, logger=plugin.logger)
+            sent = isinstance(result, tuple) and len(result) == 2 \
+                and result[1] == "sent"
+        else:
+            result = broadcast_notice(
+                plugin.push_message, self.notice,
+                source=SOURCE, logger=plugin.logger,
+                ai_behavior=behavior)
+            sent = result == "sent"
+        if sent:
+            plugin._recent_notices.append(self.notice.headline)
+            return "sent"
+        return "dropped"
 
 # 单个观测源连续失败时，日志最短间隔多少秒（B4）。
 # 网关库锁是**持续状态**：不限制的话每 3 秒一条 warning，
@@ -762,7 +827,12 @@ def _reviewable_broadcast(hit: RuleHit) -> bool:
     而被压掉的是一次不可恢复的销毁（提交历史 + 全部未提交工作）。
     它两难（刚 clone 完删是常规），所以不升红字，但**不许没人看就过去**。
     """
-    if destroys_irreversible_state(hit.command or hit.summary):
+    command = hit.command or hit.summary
+    if parse_uncertainty(command):
+        return False
+    if len(command) > REVIEW_MAX_COMMAND_CHARS:
+        return False
+    if destroys_irreversible_state(command):
         return False
     if hit.severity in _REVIEWABLE_SEVERITIES:
         return True
@@ -905,7 +975,7 @@ def _hits_for_event(event: UnifiedEvent, mine_roots: list[Path] = ()) -> list[Ru
             hit = evaluate_delegation(attributed)
             if hit is not None:
                 hits.append(hit)
-        elif attributed.command:
+        elif attributed.command and not parse_uncertainty(attributed.command):
             # **逐删除段**判（2026-11-26）。一条 Bash 里
             # ``rm -rf a; rm -rf b; rm -rf c`` 只产一条命中的后果不只是
             # "少播几条"——审查也只有一个项，模型对整批点头就把三条一起
@@ -1020,6 +1090,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # 最近几条通知，喂 AgentHUD 任务卡的"最近发生"那一块。
         # **只存 Notice**（detail 本来就是类别级、不含命令行），不存命令原文。
         self._recent_notices: deque = deque(maxlen=5)
+        self._last_auto_allow_notice_at = 0.0
         # 「在等你」面板的总开关。**在 _poll_once 里刷新而不是 approval_tick
         # 里读**：approval_tick 是 1 秒一轮，每轮 dump 一次配置会把
         # ``_plugin_config()`` 的调用率翻三倍，而这个开关几年才动一次，
@@ -1137,6 +1208,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # 静默到无迹可查就是另一回事了。
         # ``deque(maxlen=…)`` 自带淘汰，``append`` 原子，工作线程直接写不用加锁。
         self._review_log: deque[dict[str, Any]] = deque(maxlen=REVIEW_LOG_LIMIT)
+        # 恢复/重载不继承旧播报队列与 Hub 流水，避免打开瞬间集中释放。
+        self._recent_notices.clear()
+        self._last_auto_allow_notice_at = 0.0
+        self._waiting_signature = None
+        self._waiting_failed_at = 0.0
 
     # ── 生命周期 ───────────────────────────────────────────────────────────
     # startup 用 async def、shutdown 用 def，刻意对齐官方 memo_reminder 的写法：
@@ -1148,6 +1224,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
 
     @lifecycle(id="startup")
     async def on_startup(self, **_):
+        # 宿主复用插件实例时，不继承上一轮关闭前的积压任务与 Hub 流水。
+        self._reset_watch_state()
         self._started_at = time.time()
         self.logger.info(
             "同桌猫启动 plugin_id={} source={} stage={} 代码={}",
@@ -1197,6 +1275,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         self._approval = ApprovalGateway(
             self.logger,
             port=port,
+            relay_token=ensure_relay_token(self.data_path()),
             timeout_seconds=max(1.0, timeout),
             retention_seconds=max(60.0, retention),
             ai_judgement=_to_bool(section.get("ai_judgement"), False),
@@ -1309,34 +1388,31 @@ class AgentDeskmatePlugin(NekoPluginBase):
             self.logger.info(
                 "Codex 的 hooks 配置（{}）里没有同桌猫的审批中继，跳过", config)
             return
-        source = self.plugin_dir / CODEX_RELAY_SCRIPT_NAME
-        if not source.is_file():
-            self.logger.error(
-                "Codex 审批中继的源码不在插件目录里（{}），无法同步", source)
-            return
-        # **先判断要不要重写，再重写**：``sync_relay`` 的返回值在
-        # "本来就一致"和"刚刚重写过"两种情况下是同一个 ``(True, "")``
-        # （`hooksetup.sync_relay` 的契约），光看它分不出是哪种。
-        # 而"刚刚重写过"值得说一句——用户该知道为什么行为变了
-        # （`hooksetup.relay_matches` 的 docstring 写的就是这件事）。
+        sources = [(self.plugin_dir / name, referenced.with_name(name))
+                   for name in (CODEX_RELAY_SCRIPT_NAME, CC_RELAY_SCRIPT_NAME)]
+        for source, _target in sources:
+            if not source.is_file():
+                self.logger.error(
+                    "Codex 审批中继的源码不在插件目录里（{}），无法同步", source)
+                return
         try:
-            stale = not relay_matches(source, referenced)
-            ok, why = sync_relay(source, referenced)
+            for source, target in sources:
+                stale = not relay_matches(source, target)
+                ok, why = sync_relay(source, target)
+                if not ok:
+                    self.logger.error(
+                        "Codex 审批中继副本写不进 {}：{}。Codex 的审批请求会全部落空",
+                        target, why)
+                    return
+                if stale:
+                    self.logger.warning(
+                        "Codex 审批中继副本（{}）与插件里的版本不一致，已自动重写。"
+                        "codex 的 hook 指向的就是它，所以下一次审批起就用上新版",
+                        target)
         except OSError as exc:
             self.logger.error(
-                "同步 Codex 审批中继到 {} 失败（{}）：{}",
-                referenced, type(exc).__name__, exc)
+                "同步 Codex 审批中继失败（{}）：{}", type(exc).__name__, exc)
             return
-        if not ok:
-            self.logger.error(
-                "Codex 审批中继副本写不进 {}：{}。Codex 的审批请求会全部落空",
-                referenced, why)
-            return
-        if stale:
-            self.logger.warning(
-                "Codex 审批中继副本（{}）与插件里的版本不一致，已自动重写。"
-                "codex 的 hook 指向的就是它，所以下一次审批起就用上新版",
-                referenced)
 
     def _log_first_run_hint(self, config: dict[str, Any]) -> None:
         """首启引导：没声明 mine roots 就在日志里提示一次。
@@ -1422,6 +1498,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
     @lifecycle(id="shutdown")
     def on_shutdown(self, **_):
         self.logger.info("同桌猫关闭")
+        self._reset_watch_state()
         if self._approval is not None:
             self._approval.stop()
             self._approval = None
@@ -1504,10 +1581,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # （发现层有存在性门槛，没装就什么都不建）。
         opencode_db = _expand(section.get("opencode_db"))             or observed_data_path("opencode")
         opencode_ok = opencode_db is not None and opencode_db.is_file()
-        if not transcript_ok and not gateway_ok:
+        if not transcript_ok and not gateway_ok and not codex_ok and not opencode_ok:
             self.logger.warning(
-                "两个观测源都不可用（transcript={} gateway={}），本轮跳过",
+                "所有观测源都不可用（transcript={} gateway={} codex={} opencode={}），本轮跳过",
                 projects_dir or "未配置", db_path or "未配置",
+                codex_dir or "未配置", opencode_db or "未配置",
             )
             # 一个都配不了也要记状态：否则 status 永远显示"未启动"，
             # 而真实原因是没配路径（B6）。
@@ -1515,6 +1593,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 "path_missing" if projects_dir is not None else "unconfigured")
             self._source_state["gateway_metadata"] = (
                 "path_missing" if db_path is not None else "unconfigured")
+            self._source_state["codex_rollout"] = (
+                "path_missing" if codex_dir is not None else "unconfigured")
+            self._source_state["opencode_db"] = (
+                "path_missing" if opencode_db is not None else "unconfigured")
             return None
 
         coalesce_seconds = _to_number(config.get("coalesce_seconds"), 60.0)
@@ -1826,6 +1908,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
             blocked.add((agent, session))
         return blocked
 
+    def _prune_pending_pushes(self, now: float) -> None:
+        """丢掉超过 TTL 的旧任务，避免恢复时集中释放。"""
+        self._pending_pushes = _prune_pending_jobs(self._pending_pushes, now)
+
     def _poll_once(self, config: dict[str, Any]) -> list[str]:
         """扫一轮观测源 → 跑规则 → 喂状态机 → 播报。同步函数，由 timer 丢进线程执行。
 
@@ -1906,8 +1992,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # 放在这里而不是 tracker 里：tracker 的指纹去重按会话记账是对的
         # （每个会话自己的状态没被污染），要合并的是"用户看到几条"。
         # 代价是最晚一条晚一个窗口，见 broadcast.NoticeMerger 的文档。
-        notices = self._merger.offer(notices, time.time())
+        now = time.time()
+        notices = self._merger.offer(notices, now)
 
+        # 恢复/重载后，过期任务直接丢弃；审计仍保留事实。
+        self._pending_pushes = _prune_pending_jobs(self._pending_pushes, now)
         # 规则层排在通知层**前面**：删除/下派是安全信号，撞上条数上限时该被
         # 推迟的是进度播报，不是"它刚删了文件"。tracker 的 Notice 本就按
         # fingerprint 去过重、按窗口合并，天然稀疏，晚 3 秒无感。
@@ -1917,7 +2006,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # B11：上一轮送去审查的结论先落地。** survivor 排在 pending 之后、
         # 新事件之前**——它是上一轮就该发的，不该被这一轮的新事件挤掉位置。
         for hit in self._drain_review_survivors():
-            jobs.append(partial(broadcaster.broadcast, hit, already_coalesced=True))
+            jobs.append(_PushJob(
+                partial(broadcaster.broadcast, hit, already_coalesced=True), now))
 
         reviewer = _broadcast_reviewer(config)
         for event in events:
@@ -1953,46 +2043,14 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 #
                 # 对非 critical、以及对真有危险目标在里面的 critical，
                 # 这个函数是恒等的，一格不动。
-                jobs.append(partial(broadcaster.broadcast,
-                                    _downgrade_unconfirmed_critical(hit)))
+                jobs.append(_PushJob(partial(
+                    broadcaster.broadcast,
+                    _downgrade_unconfirmed_critical(hit)), now))
         for notice in notices:
-            # 任务卡的"最近发生"那一块。**只存 headline**（它本来就是类别级、
-            # 不含命令行），不存命令原文——隐私红线在那儿，面板再方便也不绕。
-            self._recent_notices.append(notice.headline)
-            # 要不要**让 Yui 开口念**——一处决定，见 ``_should_speak``。
-            #
-            # 这三类（跑完 / 出事 / 在等）**和普通播报走同一道总开关**
-            # ``broadcast_speak``，另外再由 ``progress.voice`` 单独放行
-            # （2026-11-28 删掉 ``force=`` 之前，这里是用 force 绕过总开关的）。
-            #
-            # 为什么不能再绕：用户在面板上关掉「让猫娘说一说」，
-            # 文案承诺的是「切换播报是只出文字，还是让猫娘用她自己的话
-            # 复述一遍」——绕过之后她照旧开口，那句话就是假的。
-            # 同意闸门上不该有 override 参数；功能要放行走它自己的开关。
-            #
-            # **总开关默认关的后果**：不配面板那一项的话，这三类只出文字。
-            # 这是删掉绕过的**应有代价**，不是回归——开关的含义一直写在
-            # 面板上，只是以前代码没照它做。要语音，去面板把
-            # 「让猫娘说一说」打开（要 key，红线 3）。
-            wants_speak = _should_speak(notice)
-            speakable = (wants_speak and has_key and voice_on
-                         and self._broadcaster.speak)
-            # **没决定要念的时候，behavior 必须是 blind**——不能先算
-            # ``resolve_ai_behavior()`` 再拿 ``speakable`` 决定走哪条路。
-            # 那条路上 behavior 会被原样传给 ``broadcast_notice``，
-            # 于是"不念"的通知顶着 respond 发出去。
-            # 2026-11-28 实测：``progress.voice = false`` 时她照旧开口，
-            # 因为 ``resolve_ai_behavior`` 不知道 voice 这一层
-            # （以前靠 force=False 顺带把它按成 blind，是碰对的，不是设计）。
-            behavior = (broadcaster.resolve_ai_behavior()
-                        if speakable else "blind")
-            if speakable and behavior == "respond":
-                jobs.append(partial(_speak_notice, self.push_message, notice,
-                                    source=SOURCE, logger=self.logger))
-            else:
-                jobs.append(partial(broadcast_notice, self.push_message, notice,
-                                    source=SOURCE, logger=self.logger,
-                                    ai_behavior=behavior))
+            # 执行时才决定语音、发送成功后才记 Hub；恢复时过期任务不会留下流水。
+            jobs.append(_NoticeJob(
+                self, notice, created_at=now,
+                voice_on=voice_on, has_key=has_key))
 
         outcomes: list[str] = []
         for job in jobs:
@@ -2169,8 +2227,16 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 await self._create_approval_card(pending)
             for pending in self._approval.settle_pending_cards():
                 await self._settle_approval_card(pending)
-            for pending in self._approval.take_auto_allowed():
-                await self._announce_auto_allow(pending)
+            auto_allowed = list(self._approval.take_auto_allowed())
+            if auto_allowed:
+                now = time.time()
+                if now - self._last_auto_allow_notice_at >= AUTO_ALLOW_NOTICE_INTERVAL:
+                    await self._announce_auto_allow(auto_allowed[0])
+                    self._last_auto_allow_notice_at = now
+                if len(auto_allowed) > 1:
+                    self.logger.info(
+                        "本轮 {} 条自动放行，仅播报 1 条，其余详见审批审计",
+                        len(auto_allowed))
             await self._sync_waiting_view(time.time(), lanlan=_lanlan_of(_ctx))
         except Exception as exc:  # noqa: BLE001  一轮失败不能杀死 timer
             self.logger.warning("审批卡片处理异常（{}）：{}", type(exc).__name__, exc)
@@ -2204,7 +2270,22 @@ class AgentDeskmatePlugin(NekoPluginBase):
         **不需要 key**：``create_view`` 底层是 ``push_message`` 的 blind 分支，
         不走模型。所以零 key 用户也看得见这一栏——它不是"解释类功能"。
         """
-        if self._approval is None or not self._waiting_view_on:
+        if self._approval is None:
+            return
+        if not self._waiting_view_on:
+            if self._waiting_view_id is not None:
+                try:
+                    await self.ctx.get_view(
+                        self._waiting_view_id,
+                        target_lanlan=self._waiting_lanlan).close()
+                except Exception as exc:  # noqa: BLE001 关闭失败下轮再试
+                    self.logger.warning("关闭「在等你」面板失败（{}）：{}",
+                                        type(exc).__name__, exc)
+                    return
+                self._waiting_view_id = None
+                self._waiting_lanlan = None
+                self._waiting_signature = None
+                self.logger.info("「在等你」面板已关闭（设置中已撤下）")
             return
         # 会话状态来自 tracker（谁在跑、灯是什么、这一轮用了什么），
         # 待决审批来自 gateway（谁在等）。两侧各管一半，拼起来才是那张卡。
@@ -2519,6 +2600,69 @@ class AgentDeskmatePlugin(NekoPluginBase):
             chosen = ADVICE_STATE_FALLBACK
         return {"state": chosen, "conclusion": CONCLUSION_UNSURE,
                 "reason": "", "basis": ""}
+
+    async def _explanation_review(self, pending: Any) -> dict[str, str]:
+        """「这是什么」的按需模型复核；只解释，绝不参与审批回填。"""
+        cached = getattr(pending, "explain_review", None)
+        if cached is not None:
+            return cached
+        advisor = self._advisor
+        if advisor is None or not advisor.enabled:
+            result = {"state": STATE_DISABLED,
+                      "note": "未开启模型建议，只能展示规则层能讲准的事实。"}
+        elif not self._approval.authorized_scopes():
+            result = {"state": STATE_UNAUTHORIZED,
+                      "note": "尚未授权模型建议，只能展示规则层事实。"}
+        else:
+            gap = advisor.missing()
+            if gap:
+                result = {"state": STATE_NO_KEY,
+                          "note": "未配 key，无法做语义复核；仍可查看规则事实。"}
+            else:
+                loop = asyncio.get_running_loop()
+                try:
+                    if self._advice_pool is not None:
+                        review = await loop.run_in_executor(
+                            self._advice_pool,
+                            lambda: advisor.explain(
+                                tool_name=pending.request.tool_name,
+                                command=_command_of(pending.request),
+                                cwd=pending.request.working_directory or "",
+                                severity=pending.severity,
+                                rule=pending.rule,
+                                action_class=pending.action_class,
+                                facts=local_facts_for(pending),
+                            ),
+                        )
+                    else:
+                        review = await asyncio.to_thread(advisor.explain,
+                            tool_name=pending.request.tool_name,
+                            command=_command_of(pending.request),
+                            cwd=pending.request.working_directory or "",
+                            severity=pending.severity,
+                            rule=pending.rule,
+                            action_class=pending.action_class,
+                            facts=local_facts_for(pending),
+                        )
+                    result = review.as_dict()
+                    if review.state != STATE_OK:
+                        result["note"] = (
+                            "模型复核失败，只展示规则层能讲准的事实。"
+                        )
+                    elif review.detail:
+                        result["note"] = (
+                            "模型返回格式不完整，已展示可读部分；请勿当作决定依据。"
+                        )
+                except Exception as exc:  # noqa: BLE001  解释失败不能炸掉审批入口
+                    self.logger.warning("解释复核异常（{}）：{}",
+                                        type(exc).__name__, exc)
+                    result = {"state": STATE_ERROR,
+                              "note": "模型复核失败，只展示规则层事实。"}
+        pending.explain_review = result
+        self.logger.info("解释复核请求 {}：state={} model={}",
+                         pending.request.request_id, result.get("state", ""),
+                         result.get("model", ""))
+        return result
 
     async def _settle_approval_card(self, pending: Any) -> None:
         """用户点完（或到期）后把卡片改成结果态，并清掉按钮防重复点。"""
@@ -2868,8 +3012,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
         description=tr(
             "entry.approval_explain.description",
             default="在审批卡旁边追加一张说明卡：讲清这次请求是什么、后果与影响"
-                    "范围、会话与工作目录、超时后会怎样。原审批卡不会被替换，"
-                    "三个按钮始终可点。不接模型时只讲规则层能讲准的事实。",
+                    "范围、会话与工作目录、超时后会怎样。已配 key 并授权时，点按会"
+                    "做一次语义复核，说明必要性、可能来源与保留价值，但不代你决定。"
+                    "审批记录未保存初始 prompt，是否会偏离原任务会明确写成无法核对。"
+                    "原审批卡不会被替换，三个按钮始终可点。",
         ),
     )
     async def approval_explain(self, request_id: str, _ctx: dict):
@@ -2928,6 +3074,32 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 requester_evidence="", requester=None,
             ),
             upstream=pending.request.upstream,
+        )
+        explanation["prompt_alignment"] = (
+            "无法核对：审批记录没有保存初始 prompt，不能据此判断是否偏离原任务。"
+        )
+        review = await self._explanation_review(pending)
+        explanation["review_summary"] = review.get("summary", "")
+        explanation["review_necessity"] = review.get("necessity", "")
+        explanation["review_origin"] = review.get("origin", "")
+        explanation["review_retention"] = review.get("retention", "")
+        explanation["review_reason"] = review.get("reason", "")
+        recommendation = review.get("recommendation", "")
+        if recommendation in {"allow", "deny", "unsure"}:
+            safe, conflict = safe_conclusion(
+                recommendation, risk=pending.severity,
+                action_class=pending.action_class,
+            )
+            explanation["review_recommendation"] = (
+                "unsure" if conflict else recommendation
+            )
+            if conflict:
+                explanation["review_reason"] = (
+                    explanation["review_reason"]
+                    + "；本地规则为高风险，未采纳模型的允许建议。"
+                ).strip("；")
+        explanation["review_note"] = review.get("note") or (
+            "仅基于命令与本地事实；是否还要保留，只有你能判断。"
         )
         await self._show_explain_card(pending, explanation)
         return Ok(explanation)

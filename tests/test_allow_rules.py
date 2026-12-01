@@ -92,6 +92,15 @@ def test_a_key_that_cannot_be_built_is_none() -> None:
     assert _key("git status") is None
 
 
+@pytest.mark.parametrize("command", [
+    'rm -rf "build',
+    'rm -rf build"',
+    "rm -rf `build",
+])
+def test_unclosed_syntax_never_creates_an_allow_rule(command: str) -> None:
+    assert _key(command) is None
+
+
 # ── 2. 那道墙：irreversible 永不进表 ─────────────────────────────────
 
 @pytest.mark.parametrize("command", [

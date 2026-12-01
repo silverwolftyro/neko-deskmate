@@ -44,7 +44,6 @@ import hashlib
 import json
 import os
 import re
-import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -54,7 +53,7 @@ try:  # Python 3.11+ 才有；宿主是 3.11，但别为这个把插件搞成 im
 except ModuleNotFoundError:  # pragma: no cover - 老版本 Python 上没有
     tomllib = None  # type: ignore[assignment]
 
-from .hooksetup import RELAY_MARKER, selfcheck
+from .hooksetup import RELAY_MARKER, atomic_write_bytes, atomic_write_json, selfcheck
 
 #: 中继脚本在插件目录里的名字。与 `hook_relay.py` 并列——两者同目录，
 #: 所以壳里那句 `import hook_relay` 才解析得到。
@@ -383,30 +382,11 @@ def write_config(config_path: Any, config: dict[str, Any],
         if backup is None:
             return {"ok": False, "config_file": str(path), "backup": None,
                     "reason": "备份失败，拒绝写入 hooks.json"}
-    temporary: str | None = None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, temporary = tempfile.mkstemp(prefix=path.name + ".",
-                                         suffix=".tmp", dir=path.parent)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(json.dumps(merged, ensure_ascii=False, indent=2) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        current_bytes = path.read_bytes() if path.exists() else None
-        if current_bytes != original_bytes:
-            return {"ok": False, "config_file": str(path), "backup": backup,
-                    "reason": f"{path} 在装配期间被修改，已中止写入；请重试"}
-        os.replace(temporary, path)
-        temporary = None
+        atomic_write_json(path, merged, expected_bytes=original_bytes)
     except (OSError, UnicodeEncodeError) as exc:
         return {"ok": False, "config_file": str(path), "backup": backup,
                 "reason": f"写不进 {path}（{type(exc).__name__}）：{exc}"}
-    finally:
-        if temporary is not None:
-            try:
-                os.unlink(temporary)
-            except OSError:
-                pass
     return {"ok": True, "config_file": str(path), "backup": backup}
 
 
@@ -607,7 +587,7 @@ def _backup_bytes(path: Path, backup_dir: Path) -> str | None:
     """字节级备份——config.toml 是用户的全局文件，不能像 hooks.json 那样换行搬家。"""
     try:
         backup_dir.mkdir(parents=True, exist_ok=True)
-        target = backup_dir / f"{path.name}.{int(time.time())}.bak"
+        target = backup_dir / f"{path.name}.{time.time_ns()}.bak"
         target.write_bytes(path.read_bytes())
         return str(target)
     except OSError:
@@ -634,8 +614,8 @@ def grant_trust(config_path: Any, *, toml_path: Any = None,
         return {"ok": False, "config_file": str(config),
                 "reason": f"算不出授信记录（{type(exc).__name__}）：{exc}"}
     try:
-        old_bytes = config.read_bytes() if config.is_file() else b""
-        old_text = old_bytes.decode("utf-8")
+        original_bytes = config.read_bytes() if config.is_file() else None
+        old_text = (original_bytes or b"").decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         return {"ok": False, "config_file": str(config),
                 "reason": f"读不了 {config}（{type(exc).__name__}）：{exc}"}
@@ -654,16 +634,12 @@ def grant_trust(config_path: Any, *, toml_path: Any = None,
         return {"ok": False, "config_file": str(config),
                 "reason": f"写出来的 TOML 验证不过，拒绝落盘：{exc}"}
     backup = _backup_bytes(config, Path(backup_dir)) if config.is_file() and backup_dir else None
-    tmp = config.with_name(f".{config.name}.neko-tmp-{os.getpid()}")
+    if config.is_file() and backup_dir and backup is None:
+        return {"ok": False, "config_file": str(config), "backup": None,
+                "reason": "备份失败，拒绝写入 config.toml"}
     try:
-        config.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_bytes(new_text.encode("utf-8"))
-        os.replace(tmp, config)
+        atomic_write_bytes(config, new_text.encode("utf-8"), expected_bytes=original_bytes)
     except OSError as exc:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
         return {"ok": False, "config_file": str(config), "backup": backup,
                 "reason": f"写不进 {config}（{type(exc).__name__}）：{exc}"}
     return {"ok": True, "config_file": str(config), "backup": backup,
@@ -700,12 +676,23 @@ def status(*, config_path: Any, data_dir: Any,
                 "script": str(script),
                 "reason": f"hook 指向的中继脚本不在：{script}"}
     source = Path(plugin_dir) / CODEX_RELAY_SCRIPT_NAME
+    body_source = Path(plugin_dir) / CC_RELAY_SCRIPT_NAME
+    body_script = script.with_name(CC_RELAY_SCRIPT_NAME)
     if not source.is_file():
         return {"state": "missing_source", "config_file": str(path),
                 "script": str(script),
                 "reason": f"插件目录里没有中继源码：{source}"}
+    if not body_source.is_file():
+        return {"state": "missing_source", "config_file": str(path),
+                "script": str(script),
+                "reason": f"插件目录里没有中继本体源码：{body_source}"}
+    if not body_script.is_file():
+        return {"state": "missing_script", "config_file": str(path),
+                "script": str(script),
+                "reason": f"hook 依赖的中继本体不在：{body_script}"}
     try:
-        same = source.read_bytes() == script.read_bytes()
+        same = (source.read_bytes() == script.read_bytes()
+                and body_source.read_bytes() == body_script.read_bytes())
     except OSError as exc:
         return {"state": "unreadable", "config_file": str(path),
                 "script": str(script),

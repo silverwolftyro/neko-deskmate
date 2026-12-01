@@ -45,7 +45,9 @@ from .commands import (
     delete_command_bodies,
     delete_segment_texts,
     delete_tier_for_command,
+    has_leading_assignment,
     has_redirect,
+    parse_uncertainty,
     severity_for_tier,
     simple_commands,
 )
@@ -88,51 +90,88 @@ HELP_FLAGS = frozenset({"--help", "-h", "/?", "-?"})
 # `find` 刻意不收（`find -delete` 能删），`git` 只收明确的只读子命令。
 L2_READONLY_COMMANDS = frozenset({
     "ls", "dir", "pwd", "cd", "echo", "printf", "cat", "type", "more",
-    "less", "head", "tail", "which", "where", "whoami", "hostname",
-    "date", "printenv", "grep", "egrep", "fgrep", "findstr",
-    "rg", "select-string", "get-content", "get-location", "get-childitem",
-    "jq", "git status", "git log", "git diff", "git show",
-    "git config --list", "npm ls", "pip list", "pip show",
-    "uv pip list", "uv pip show",
+    "head", "tail", "which", "where", "whoami", "printenv", "grep", "egrep", "fgrep",
+    "findstr", "rg", "select-string", "get-content", "get-location",
+    "get-childitem", "jq", "npm ls", "pip list", "pip show",
 })
+
+
+def _git_readonly(body: list[str]) -> bool:
+    """git 只放明确只读子命令；全局 -C/-c 不改变语义。"""
+    if any(token.startswith("--output")
+           or token in {"--ext-diff", "--textconv", "-c"}
+           for token in body[1:]):
+        return False
+    index = 1
+    while index < len(body):
+        token = body[index]
+        if token in {"-C", "-c"}:
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        break
+    args = body[index:]
+    if not args:
+        return False
+    sub = args[0]
+    rest = args[1:]
+    if sub in {"status", "log", "diff", "show"}:
+        return True
+    return sub == "config" and rest == ["--list"]
+
+
+def _readonly_body(body: list[str]) -> bool:
+    if not body:
+        return False
+    head = body[0]
+    if head == "git":
+        return _git_readonly(body)
+    if head in {"pip", "npm", "uv"} and any(
+            token.startswith("--log") or token in {
+                "-o", "--output", "--cache", "--prefix", "--target",
+                "--logs-dir",
+            } for token in body[1:]):
+        return False
+    if head == "uv":
+        return len(body) >= 3 and body[1] == "pip" and body[2] in {"list", "show"}
+    if head == "npm":
+        return len(body) >= 2 and body[1] == "ls"
+    if head == "pip":
+        return len(body) >= 2 and body[1] in {"list", "show"}
+    if head == "rg":
+        # --pre 会为每个文件启动指定程序；--hostname-bin 可替换该程序。
+        return not any(token == "--pre" or token.startswith("--pre=")
+                       or token == "--hostname-bin"
+                       or token.startswith("--hostname-bin=")
+                       for token in body[1:])
+    if head in {"date", "hostname"}:
+        if head == "hostname":
+            return len(body) == 1 or all(
+                token in {"-i", "-f", "-s", "-d", "-a", "-A", "-I"}
+                for token in body[1:]
+            )
+        return len(body) == 1
+    return head in L2_READONLY_COMMANDS
 
 
 def l2_readonly_allowed(command: str) -> bool:
     """这条命令整个都在 L2 只读白名单里吗。纯函数。
 
-    **每一段都必须在**：`ls && rm -rf x` 里有一段不在，整条就不批。
-    有一段看不懂（归一化之后没有命令主体）同样不批——白名单是"认得且安全"，
-    不是"没认出所以放过"。
-
-    **有输出重定向的一律不批**（2026-11-28，bash-classify 对照测试点出的
-    潜在 P0）。``_segments`` 会把重定向整段剥掉，所以下面那段按 token 的
-    判断**看不见"这一步在写文件"**——``echo x >> ~/.bashrc`` 因此被判成
-    只读。判断后端（``_judge``）今天恒为 None，所以这条还没被真正放行；
-    但它是地雷：一接上后端，写用户 shell 配置的命令就会静默穿过。
-
-    已知边界（方向上"多报不是漏报"）：``sort < a.txt`` 这种纯读入照旧批，
-    因为 ``has_redirect`` 只看 ``>``。
+    解析不确定、命令位前有环境赋值、任一段不在参数白名单里，一律不批。
+    白名单是"认得且安全"，不是"没认出所以放过"。
     """
     if has_redirect(command):
+        return False
+    if parse_uncertainty(command):
+        return False
+    if has_leading_assignment(command):
         return False
     segments = simple_commands(command)
     if not segments:
         return False
-    for body in segments:
-        if not body:
-            return False
-        head = body[0]
-        pair = f"{body[0]} {body[1]}" if len(body) > 1 else head
-        if head == "git" and any(
-            token.startswith("--output")
-            or token in {"--ext-diff", "--textconv"}
-            for token in body[1:]
-        ):
-            return False
-        if pair in L2_READONLY_COMMANDS or head in L2_READONLY_COMMANDS:
-            continue
-        return False
-    return True
+    return all(_readonly_body(body) for body in segments)
 
 # 分词：先按 shell 命令分隔符切成「简单命令」，再按空白与括号等切 token。
 # 必须分段：否则 `rm -rf x && del --help` 里后面那个 --help 会把前面的真删除一起赦免了。

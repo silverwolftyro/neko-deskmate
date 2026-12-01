@@ -125,10 +125,11 @@ def main(argv: list[str]) -> int:
     if not body.strip():
         hook_relay._emit({})
         return 0
-    if not hook_relay._alive(port):
+    token = hook_relay._relay_token()
+    if not hook_relay._alive(port, token):
         hook_relay._emit({})
         return 0
-    hook_relay._forward(port, _tag(body))
+    hook_relay._forward(port, _tag(body), token)
     return 0
 
 

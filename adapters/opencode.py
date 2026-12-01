@@ -464,7 +464,21 @@ def read_new_message_rows(db_path: Any, watermark: int = 0,
     try:
         connection.row_factory = sqlite3.Row
         cursor = connection.execute(
-            f"SELECT rowid AS _rowid, session_id, type, seq, time_created, data "
+            "SELECT rowid AS _rowid, session_id, type, seq, time_created, "
+            "CASE WHEN json_valid(data) THEN json_object("
+            "'outcome', json_extract(data, '$.outcome'), "
+            "'content', COALESCE((SELECT json_group_array(json_object("
+            "'type', json_extract(value, '$.type'), "
+            "'id', json_extract(value, '$.id'), "
+            "'name', json_extract(value, '$.name'), "
+            "'time', json_object("
+            "'created', json_extract(value, '$.time.created'), "
+            "'completed', json_extract(value, '$.time.completed')), "
+            "'state', json_object("
+            "'status', json_extract(value, '$.state.status')))) "
+            "FROM json_each(data, '$.content') "
+            "WHERE json_extract(value, '$.type') = 'tool'), json('[]'))) "
+            "ELSE NULL END AS data "
             f"FROM {_MESSAGE_TABLE} WHERE rowid > ? ORDER BY rowid LIMIT ?",
             (watermark, limit),
         )

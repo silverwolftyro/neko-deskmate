@@ -133,9 +133,19 @@ def iter_rollout_files(sessions_dir: Any) -> list[Path]:
     root = Path(str(sessions_dir or "").replace("~", str(Path.home())))
     if not root.is_dir():
         return []
-    files = [p for p in root.rglob("rollout-*.jsonl") if p.is_file()]
-    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return files
+    try:
+        candidates = list(root.rglob("rollout-*.jsonl"))
+    except OSError:
+        return []
+    files: list[tuple[int, Path]] = []
+    for path in candidates:
+        try:
+            if path.is_file():
+                files.append((path.stat().st_mtime, path))
+        except OSError:
+            continue
+    files.sort(key=lambda item: item[0], reverse=True)
+    return [path for _mtime, path in files]
 
 
 def iter_compressed_rollout_files(sessions_dir: Any) -> list[Path]:
@@ -143,10 +153,19 @@ def iter_compressed_rollout_files(sessions_dir: Any) -> list[Path]:
     root = Path(str(sessions_dir or "").replace("~", str(Path.home())))
     if not root.is_dir():
         return []
-    files = [p for p in root.rglob(f"rollout-*{COMPRESSED_SUFFIX}")
-             if p.is_file()]
-    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return files
+    try:
+        candidates = list(root.rglob(f"rollout-*{COMPRESSED_SUFFIX}"))
+    except OSError:
+        return []
+    files: list[tuple[int, Path]] = []
+    for path in candidates:
+        try:
+            if path.is_file():
+                files.append((path.stat().st_mtime, path))
+        except OSError:
+            continue
+    files.sort(key=lambda item: item[0], reverse=True)
+    return [path for _mtime, path in files]
 
 
 def _text(value: Any) -> str:
@@ -170,19 +189,22 @@ def read_new_rollout_events(path: Any, offset: int = 0,
     events: list[UnifiedEvent] = []
     with path.open("rb") as handle:
         handle.seek(offset)
-        for raw in handle:
-            line = raw.strip()
-            if not line:
-                continue
-            try:
-                record = json.loads(line.decode("utf-8", "replace"))
-            except ValueError:
-                continue
-            if not isinstance(record, dict):
-                continue
-            events.extend(_events_of(record, cwd_cache))
-        new_offset = handle.tell()
-    return events, new_offset
+        chunk = handle.read()
+    newline = chunk.rfind(b"\n")
+    if newline == -1:
+        return events, offset
+    for raw in chunk[:newline].split(b"\n"):
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line.decode("utf-8", "replace"))
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        events.extend(_events_of(record, cwd_cache))
+    return events, offset + newline + 1
 
 
 def _events_of(record: dict[str, Any],
@@ -408,10 +430,14 @@ class CodexAdapter:
         #: 不合格就弃用改走 jsonl——原先那种"读不了却表现成零事件"的失败模式
         #: 就是这个开关要消灭的（2026-11-30 真机测试抓到，见 codex_history.probe）。
         self._history_broken = False
+        self._history_note = ""
+        self._empty_history_polls = 0
+        self._last_rollout_signature = self._rollout_signature()
         if self._history_db is not None:
             why = probe(self._history_db)
             if why:
                 self._history_broken = True
+                self._history_note = f"Codex 历史投影不可用，已改走 rollout tail：{why}"
                 if self._logger is not None:
                     self._logger.warning(
                         "Codex 历史投影不可用，已弃用改走 rollout tail：{}", why)
@@ -441,6 +467,8 @@ class CodexAdapter:
         没有任何东西告诉他为什么。所以这里显式认。
         """
         notes: list[str] = []
+        if self._history_note:
+            notes.append(self._history_note)
         if self._history_db is not None and not self._history_broken:
             note = stale_note(self._history_db, sessions_dir=self.sessions_dir)
             if note:
@@ -452,22 +480,48 @@ class CodexAdapter:
                 "这一路暂时看不到 Codex 的动作。")
         return " ".join(notes)
 
-    def _poll_history(self) -> list[UnifiedEvent]:
-        """读 SQLite 投影。**任何失败都返回空表，不往上抛。**
+    def _rollout_signature(self) -> tuple[tuple[str, int, int], ...]:
+        """rollout 文件的大小/mtime 指纹，用来发现投影停滞。"""
+        found: list[tuple[str, int, int]] = []
+        try:
+            paths = iter_rollout_files(self.sessions_dir)
+        except OSError:
+            return ()
+        for path in paths:
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            found.append((str(path), stat.st_size, stat.st_mtime_ns))
+        return tuple(found)
 
-        失败一次就把 `_history_broken` 置起来：那是结构性问题
-        （表被改名 / 这版 codex 形状不同），每轮重试只会在日志里刷同一句。
-        """
+    def _poll_history(self) -> list[UnifiedEvent]:
+        """读 SQLite 投影。结构损坏才弃用；瞬时 locked/I/O 下轮重试。"""
         if self._history_db is None or self._history_broken:
+            return []
+        if not self._history_db.is_file():
+            self._history_broken = True
+            self._history_note = "Codex 历史投影文件已被删除，已改走 rollout tail"
             return []
         try:
             events, new_items, new_turns = read_new_history_events(
                 self._history_db, *self._history_cursor)
-        except (OSError, sqlite3.Error, HistoryReadError) as exc:
-            # 结构性问题：打不开 / 缺表 / 列被改名。**弃用投影改走 jsonl**
-            # 并往日志说一句——不说的后果是两个源一起零事件，用户只会觉得
-            # 同桌猫不说话了。只说一次（`_history_broken` 之后不再进来）。
+        except sqlite3.OperationalError as exc:
+            message = str(exc).lower()
+            if any(word in message for word in ("locked", "busy", "i/o", "io error")):
+                if self._logger is not None:
+                    self._logger.warning(
+                        "Codex 历史投影暂时读不了，下轮重试（{}）：{}",
+                        type(exc).__name__, exc)
+                return []
             self._history_broken = True
+            self._history_note = (
+                f"Codex 历史投影读不了，已改走 rollout tail（{type(exc).__name__}）：{exc}")
+            return []
+        except (OSError, sqlite3.Error, HistoryReadError) as exc:
+            self._history_broken = True
+            self._history_note = (
+                f"Codex 历史投影读不了，已改走 rollout tail（{type(exc).__name__}）：{exc}")
             if self._logger is not None:
                 self._logger.warning(
                     "Codex 历史投影读不了，已弃用改走 rollout tail（{}）：{}",
@@ -478,13 +532,26 @@ class CodexAdapter:
 
     def poll(self, max_files: int = MAX_FILES) -> list[UnifiedEvent]:
         events: list[UnifiedEvent] = []
-        # **先试投影**：它自带游标、不会被 MAX_FILES 窗口挤掉，
-        # 而且迁移之后 jsonl 没了它也还在（上游迁移本身就产出投影）。
         events.extend(self._poll_history())
-        # 投影这条路通，就**不**再读 jsonl——本机实测 63/64 个 legacy rollout
-        # 都在投影里，两边一起读等于全部双播。
-        if not events and (self._history_db is None or self._history_broken):
+        if events:
+            self._empty_history_polls = 0
+            self._last_rollout_signature = self._rollout_signature()
+        elif self._history_db is None or self._history_broken:
             events.extend(self._poll_rollouts(max_files))
+        else:
+            signature = self._rollout_signature()
+            if signature != self._last_rollout_signature:
+                self._last_rollout_signature = signature
+                self._empty_history_polls = max(self._empty_history_polls + 1, 1)
+            elif self._empty_history_polls:
+                self._empty_history_polls += 1
+            if self._empty_history_polls >= 2:
+                self._history_broken = True
+                self._history_note = (
+                    "Codex 历史投影已停滞但 rollout 仍在增长，已改走 rollout tail")
+                if self._logger is not None:
+                    self._logger.warning("%s", self._history_note)
+                events.extend(self._poll_rollouts(max_files))
         self._note_compressed()
         return self._cwd.fill(events)
 

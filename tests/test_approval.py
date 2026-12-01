@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import socket
 import threading
 import time
@@ -342,10 +343,30 @@ def test_an_argv_command_is_classified_like_a_string_command() -> None:
         "rm -rf D:/other/x"
     # 字符串那条路一个字节都没变
     assert _command_of({"command": "rm -rf D:/other/x"}) == "rm -rf D:/other/x"
-    # 没有 command 键、或形状不对 → 空串（不猜）
+    # 没有 command 键 → 空串（不猜）；非法 argv 形状 → 不确定哨兵
     assert _command_of({"file_path": "x"}) == ""
-    assert _command_of({"command": ["ok", ["嵌套", "数组"]]}) == "ok"
+    assert _command_of({"command": ["ok", ["嵌套", "数组"]]}) == \
+        "$NEKO_INVALID_COMMAND"
     assert _command_of(None) == ""
+
+
+def test_argv_round_trip_preserves_argument_boundaries() -> None:
+    argv = ["printf", "%s", "x; rm -rf ~", "", "a b", "quote'\"", "line1\nline2"]
+    text = _command_of({"command": argv})
+    assert text == shlex.join(argv)
+    assert shlex.split(text) == argv
+    # 分号在参数里，不能凭空变成一条删除命令
+    assert assess_risk("Bash", {"command": argv}, r"D:\demo")[1] != "delete"
+
+
+def test_argv_bash_code_string_keeps_newlines_and_remains_a_delete() -> None:
+    argv = ["bash", "-c", "echo x\n# comment\nrm -rf ~"]
+    text = _command_of({"command": argv})
+    assert "echo x\n# comment\nrm -rf ~" in text
+    severity, rule, action_class = assess_risk(
+        "Bash", {"command": argv}, r"D:\demo")
+    assert (severity, rule, action_class) == \
+        ("critical", "delete", ACTION_CLASS_IRREVERSIBLE)
 
 
 def test_a_codex_shell_request_is_classified_as_a_delete() -> None:

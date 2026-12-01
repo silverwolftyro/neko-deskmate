@@ -254,21 +254,27 @@ _AGENTS: tuple[_Agent, ...] = (
 )
 
 
-def _first_existing(home: Path, markers: Iterable[str]) -> Path | None:
-    """返回第一个存在的标记路径。找不到返回 ``None``。
-
-    顺序即优先级：``markers`` 里靠前的是更可能的正主。
-    """
+def _first_existing_strict(home: Path, markers: Iterable[str]) -> Path | None:
+    """返回第一个存在的标记路径；权限/不可达不能伪装成不存在。"""
+    unavailable: list[str] = []
     for marker in markers:
         candidate = home / marker
         try:
             if candidate.exists():
                 return candidate
-        except OSError:
-            # 家目录不可达（权限/路径过长）时不当成"不存在"——
-            # 但也给不出更多信息，只能跳过这个候选。
-            continue
+        except OSError as exc:
+            unavailable.append(f"{candidate}（{type(exc).__name__}）")
+    if unavailable:
+        raise PermissionError("；".join(unavailable))
     return None
+
+
+def _first_existing(home: Path, markers: Iterable[str]) -> Path | None:
+    """返回第一个存在的标记路径。找不到返回 ``None``。"""
+    try:
+        return _first_existing_strict(home, markers)
+    except OSError:
+        return None
 
 
 #: 「数据在网关里」的记号。**不是真路径**——``AgentProbe.data`` 对它永远是
@@ -289,7 +295,12 @@ def classify(home: Path, agent: _Agent,
     的结果）。**给了它，网关侧 Agent 的状态才是事实**；不给就退回
     "db 文件在不在"这个粗判——所以调用方（面板）应该给。
     """
-    home_path = _first_existing(home, agent.markers)
+    try:
+        home_path = _first_existing_strict(home, agent.markers)
+    except OSError as exc:
+        return AgentProbe(id=agent.id, label=agent.label, state=CONDITIONAL,
+                         gateway_app_type=agent.gateway_app_type,
+                         detail=f"路径不可访问，无法确认是否安装（{exc}）")
     if home_path is None:
         return AgentProbe(id=agent.id, label=agent.label, state=ABSENT,
                          gateway_app_type=agent.gateway_app_type)
@@ -297,7 +308,13 @@ def classify(home: Path, agent: _Agent,
     # ── 数据在不在 ────────────────────────────────────────────────────────
     # 本地路径优先，网关兜底。两者都有的话（mcode）走本地那条，
     # 因为本地库有思考和工具调用，比请求元数据强一个量级。
-    data_path = _first_existing(home, agent.data_markers)
+    try:
+        data_path = _first_existing_strict(home, agent.data_markers)
+    except OSError as exc:
+        return AgentProbe(
+            id=agent.id, label=agent.label, state=CONDITIONAL,
+            home=home_path, gateway_app_type=agent.gateway_app_type,
+            detail=f"数据路径不可访问，无法确认（{exc}）")
     if data_path is None and agent.gateway_app_type:
         if gateway and gateway.get(agent.gateway_app_type, 0) > 0:
             data_path = _GATEWAY

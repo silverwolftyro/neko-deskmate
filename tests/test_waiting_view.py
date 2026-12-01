@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -30,6 +31,7 @@ from plugin.plugins.agent_deskmate.waiting_view import (
     TITLE,
     WaitingState,
     _elapsed,
+    _session_html,
     build_waiting_actions,
     build_waiting_html,
     build_waiting_summary,
@@ -56,7 +58,7 @@ def _session(agent="claude-code", session="s1", light="running",
 
 def _approval(request_id="r1", agent="claude-code", session="s1",
               summary="Bash: rm -rf build/", working=r"D:\work\proj",
-              state="pending", age=60.0, risk="notice", command_length=0,
+              state="pending", age=60.0, risk="notice", command_length=20,
               action_class="recoverable"):
     return {
         "request_id": request_id, "agent": agent, "session_id": session,
@@ -448,15 +450,41 @@ def test_the_signature_tracks_the_action_class() -> None:
     assert recoverable.signature() != irreversible.signature()
 
 
-@pytest.mark.parametrize("risk", ["warn", "critical"])
-def test_a_risky_request_loses_the_two_one_click_buttons(risk: str) -> None:
-    """``risk >= warn`` 时只留「只这一次 / 拒绝」+「这是什么」。
+def test_the_signature_tracks_summary_and_approval_cwd() -> None:
+    before = _state(_cards(
+        approvals=[_approval("r1", working=r"D:\a")],
+        sessions=[_session(kinds={"Bash": 1})],
+    ))
+    after = _state(_cards(
+        approvals=[_approval("r1", working=r"D:\b")],
+        sessions=[_session(kinds={"Read": 1})],
+    ))
+    assert before.signature() != after.signature()
 
-    要建"以后别再问"的规则，去审批卡那儿看全文再点——这个面板上
-    用户看不见命令的后半截。但**解释不收走**：把两个放行按钮藏掉
-    是为了安全，连解释一起藏，用户面对剩下的按钮时仍然不知道
-    自己在决定什么（2026-11-29 补「这是什么」的理由）。
-    """
+
+def test_folded_cards_do_not_register_hidden_actions() -> None:
+    state = _state(_cards(
+        approvals=[_approval("r1", session="s1"),
+                   _approval("r2", session="s2")],
+        sessions=[_session(session="s1"), _session(session="s2")],
+    ))
+    first = state.cards[0].approvals[0].request_id
+    second = state.cards[1].approvals[0].request_id
+    actions = build_waiting_actions(state)
+    assert all(first in action_id for action_id in actions)
+    assert all(second not in action_id for action_id in actions)
+
+
+def test_summary_is_escaped_once() -> None:
+    card = replace(_cards(approvals=[_approval("r1")])[0], summary="A&B")
+    markup = _session_html(card, expanded=True)
+    assert "A&amp;B" in markup
+    assert "A&amp;amp;B" not in markup
+
+
+@pytest.mark.parametrize("risk", ["warn", "critical"])
+def test_a_risky_request_keeps_once_allow_and_explain(risk: str) -> None:
+    """高风险也保留「允许这一次」：只放行当前条，不写规则、不扩大授权。"""
     cards = _cards(approvals=[_approval("r1", risk=risk)],
                    sessions=[_session()])
     actions = build_waiting_actions(_state(cards))
@@ -464,7 +492,6 @@ def test_a_risky_request_loses_the_two_one_click_buttons(risk: str) -> None:
     html_text = build_waiting_html(_state(cards))
     assert "始终允许" not in html_text
     assert "这件事里都允许" not in html_text
-    # 解释必须在：高危时它是最该显眼的那个
     assert "这是什么" in html_text
     assert "允许这一次" in html_text and "拒绝" in html_text
 
@@ -474,6 +501,13 @@ def test_a_low_risk_request_keeps_all_four(risk: str) -> None:
     """低危四条 + 「这是什么」一条。函数名不改——它守的是
     "一键放行那两个不许在低危时消失"，不是"总共几个"。"""
     cards = _cards(approvals=[_approval("r1", risk=risk)],
+                   sessions=[_session()])
+    assert set(build_waiting_actions(_state(cards))) == {
+        "once_r1", "deny_r1", "explain_r1"}
+
+
+def test_an_overlong_low_risk_request_keeps_hub_allow() -> None:
+    cards = _cards(approvals=[_approval("r1", risk="notice", command_length=81)],
                    sessions=[_session()])
     assert set(build_waiting_actions(_state(cards))) == {
         "once_r1", "deny_r1", "explain_r1"}
@@ -497,11 +531,8 @@ def test_html_and_actions_agree_when_buttons_are_hidden() -> None:
     assert "always_r1" not in in_html and "always_r2" not in in_html
 
 
-def test_an_unknown_risk_defaults_to_no_one_click() -> None:
-    """白名单而不是黑名单：将来看见一档没见过的严重度，默认是"不配"。
-
-    反过来的话新档位会自动继承最宽的权限，而没有人会注意到该改这里。
-    """
+def test_an_unknown_risk_still_keeps_once_allow() -> None:
+    """未知风险也保留当前这一次的允许；不写规则、不扩大授权。"""
     cards = _cards(approvals=[_approval("r1", risk=" brand-new ")],
                    sessions=[_session()])
     assert set(build_waiting_actions(_state(cards))) == {
@@ -695,17 +726,12 @@ def test_the_explain_button_shows_up_in_the_html() -> None:
         "HTML 上有按钮但 actions 里没有，点了会没反应"
 
 
-def test_a_high_risk_row_keeps_explain_while_hiding_one_click() -> None:
-    """高危时一键放行那两个照旧藏掉，但**解释不能被一起藏掉**。
-
-    这条钉的是这次补按钮的理由：把两个放行按钮收起来是为了安全，
-    但如果连解释一起收，用户面对「只这一次 / 拒绝」两个选项时
-    仍然不知道自己在决定什么。
-    """
+def test_a_high_risk_row_keeps_once_allow_and_explain() -> None:
+    """高危不再只剩拒绝：当前这一次的允许与解释都必须可达。"""
     row = _approval(risk="critical")
     cards = _cards(approvals=[row])
     keys = cards[0].approvals[0].buttons
     assert not any(k.startswith(("always_", "session_")) for k in keys)
-    assert any(k.startswith("once_") for k in keys)
+    assert "once_r1" in keys
     assert any(k.startswith("deny_") for k in keys)
     assert any(k.startswith("explain_") for k in keys)

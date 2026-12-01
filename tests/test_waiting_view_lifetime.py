@@ -158,6 +158,15 @@ def test_nothing_at_all_still_closes_the_view() -> None:
     assert any("已收起" in line for line in host.logger.lines)
 
 
+def test_disabling_the_view_closes_the_already_visible_panel() -> None:
+    host = _host(sessions=[_session(light="running", age=10.0)])
+    host._waiting_view_on = False
+    asyncio.run(host._sync_waiting_view(NOW))  # noqa: SLF001
+    assert host.ctx.views[0].closed is True
+    assert host._waiting_view_id is None
+    assert host._waiting_signature is None
+
+
 def test_a_pending_approval_still_keeps_the_view_open() -> None:
     """原有行为不回归：有待决审批时视图照旧在。"""
     host = _host(approvals=[_approval()],

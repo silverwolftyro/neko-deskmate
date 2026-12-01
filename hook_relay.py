@@ -65,9 +65,11 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 # 探活路径。必须与 approval.py 里的 HEALTH_PATH 一致——两边各写一份是因为
@@ -226,8 +228,10 @@ def _upstream() -> list[dict[str, str]]:
 
 # 探活应答里的服务标识。必须与 approval.py 的 HEALTH_SERVICE 一致。
 HEALTH_SERVICE = "agent_deskmate"
-# 探活应答里 token 的前缀。**只认前缀**：将来插件升级换了 token 尾巴，
-# 老中继不会因此把插件当敌人（那是另一种静默失败）。
+#: 本机安装令牌文件名；与 hooksetup.RELAY_TOKEN_FILENAME 一致。
+HEALTH_TOKEN_FILE = ".agent_deskmate-relay-token"
+HEALTH_TOKEN_HEADER = "X-Deskmate-Token"
+#: 旧静态 token 只保留为兼容常量，生产链路不再使用。
 HEALTH_TOKEN_PREFIX = "deskmate-approval-"
 # 官方 hook 事件名。应答里它必须对得上，否则说明对面不知道自己在回什么。
 HOOK_EVENT_NAME = "PermissionRequest"
@@ -303,18 +307,29 @@ _OPENER = urllib.request.build_opener(
 )
 
 
-def _alive(port: str) -> bool:
-    """探活，并核对对面**是不是自己这一版插件**（A 批 A3）。
-
-    三个条件全中才算活：200、服务标识对、token 前缀对。
-    任何异常都算"不在"——不细分，中继不需要知道原因。
-
-    只答 ``{"ok": true}`` 是不够的：那证明不了对面不会把命令送给别人。
-    """
+def _relay_token() -> str:
+    """读与本机插件共享的随机令牌；测试可用环境变量注入。"""
+    override = os.environ.get("DESKMATE_RELAY_TOKEN", "")
+    if override:
+        return override
     try:
-        with _OPENER.open(
-            f"http://127.0.0.1:{port}{HEALTH_PATH}", timeout=HEALTH_TIMEOUT
-        ) as response:
+        return (Path(__file__).with_name(HEALTH_TOKEN_FILE)
+                .read_text(encoding="ascii").strip())
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def _alive(port: str, token: str) -> bool:
+    """探活，并用共享令牌证明对面是本机安装的这一份插件。"""
+    if not token:
+        _warn("缺少本机中继令牌，拒绝转发")
+        return False
+    try:
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}{HEALTH_PATH}",
+            headers={HEALTH_TOKEN_HEADER: token},
+        )
+        with _OPENER.open(request, timeout=HEALTH_TIMEOUT) as response:
             if response.status != 200:
                 return False
             raw = response.read(MAX_HEALTH_BYTES)
@@ -325,10 +340,6 @@ def _alive(port: str) -> bool:
         return False
     if payload.get("service") != HEALTH_SERVICE:
         _warn(f"端口 {port} 上的服务不是同桌猫（{payload.get('service')!r}），不转发")
-        return False
-    token = payload.get("token")
-    if not (isinstance(token, str) and token.startswith(HEALTH_TOKEN_PREFIX)):
-        _warn(f"端口 {port} 上的服务版本对不上（token={token!r}），不转发")
         return False
     return True
 
@@ -394,7 +405,7 @@ def _with_upstream(body: bytes) -> bytes:
         return body
 
 
-def _forward(port: str, body: bytes) -> None:
+def _forward(port: str, body: bytes, token: str) -> None:
     """转发给插件，并把它的应答交给 Claude Code——**先验形状，再转交**。
 
     HTTP 200 + 合法 decision → 原样透传。
@@ -404,7 +415,8 @@ def _forward(port: str, body: bytes) -> None:
     request = urllib.request.Request(
         f"http://127.0.0.1:{port}/hook/permission",
         data=_with_upstream(body),
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json",
+                 HEALTH_TOKEN_HEADER: token},
         method="POST",
     )
     try:
@@ -464,10 +476,11 @@ def main(argv: list[str]) -> int:
     if not body.strip():
         _emit({})
         return 0
-    if not _alive(port):
+    token = _relay_token()
+    if not _alive(port, token):
         _emit({})
         return 0
-    _forward(port, body)
+    _forward(port, body, token)
     return 0
 
 

@@ -186,14 +186,15 @@ class ApprovalRow:
 
     @property
     def buttons(self) -> dict[str, dict[str, object]]:
-        """Hub 只给「允许这一次 / 拒绝 / 这是什么」。
+        """Hub 给「允许这一次 / 拒绝 / 这是什么」。
 
-        2026-12-01：撤掉「始终允许 / 这件事里都允许」。Hub 只显示前 80 字，
-        用户没看全命令，不能在这儿给宽授权；要看全文去聊天审批卡。
+        2026-12-01：恢复所有风险档的「允许这一次」。它只放行当前这一条，
+        不写规则、不扩大授权；高风险横幅与「这是什么」仍在，用户要看全文
+        可回聊天审批卡。此前按 80 字摘要撤掉允许，会让 Hub 变成只能拒绝。
         id 前缀 request_id，避免两条审批互相覆盖。
         """
         rid = self.request_id
-        return {
+        buttons = {
             f"once_{rid}": {
                 "entry": "approval_decide",
                 "args": {"request_id": rid, "decision": "allow",
@@ -203,6 +204,7 @@ class ApprovalRow:
             f"explain_{rid}": {"entry": "approval_explain",
                                "args": {"request_id": rid}},
         }
+        return buttons
 
 
 @dataclass(frozen=True)
@@ -241,11 +243,14 @@ class SessionCard:
         # 漏在签名外，于是「等了 N 分钟」是冻结的：分钟数改了签名不变，
         # 早退那条先 return，update 永远走不到。
         return (self.agent, self.session, self.status,
-                tuple((a.request_id, a.risk, a.action_class, a.command_length)
+                tuple((a.request_id, a.risk, a.action_class, a.command_length,
+                       a.working_directory)
                       for a in self.approvals),
                 _age_bucket(self.elapsed),
                 tuple(_age_bucket(a.wait_age) for a in self.approvals),
                 tuple(a.text for a in self.approvals),
+                # 摘要与目录也必须进签名：它们变了屏幕上的文字就变了。
+                self.summary,
                 # 这三个也必须进签名：它们变了屏幕上那一行就变了
                 # （「正在执行 Bash」出现/消失、目录换了、命令文案换了），
                 # 不进签名就不会重画——和 0.6.31 修的年龄冻结同一类病。
@@ -545,7 +550,7 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
     if card.elapsed:
         meta.append(f"最近动静 {_elapsed(card.elapsed)}前")
     if card.summary:
-        meta.append(html.escape(card.summary))
+        meta.append(card.summary)
     meta_html = (f'<p class="meta">{html.escape(" · ".join(meta))}</p>'
                  if meta else "")
     doing_html = (f'<p class="doing">{html.escape(card.doing)}</p>'
@@ -571,8 +576,8 @@ def _ask_html(row: ApprovalRow) -> str:
     line = html.escape(row.text or "未知工具")
     badge = _risk_badge(row)
     where = _cwd_html(row.working_directory)
-    # 宽授权按钮从 hub 撤掉：这里只显示前 80 字，用户没看全命令，
-    # 不能在这儿给「始终允许 / 这件事里都允许」。要去审批卡看全文再决定。
+    # 宽授权按钮从 hub 撤掉：这里只给当前这一次的允许/拒绝与解释；
+    # 「始终允许 / 这件事里都允许」仍只能去聊天审批卡。
     labels = {
         "once": "允许这一次", "deny": "拒绝", "explain": "这是什么",
     }
@@ -597,9 +602,10 @@ def _log_html(notices: tuple[str, ...]) -> str:
 def build_waiting_actions(state: WaitingState) -> dict[str, dict[str, object]]:
     """整个面板的按钮映射。**每个按钮带各自那条的 request_id。**"""
     out: dict[str, dict[str, object]] = {}
-    for card in state.cards:
-        for row in card.approvals:
-            out.update(row.buttons)
+    if not state.cards or not state.cards[0].waiting:
+        return out
+    for row in state.cards[0].approvals:
+        out.update(row.buttons)
     return out
 
 

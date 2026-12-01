@@ -34,6 +34,7 @@ import pytest
 import plugin.plugins.agent_deskmate as module
 from plugin.plugins.agent_deskmate import AgentDeskmatePlugin
 from plugin.plugins.agent_deskmate.codex_hooksetup import (
+    CC_RELAY_SCRIPT_NAME,
     CODEX_RELAY_SCRIPT_NAME,
     build_config,
 )
@@ -215,12 +216,12 @@ class _RelayHost(_Host):
 
 
 def _plant_source(plugin_dir: Path) -> Path:
-    """把真中继源码放进假插件目录——`sync_relay` 要从这儿拷。"""
-    real = Path(__file__).resolve().parents[1] / CODEX_RELAY_SCRIPT_NAME
+    """把真中继源码与本体放进假插件目录——`sync_relay` 要从这儿拷。"""
+    real_root = Path(__file__).resolve().parents[1]
     plugin_dir.mkdir(parents=True, exist_ok=True)
-    target = plugin_dir / CODEX_RELAY_SCRIPT_NAME
-    target.write_bytes(real.read_bytes())
-    return target
+    for name in (CODEX_RELAY_SCRIPT_NAME, CC_RELAY_SCRIPT_NAME):
+        (plugin_dir / name).write_bytes((real_root / name).read_bytes())
+    return plugin_dir / CODEX_RELAY_SCRIPT_NAME
 
 
 def _point_hook_at(config_path: Path, script: Path,
@@ -278,6 +279,8 @@ def test_a_matching_copy_is_left_alone(tmp_path: Path,
     plugin_dir = tmp_path / "plugin"
     source = _plant_source(plugin_dir)
     good.write_bytes(source.read_bytes())
+    good.with_name(CC_RELAY_SCRIPT_NAME).write_bytes(
+        (plugin_dir / CC_RELAY_SCRIPT_NAME).read_bytes())
     before = good.stat().st_mtime_ns
     _point_hook_at(config, good)
     monkeypatch.setattr(module, "codex_hooks_path", lambda: config)

@@ -865,13 +865,15 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
               onChange={(v: string) => setRootsDraft(v)}
             />
           </Field>
-          <Button
-            tone="primary"
-            disabled={!running || savingRoots}
-            onClick={onSaveRoots}
-          >
-            {t("panel.settings.save", { defaultValue: "保存" })}
-          </Button>
+          {hasAction("settings_set_roots") ? (
+            <Button
+              tone="primary"
+              disabled={!running || savingRoots}
+              onClick={onSaveRoots}
+            >
+              {t("panel.settings.save", { defaultValue: "保存" })}
+            </Button>
+          ) : null}
         </Stack>
       </Card>
 
@@ -880,6 +882,8 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
           {/* 两个按钮而不是下拉：只有两个值，而且当前值要一眼看得出来。
               下拉默认显示当前值，用户分不清"这是设置"还是"这是状态"。 */}
           <Inline gap="sm">
+            {hasAction("settings_set_speak") ? (
+              <>
             <Button
               tone={state.speak ? "default" : "primary"}
               disabled={!running || savingSpeak || state.speak === true}
@@ -898,6 +902,8 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
             >
               {t("panel.settings.speak.on", { defaultValue: "让猫娘说一说" })}
             </Button>
+              </>
+            ) : null}
           </Inline>
           <StatusBadge
             tone={state.speak ? "success" : "default"}

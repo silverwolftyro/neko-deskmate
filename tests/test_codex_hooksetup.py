@@ -169,9 +169,11 @@ def test_status_outdated_when_the_copy_differs(tmp_path: Path) -> None:
     script = tmp_path / "data" / CODEX_RELAY_SCRIPT_NAME
     script.parent.mkdir(parents=True, exist_ok=True)
     script.write_text("# 旧版\n", encoding="utf-8")
+    script.with_name(CC_RELAY_SCRIPT_NAME).write_text("# 旧本体\n", encoding="utf-8")
     source_dir = tmp_path / "plugin"
     source_dir.mkdir(parents=True, exist_ok=True)
     (source_dir / CODEX_RELAY_SCRIPT_NAME).write_text("# 新版\n", encoding="utf-8")
+    (source_dir / CC_RELAY_SCRIPT_NAME).write_text("# 新本体\n", encoding="utf-8")
     path = tmp_path / "hooks.json"
     _write_config(path, build_config(script=script, port=PORT))
     result = status(config_path=path, data_dir=tmp_path / "data",
@@ -334,6 +336,16 @@ def test_write_aborts_when_backup_fails(
     assert result["ok"] is False
     assert "备份失败" in result["reason"]
     assert json.loads(path.read_text(encoding="utf-8")) == {"hooks": {}}
+
+
+def test_i18n_codex_hook_description_matches_merge_behavior() -> None:
+    root = Path(__file__).resolve().parents[1]
+    zh = json.loads((root / "i18n" / "zh-CN.json").read_text(encoding="utf-8"))
+    en = json.loads((root / "i18n" / "en.json").read_text(encoding="utf-8"))
+    assert "合并" in zh["entry.codex_hook_install.description"]
+    assert "保留其他 hook" in zh["entry.codex_hook_install.description"]
+    assert "Merges" in en["entry.codex_hook_install.description"]
+    assert "preserving other hooks" in en["entry.codex_hook_install.description"]
 
 
 def test_write_aborts_if_file_changes_during_install(

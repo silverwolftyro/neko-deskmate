@@ -498,9 +498,10 @@ def parse_gateway_row(row: dict[str, Any]) -> UnifiedEvent | None:
         status = int(status_raw)
     except (TypeError, ValueError):
         status = 0
+    status_invalid = status == 0
 
     error_message = str(row.get("error_message") or "").strip()
-    is_error = status >= 400 or bool(error_message)
+    is_error = status >= 400 or bool(error_message) or status_invalid
     event = EVENT_ERROR if is_error else EVENT_TURN_END
 
     app_type = str(row.get("app_type") or "").strip()
@@ -536,7 +537,8 @@ def parse_gateway_row(row: dict[str, Any]) -> UnifiedEvent | None:
         ts=to_iso_utc(row.get("created_at")),
         sidechain=False,
         source_type="proxy_request_logs",
-        status_code=status,
+        status_code=status or None,
+        is_error=is_error,
         executor=agent,
     )
 

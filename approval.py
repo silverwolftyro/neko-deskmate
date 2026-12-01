@@ -69,9 +69,11 @@ deny 可另带 ``message`` 与 ``interrupt``。``interrupt`` 默认 False——
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
+import shlex
 import threading
 import time
 import uuid
@@ -109,6 +111,7 @@ from .commands import (
     discard_facts,
     fact_line,
     has_unreadable_code,
+    parse_uncertainty,
     path_is_under,
     severity_for_tier,
     tier_for_command,
@@ -288,7 +291,7 @@ def _command_of(tool_input: Any) -> str:
     """
     if not isinstance(tool_input, dict):
         return ""
-    return _field_text(tool_input.get("command"))
+    return _command_text(tool_input.get("command"))
 
 
 def _class_for_tier(tier: str) -> str:
@@ -309,6 +312,7 @@ def _classify(command: str, working_directory: str | None
     闸门与词典现在共用同一套目标解析（``commands.tier_for_command``）——
     老结构是两套判据，同一条 `git reset --hard` 词典认、闸门不认。
     """
+    uncertain = bool(parse_uncertainty(command))
     if match_delete(command):
         # 删除类：目标解析不出来就抬到极高危，那条规则在 ``rules.delete_tier``
         # 里——播报与闸门共用，避免两侧漂移。
@@ -350,7 +354,7 @@ def _classify(command: str, working_directory: str | None
     # （``python -c "shutil.rmtree('build')"``）。shell 看得懂，
     # 那门语言看不懂，而删除就发生在后者里。老结果是 notice——
     # 和不删东西一个档。
-    if command_body_unknown(command) or has_unreadable_code(command):
+    if uncertain or command_body_unknown(command) or has_unreadable_code(command):
         return SEVERITY_WARN, RULE_UNCLEAR, DEFAULT_ACTION_CLASS, TIER_UNKNOWN
     return DEFAULT_RISK_SEVERITY, "", DEFAULT_ACTION_CLASS, TIER_UNKNOWN
 
@@ -552,7 +556,7 @@ def auto_decide_gate(*, severity: str, ai_judgement: bool,
 
 def auto_review_gate(*, severity: str, rule: str, risk_tier: str,
                      enabled: bool, authorized_scopes: tuple[str, ...] = (),
-                     command: str = "",
+                     command: str = "", action_class: str = DEFAULT_ACTION_CLASS,
                      ) -> tuple[bool, str]:
     """B9：值得**去问模型一次**的本地门槛。过了才发起审查。
 
@@ -585,6 +589,10 @@ def auto_review_gate(*, severity: str, rule: str, risk_tier: str,
         return False, "自动审查档未开启"
     if AUTH_SCOPE_REVIEW not in authorized_scopes:
         return False, "未确认 auto_review 授权（见 approval_authorize）"
+    if command and parse_uncertainty(command):
+        return False, "命令解析不确定，不送自动审查"
+    if action_class in IRREVERSIBLE_CLASSES:
+        return False, "不可恢复动作不进自动审查"
     if SEVERITY_ORDER.get(severity, 99) >= SEVERITY_ORDER["critical"]:
         return False, f"风险 {severity} 属极高危档，任何配置不得自动放行"
     if risk_tier == TIER_EXTREME:
@@ -823,6 +831,8 @@ class PendingApproval:
         # （2026-11-22 真机反馈：原来解释卡替换审批卡，按钮全没了）。
         # 记下 id 是为了重复点时更新同一张，而不是越点越多。
         self.explain_card_id: str | None = None
+        # 按需模型复核只跑一次；失败也缓存，避免用户连点重复烧 key。
+        self.explain_review: dict[str, str] | None = None
 
     @property
     def key(self) -> tuple[str, str]:
@@ -886,6 +896,31 @@ def _clip(text: str, limit: int = 120) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+_INVALID_COMMAND = "$NEKO_INVALID_COMMAND"
+
+
+def _command_text(value: Any) -> str:
+    """命令字段的保真表示：字符串原样，argv 逐参数安全引用。
+
+    argv 用空格硬拼会改变命令本身：``["printf","%s","x; rm -rf ~"]``
+    会被拼成一条真实删除命令；``["bash","-c","echo x\\nrm -rf ~"]``
+    也会丢掉 ``-c`` 脚本参数的边界。这里用 ``shlex.join`` 保留每个参数，
+    空参数、引号、分号和换行都不会被吞掉。
+
+    非法形状返回一个带 ``$`` 的哨兵，让统一的 ``parse_uncertainty``
+    把它判为不确定命令，而不是静默退化成 notice 后自动放行。
+    """
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (list, tuple)):
+        if not value or any(not isinstance(item, str) for item in value):
+            return _INVALID_COMMAND
+        return shlex.join(list(value))
+    if value is None:
+        return ""
+    return _INVALID_COMMAND
+
+
 def _field_text(value: Any) -> str:
     """tool_input 里那个字段的**可读原文**。
 
@@ -917,7 +952,9 @@ def _tool_summary(tool_name: str, tool_input: Any) -> str:
     key = _primary_key(tool_input)
     if key is None:
         return tool_name or "未知工具"
-    return f"{tool_name}: {_clip(_field_text(tool_input[key]))}"
+    value = (_command_text(tool_input[key]) if key == "command"
+             else _field_text(tool_input[key]))
+    return f"{tool_name}: {_clip(value)}"
 
 
 def _primary_key(tool_input: Any) -> str | None:
@@ -934,7 +971,10 @@ def _primary_key(tool_input: Any) -> str | None:
         return None
     for key in ("command", "file_path", "path", "pattern", "query", "url",
                 "prompt", "description"):
-        if _field_text(tool_input.get(key)):
+        value = tool_input.get(key)
+        text = (_command_text(value) if key == "command"
+                else _field_text(value))
+        if text:
             return key
     return None
 
@@ -948,7 +988,9 @@ def _full_command(tool_name: str, tool_input: Any) -> str:
     key = _primary_key(tool_input)
     if key is None:
         return ""
-    return _field_text(tool_input[key])
+    value = tool_input[key]
+    return (_command_text(value) if key == "command"
+            else _field_text(value))
 
 
 def build_request(payload: Any) -> ApprovalRequest:
@@ -1353,6 +1395,10 @@ CARD_CSS = (
     # 所以最显眼：加粗 + 浅底色框起来，跟上面的事实行分开。
     ".ask { font-size: 14px; font-weight: 600; background: #f7f7f8;"
     " border-radius: 6px; padding: 8px 10px; margin: 10px 0 6px; }"
+    ".review { border: 1px solid #e5e7eb; border-radius: 7px;"
+    " padding: 8px 10px; margin: 10px 0 6px; background: #fafafa; }"
+    ".review p { margin: 4px 0; }"
+    ".review .label { color: #666; font-weight: 600; }"
     ".risk { color: #c0392b; font-size: 13px; margin: 6px 0; }"
     # 徽标：红字递减之后的形态。单行、小号、不占正文——用户在第二次之后
     # 就不再逐字读它，但它得一直在（安全提示不能因为看腻了就消失）。
@@ -2162,6 +2208,38 @@ def build_explain_html(explanation: dict[str, str]) -> str:
         parts.append(
             f"<p class=\"verdict\">{_escape(explanation['conclusion'])}</p>")
 
+    review_rows: list[tuple[str, str]] = []
+    for key, label in (
+        ("review_summary", "它在做什么"),
+        ("review_necessity", "是否必要"),
+        ("review_origin", "怎么来的"),
+        ("review_retention", "还要保留吗"),
+        ("prompt_alignment", "与初始任务"),
+    ):
+        value = explanation.get(key)
+        if value:
+            review_rows.append((label, value))
+    recommendation = explanation.get("review_recommendation", "")
+    recommendation_label = {
+        "allow": "建议允许", "deny": "建议拒绝", "unsure": "无法判断",
+    }.get(recommendation, "")
+    if recommendation_label:
+        review_rows.append(("模型建议", recommendation_label))
+    if explanation.get("review_reason"):
+        review_rows.append(("理由", explanation["review_reason"]))
+    if explanation.get("review_note"):
+        review_rows.append(("复核说明", explanation["review_note"]))
+    if review_rows:
+        rows = "".join(
+            f'<p><span class="label">{_escape(label)}：</span>'
+            f'{_escape(value)}</p>'
+            for label, value in review_rows
+        )
+        heading = ("模型复核（仅供参考，不代决）"
+                   if explanation.get("review_summary") else "复核范围")
+        parts.append(f'<div class="review"><strong>{heading}</strong>'
+                     + rows + "</div>")
+
     detail: list[str] = []
     if explanation.get("tail"):
         # 主卡没显示的那一截。**只印没看过的那部分**，不重复全文——
@@ -2436,7 +2514,8 @@ class ApprovalGateway:
                  warning_counts_path: Any = None,
                  advice_backend_ready: bool = False,
                  judge: Any = None,
-                 reviewer: Any = None) -> None:
+                 reviewer: Any = None,
+                 relay_token: str = "") -> None:
         self._logger = logger
         self._port = int(port)
         self._timeout_seconds = float(timeout_seconds)
@@ -2469,6 +2548,7 @@ class ApprovalGateway:
         # B9 自动审查档。**默认 None**：没接审查器时这条路整个不存在，
         # 不是"接了但每次都失败"。接不接由 __init__ 的装配决定（配置 + 四样齐）。
         self._reviewer = reviewer
+        self._relay_token = str(relay_token or "")
         # 「这件事里都允许」/「始终允许」的规则表（0.6.26）。放 gateway 而不是
         # 插件：``submit()`` 要读它，而那条路只有 gateway 在里面。
         self._allow_rules = AllowRules()
@@ -2840,7 +2920,7 @@ class ApprovalGateway:
         if self._reviewer is not None:
             allowed, review_why = auto_review_gate(
                 severity=record.severity, rule=record.rule,
-                risk_tier=record.risk_tier,
+                risk_tier=record.risk_tier, action_class=record.action_class,
                 enabled=self._reviewer.enabled,
                 authorized_scopes=scopes,
                 # 命令原文进长度否决（2026-11-28，深审 E 条）。
@@ -3485,13 +3565,22 @@ class _HookHandler(BaseHTTPRequestHandler):
         if self.path.split("?", 1)[0] != HEALTH_PATH:
             self._respond(404, {"ok": False, "reason": "not_found"})
             return
-        self._respond(200, {"ok": True, "service": HEALTH_SERVICE,
-                            "token": HEALTH_TOKEN})
+        if self.gateway._relay_token:
+            supplied = self.headers.get("X-Deskmate-Token", "")
+            if not hmac.compare_digest(supplied, self.gateway._relay_token):
+                self._respond(403, {"ok": False, "reason": "unauthorized"})
+                return
+        self._respond(200, {"ok": True, "service": HEALTH_SERVICE})
 
     def do_POST(self) -> None:  # noqa: N802  标准库命名
         if self.path.split("?", 1)[0] != HOOK_PATH:
             self._respond(404, {"ok": False, "reason": "not_found"})
             return
+        if self.gateway._relay_token:
+            supplied = self.headers.get("X-Deskmate-Token", "")
+            if not hmac.compare_digest(supplied, self.gateway._relay_token):
+                self._respond(403, {"ok": False, "reason": "unauthorized"})
+                return
         # 挂起数量有上限（见 MAX_INFLIGHT）。拿不到额度就回 503：
         # 中继把 503 当"插件没有决定"，于是交还原生权限流程——
         # 用户照样能批准，只是不走我们的卡片。

@@ -498,8 +498,12 @@ def test_install_reports_nothing_cleaned_when_other_locations_are_clean(
 # ── 中继脚本本身：活着转发，死了交还 ──────────────────────────────────────
 
 def _run_relay(args: list[str], stdin: bytes) -> tuple[int, str]:
+    import os
+
+    env = dict(os.environ)
+    env["DESKMATE_RELAY_TOKEN"] = "test-relay-token"
     proc = subprocess.run([sys.executable, str(RELAY_SCRIPT), *args],
-                          input=stdin, capture_output=True, timeout=30)
+                          input=stdin, capture_output=True, timeout=30, env=env)
     return proc.returncode, proc.stdout.decode("utf-8")
 
 
@@ -523,6 +527,7 @@ def _run_relay_in_a_clean_locale(args: list[str], stdin: bytes) -> tuple[int, by
     import os
 
     env = {k: v for k, v in os.environ.items() if k not in _ENCODING_ENV_KEYS}
+    env["DESKMATE_RELAY_TOKEN"] = "test-relay-token"
     proc = subprocess.run([sys.executable, str(RELAY_SCRIPT), *args],
                           input=stdin, capture_output=True, timeout=30, env=env)
     return proc.returncode, proc.stdout
@@ -592,7 +597,8 @@ def test_relay_forwards_when_the_plugin_is_alive() -> None:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = int(sock.getsockname()[1])
-    gateway = ApprovalGateway(_Log(), port=port, timeout_seconds=30.0)
+    gateway = ApprovalGateway(_Log(), port=port, timeout_seconds=30.0,
+                              relay_token="test-relay-token")
     assert gateway.start()
     try:
         # 后台发请求并让它挂起，用户随后点允许
@@ -726,7 +732,8 @@ def test_a_chinese_deny_reason_survives_the_real_hook_round_trip() -> None:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = int(sock.getsockname()[1])
-    gateway = ApprovalGateway(_Log(), port=port, timeout_seconds=30.0)
+    gateway = ApprovalGateway(_Log(), port=port, timeout_seconds=30.0,
+                              relay_token="test-relay-token")
     assert gateway.start()
     try:
         import threading

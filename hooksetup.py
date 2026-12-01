@@ -25,8 +25,10 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -36,6 +38,7 @@ EVENT_NAME = "PermissionRequest"
 # 我们那条 hook 的标记。卸载与重复装配都靠它识别"这是我的"。
 RELAY_MARKER = "neko-deskmate-approval-relay"
 RELAY_SCRIPT_NAME = "hook_relay.py"
+RELAY_TOKEN_FILENAME = ".agent_deskmate-relay-token"
 # 老形状（5a 之前）的 http hook：直接挂回环地址 + onFailure:"block"。
 # 真机实测证明那个形状在插件没开时会把该目录下所有权限请求卡死，
 # 所以装配时必须把它认出来并替换掉，不能留着一个危险的旧 hook 再加一条新的。
@@ -88,6 +91,39 @@ def installed_relay_path(data_dir: Any) -> Path:
     return Path(data_dir) / RELAY_SCRIPT_NAME
 
 
+def relay_token_path(data_dir: Any) -> Path:
+    return Path(data_dir) / RELAY_TOKEN_FILENAME
+
+
+def read_relay_token(data_dir: Any) -> str:
+    """读本机安装独有的中继令牌；缺失或损坏返回空串。"""
+    try:
+        return relay_token_path(data_dir).read_text(encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def ensure_relay_token(data_dir: Any) -> str:
+    """确保本机安装有随机令牌；多进程并发创建时只读胜者。"""
+    path = relay_token_path(data_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = read_relay_token(data_dir)
+    if len(existing) >= 32:
+        return existing
+    token = secrets.token_hex(32)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return read_relay_token(data_dir)
+    with os.fdopen(fd, "w", encoding="ascii") as handle:
+        handle.write(token + "\n")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return token
+
+
 def sync_relay(source: Any, target: Any) -> tuple[bool, str]:
     """把中继脚本同步到数据目录。返回 ``(是否可用, 原因)``。
 
@@ -107,13 +143,11 @@ def sync_relay(source: Any, target: Any) -> tuple[bool, str]:
     except OSError as exc:
         return False, f"读不了中继脚本 {src}（{type(exc).__name__}）：{exc}"
     try:
+        ensure_relay_token(dst.parent)
         if dst.is_file() and dst.read_bytes() == payload:
             return True, ""
         dst.parent.mkdir(parents=True, exist_ok=True)
-        # 先写临时文件再替换：写一半的脚本比没有脚本更难查。
-        temp = dst.with_name(dst.name + ".neko-tmp")
-        temp.write_bytes(payload)
-        temp.replace(dst)
+        atomic_write_bytes(dst, payload)
     except OSError as exc:
         return False, f"写不进中继副本 {dst}（{type(exc).__name__}）：{exc}"
     return True, ""
@@ -235,33 +269,37 @@ def is_our_hook(hook: Any) -> bool:
     return False
 
 
-def read_settings(path: Any) -> tuple[dict[str, Any], str]:
-    """读 settings。返回 ``(数据, 错误原因)``；出错时数据是空 dict。
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"非法 JSON 常量 {value}")
 
-    读不动就**拒绝继续**：把一份解析不了的 JSON 覆盖掉，比不装 hook 严重得多。
-    """
+
+def _read_settings_bytes(path: Any) -> tuple[dict[str, Any], bytes | None, str]:
+    """读 settings，连同原始字节一起返回，供原子写做并发比对。"""
     target = Path(path)
     if not target.is_file():
-        return {}, ""
+        return {}, None, ""
     try:
-        # ``utf-8-sig`` 而不是 ``utf-8``：Windows 上 Notepad / ``Out-File``
-        # 存出来的 JSON 带 BOM，按 ``utf-8`` 读会连着一个 ``﻿`` 交给
-        # ``json.loads`` → 报"不是合法 JSON" → 装配被拒，而报错把人引去
-        # "手工修 JSON"。带 BOM 的 UTF-8 是完全合法的设置文件。
-        raw = target.read_text(encoding="utf-8-sig")
+        raw_bytes = target.read_bytes()
+        raw = raw_bytes.decode("utf-8-sig")
     except OSError as exc:
-        return {}, f"读不了 {target}（{type(exc).__name__}）：{exc}"
+        return {}, None, f"读不了 {target}（{type(exc).__name__}）：{exc}"
     except UnicodeDecodeError as exc:
-        return {}, f"{target} 不是 UTF-8 文本（{exc}），不敢改"
+        return {}, None, f"{target} 不是 UTF-8 文本（{exc}），不敢改"
     if not raw.strip():
-        return {}, ""
+        return {}, raw_bytes, ""
     try:
-        data = json.loads(raw)
+        data = json.loads(raw, parse_constant=_reject_json_constant)
     except ValueError as exc:
-        return {}, f"{target} 不是合法 JSON（{exc}）。请先手工修好它，再装 hook"
+        return {}, raw_bytes, f"{target} 不是合法 JSON（{exc}）。请先手工修好它，再装 hook"
     if not isinstance(data, dict):
-        return {}, f"{target} 顶层不是对象而是 {type(data).__name__}，不敢改"
-    return data, ""
+        return {}, raw_bytes, f"{target} 顶层不是对象而是 {type(data).__name__}，不敢改"
+    return data, raw_bytes, ""
+
+
+def read_settings(path: Any) -> tuple[dict[str, Any], str]:
+    """读 settings。返回 ``(数据, 错误原因)``；出错时数据是空 dict。"""
+    data, _raw_bytes, error = _read_settings_bytes(path)
+    return data, error
 
 
 def _entries_of(data: dict[str, Any]) -> list[Any]:
@@ -270,6 +308,23 @@ def _entries_of(data: dict[str, Any]) -> list[Any]:
         return []
     entries = hooks.get(EVENT_NAME)
     return list(entries) if isinstance(entries, list) else []
+
+
+def _strip_our_hooks(entries: list[Any]) -> tuple[list[Any], int]:
+    """只摘本方 handler，保留同一 group 里的外来 hook 与 group 元数据。"""
+    kept: list[Any] = []
+    removed = 0
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+            kept.append(entry)
+            continue
+        foreign = [hook for hook in entry["hooks"] if not is_our_hook(hook)]
+        removed += len(entry["hooks"]) - len(foreign)
+        if foreign:
+            copied = dict(entry)
+            copied["hooks"] = foreign
+            kept.append(copied)
+    return kept, removed
 
 
 def installed_hook(path: Any, data_dir: Any) -> dict[str, Any] | None:
@@ -357,8 +412,7 @@ def _backup(path: Path, backup_dir: Any) -> Path | None:
     """写之前备份。返回备份路径；没东西可备份返回 None。"""
     if not path.is_file():
         return None
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    target = Path(backup_dir) / f"settings.json.{stamp}"
+    target = Path(backup_dir) / f"{path.name}.{time.time_ns()}.bak"
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, target)
@@ -367,33 +421,70 @@ def _backup(path: Path, backup_dir: Any) -> Path | None:
     return target
 
 
-def _write_atomic(path: Path, data: dict[str, Any]) -> None:
-    """先写临时文件再替换。半份 settings.json 会让 Claude Code 起不来。"""
+class AtomicWriteConflict(OSError):
+    """写入前发现文件已被其他进程修改，或目标是不该替换的链接。"""
+
+
+_UNSET = object()
+
+
+def atomic_write_bytes(path: Path, payload: bytes, *,
+                       expected_bytes: bytes | None | object = _UNSET) -> None:
+    """同目录唯一临时文件 + fsync + 原子替换；可检查调用方读到的旧字节。"""
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + ".neko-tmp")
-    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8")
-    os.replace(temp, path)
+    if path.is_symlink():
+        raise AtomicWriteConflict(f"{path} 是符号链接，拒绝替换")
+    if path.exists() and path.stat().st_nlink > 1:
+        raise AtomicWriteConflict(f"{path} 有多个硬链接，拒绝替换")
+    temporary: str | None = None
+    try:
+        fd, temporary = tempfile.mkstemp(prefix=path.name + ".",
+                                         suffix=".tmp", dir=path.parent)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        current = path.read_bytes() if path.exists() else None
+        if expected_bytes is not _UNSET and current != expected_bytes:
+            raise AtomicWriteConflict(f"{path} 在装配期间被修改，已中止写入；请重试")
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
+def atomic_write_json(path: Path, data: dict[str, Any], *,
+                      expected_bytes: bytes | None | object = _UNSET) -> None:
+    payload = (json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False)
+               + "\n").encode("utf-8")
+    atomic_write_bytes(path, payload, expected_bytes=expected_bytes)
+
+
+def _write_atomic(path: Path, data: dict[str, Any], *,
+                  expected_bytes: bytes | None | object = _UNSET) -> None:
+    """CC settings 与 Codex hooks 共用的原子写入口。"""
+    atomic_write_json(path, data, expected_bytes=expected_bytes)
 
 
 def _strip_ours(path: Path, backup_dir: Any) -> tuple[int, Path | None, str]:
     """从一份 settings 里摘掉我们自己的 hook。返回 ``(摘掉几条, 备份, 错误)``。"""
-    data, error = read_settings(path)
+    data, original_bytes, error = _read_settings_bytes(path)
     if error:
         return 0, None, error
     hooks = data.get("hooks")
     if not isinstance(hooks, dict) or EVENT_NAME not in hooks:
         return 0, None, ""
-    kept: list[Any] = []
-    removed = 0
-    for entry in _entries_of(data):
-        if isinstance(entry, dict) and _is_our_entry(entry):
-            removed += 1
-            continue
-        kept.append(entry)
+    kept, removed = _strip_our_hooks(_entries_of(data))
     if removed == 0:
         return 0, None, ""
     backup = _backup(path, backup_dir) if backup_dir is not None else None
+    if path.is_file() and backup_dir is not None and backup is None:
+        return 0, None, "备份失败，拒绝修改 settings"
     if kept:
         hooks[EVENT_NAME] = kept
     else:
@@ -401,7 +492,7 @@ def _strip_ours(path: Path, backup_dir: Any) -> tuple[int, Path | None, str]:
         if not hooks:
             data.pop("hooks", None)
     try:
-        _write_atomic(path, data)
+        _write_atomic(path, data, expected_bytes=original_bytes)
     except OSError as exc:
         return 0, backup, f"写不进 {path}（{type(exc).__name__}）：{exc}"
     return removed, backup, ""
@@ -437,29 +528,29 @@ def install_hook(plugin_dir: Any, port: int, *, settings: Any = None,
         return {"ok": False, "action": "install", "settings_file": str(path),
                 "reason": why}
 
-    data, error = read_settings(path)
+    data, original_bytes, error = _read_settings_bytes(path)
     if error:
         return {"ok": False, "action": "install", "settings_file": str(path),
                 "reason": error}
 
     backup = _backup(path, backup_dir) if backup_dir is not None else None
+    if path.is_file() and backup_dir is not None and backup is None:
+        return {"ok": False, "action": "install", "settings_file": str(path),
+                "reason": "备份失败，拒绝修改 settings"}
     command = relay_command(target, port)
 
     hooks = data.get("hooks")
     if not isinstance(hooks, dict):
         hooks = {}
         data["hooks"] = hooks
-    before = len(_entries_of(data))
-    entries = [item for item in _entries_of(data)
-               if not (isinstance(item, dict) and _is_our_entry(item))]
-    replaced = before - len(entries)
+    entries, replaced = _strip_our_hooks(_entries_of(data))
     entries.append({"matcher": "",
                     "hooks": [{"type": HOOK_TYPE, "command": command,
                                "timeout": HOOK_TIMEOUT_SECONDS}]})
     hooks[EVENT_NAME] = entries
 
     try:
-        _write_atomic(path, data)
+        _write_atomic(path, data, expected_bytes=original_bytes)
     except OSError as exc:
         return {"ok": False, "action": "install", "settings_file": str(path),
                 "reason": f"写不进 {path}（{type(exc).__name__}）：{exc}",
@@ -510,7 +601,7 @@ def uninstall_hook(*, settings: Any = None,
               backup_dir: Any = None) -> dict[str, Any]:
     """把中继 hook 从 settings.json 里摘掉。别人的 hook 一律不动。"""
     path = Path(settings) if settings is not None else settings_path()
-    data, error = read_settings(path)
+    data, original_bytes, error = _read_settings_bytes(path)
     if error:
         return {"ok": False, "action": "uninstall", "settings_file": str(path),
                 "reason": error}
@@ -520,19 +611,16 @@ def uninstall_hook(*, settings: Any = None,
         return {"ok": True, "action": "uninstall", "settings_file": str(path),
                 "removed": 0, "note": "本来就没装，什么都不用做"}
 
-    kept: list[Any] = []
-    removed = 0
-    for entry in _entries_of(data):
-        if isinstance(entry, dict) and _is_our_entry(entry):
-            removed += 1
-            continue
-        kept.append(entry)
+    kept, removed = _strip_our_hooks(_entries_of(data))
 
     if removed == 0:
         return {"ok": True, "action": "uninstall", "settings_file": str(path),
                 "removed": 0, "note": "没找到我们装的那条，可能已被手工删除"}
 
     backup = _backup(path, backup_dir) if backup_dir is not None else None
+    if path.is_file() and backup_dir is not None and backup is None:
+        return {"ok": False, "action": "uninstall", "settings_file": str(path),
+                "removed": 0, "reason": "备份失败，拒绝修改 settings"}
     if kept:
         hooks[EVENT_NAME] = kept
     else:
@@ -541,7 +629,7 @@ def uninstall_hook(*, settings: Any = None,
             data.pop("hooks", None)
 
     try:
-        _write_atomic(path, data)
+        _write_atomic(path, data, expected_bytes=original_bytes)
     except OSError as exc:
         return {"ok": False, "action": "uninstall", "settings_file": str(path),
                 "reason": f"写不进 {path}（{type(exc).__name__}）：{exc}",

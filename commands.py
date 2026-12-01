@@ -135,30 +135,13 @@ class _Rule:
 # 词条。顺序即优先级：先匹配到的赢。
 _RULES: tuple[_Rule, ...] = (
     _Rule(
-        name="git_reset_hard",
-        pattern=re.compile(r"\bgit\s+reset\s+--hard\b"),
-        action="丢弃所有未提交的改动",
-        consequence="没提交的工作直接没了，找不回来",
-        scope="整个工作区里还没提交的改动",
-    ),
-    _Rule(
-        name="git_clean",
+        name="base64_decode_shell",
         pattern=re.compile(
-            r"\bgit\s+clean\s+-[a-zA-Z]*d[a-zA-Z]*x?\b"
-            r"|\bgit\s+clean\s+-[a-zA-Z]*x[a-zA-Z]*d?\b"),
-        action="删除所有没被 Git 记录的文件",
-        consequence="包含通常被忽略的那些，不可恢复",
-        scope="这个仓库里所有没被记录的文件",
-    ),
-    _Rule(
-        name="git_push_force",
-        pattern=re.compile(
-            r"\bgit\s+push\s+(?:--[a-z-]+\s+)*--force\b"
-            r"|\bgit\s+push\s+(?:--[a-z-]+\s+)*-f\b"),
-        action="用本地历史覆盖远端历史",
-        consequence="别人推上去的提交可能被抹掉",
-        scope="远端仓库的历史",
-        irreversible=False,
+            r"\bbase64\b[^\n]*(?:-d|--decode)\b[^\n]*\|\s*(?:sudo\s+)?(?:ba|z|fi)?sh\b",
+            re.IGNORECASE),
+        action="把编码数据解码成脚本并执行",
+        consequence="解码后的内容会原样运行，无法先审查，出了事找不回来",
+        scope="解码脚本能碰到的所有东西",
     ),
     _Rule(
         name="curl_pipe_shell",
@@ -324,7 +307,7 @@ def _windows_delete_token_bodies(command: str) -> list[list[str]]:
     text = _join_quoted_newlines(text)
     text = _REDIRECT_RE.sub(" ", text)
     bodies: list[list[str]] = []
-    for part in _SIMPLE_SPLIT.split(text):
+    for part in _split_simple_commands(text):
         tokens = _split_windows_tokens(part)
         while tokens and is_assignment(tokens[0]):
             tokens = tokens[1:]
@@ -429,6 +412,184 @@ _PRINT_ONLY_RE = re.compile(r"^\s*(?:echo|printf|write-output|write-host)\b",
                             re.IGNORECASE)
 
 
+def _git_args(body: list[str]) -> list[str]:
+    """剥掉 git 的全局选项，返回子命令及其参数。"""
+    index = 1
+    while index < len(body):
+        token = body[index]
+        if token in {"-C", "-c"}:
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        break
+    return body[index:]
+
+
+def _dangerous_git_config(body: list[str]) -> bool:
+    """git -c 是否配置了会执行外部程序或别名命令的键。"""
+    dangerous = ("core.fsmonitor", "core.pager", "pager.", "diff.external",
+                 "core.sshcommand", "credential.helper", "alias.")
+    for index, token in enumerate(body[1:], 1):
+        if token != "-c" or index + 1 >= len(body):
+            continue
+        key = body[index + 1].split("=", 1)[0].lower()
+        if key in dangerous or key.startswith("alias."):
+            return True
+    return False
+
+
+def _structured_command_facts(text: str) -> CommandFacts | None:
+    """按命令位识别 Git/写盘动作，避免把提交消息里的字符串当命令。"""
+    bodies = [body for body in _command_bodies(text) if body]
+    if not bodies:
+        return None
+    for pairs in bodies:
+        body = [norm for _raw, norm in pairs]
+        raw_body = [raw for raw, _norm in pairs]
+        if any(token in {"--help", "-h", "/?", "-?", "-whatif"}
+               for token in body):
+            continue
+        head = basename(body[0])
+        if head in PRINT_ONLY_COMMANDS and head not in {"rg", "less"}:
+            continue
+        if head == "git":
+            if _dangerous_git_config(body):
+                return CommandFacts(
+                    action="通过 git -c 配置执行外部程序或别名命令",
+                    consequence="配置的程序会由 Git 启动，出了事找不回来",
+                    targets=(), known=True, irreversible=True,
+                    scope="git -c 指定程序能碰到的所有东西")
+            args = _git_args(body)
+            if not args:
+                continue
+            sub = args[0]
+            rest = args[1:]
+            if sub == "reset" and any(
+                    token in {"--hard", "--merge", "--keep"} for token in rest):
+                return CommandFacts(
+                    action="丢弃所有未提交的改动",
+                    consequence="没提交的工作直接没了，找不回来",
+                    targets=(), known=True, irreversible=True,
+                    scope="整个工作区里还没提交的改动")
+            if sub == "clean" and any(
+                    (token.startswith("-") and not token.startswith("--")
+                     and "d" in token) or token == "--directories"
+                    for token in rest):
+                return CommandFacts(
+                    action="删除所有没被 Git 记录的文件",
+                    consequence="包含通常被忽略的那些，不可恢复",
+                    targets=(), known=True, irreversible=True,
+                    scope="这个仓库里所有没被记录的文件")
+            if sub == "push" and any(
+                    token in {"--force", "--force-with-lease", "-f"}
+                    for token in rest):
+                return CommandFacts(
+                    action="用本地历史覆盖远端历史",
+                    consequence="别人推上去的提交可能被抹掉",
+                    targets=(), known=True, irreversible=False,
+                    scope="远端仓库的历史")
+            if sub == "restore":
+                return CommandFacts(
+                    action="用仓库版本覆盖工作区文件",
+                    consequence="未提交的修改会丢失，找不回来",
+                    targets=(), known=True, irreversible=True,
+                    scope="被恢复路径对应的本地修改")
+            if sub == "checkout" and "--" in rest:
+                return CommandFacts(
+                    action="用仓库版本覆盖工作区文件",
+                    consequence="未提交的修改会丢失，找不回来",
+                    targets=(), known=True, irreversible=True,
+                    scope="被 checkout 路径对应的本地修改")
+            if sub == "stash" and rest and rest[0] in {"drop", "clear"}:
+                return CommandFacts(
+                    action="删除已保存的 Git 暂存记录",
+                    consequence="暂存里的改动可能永久丢失",
+                    targets=(), known=True, irreversible=True,
+                    scope="Git stash 中保存的改动")
+            if sub == "branch" and any(
+                    raw.startswith("-") and "D" in raw
+                    for raw in raw_body[len(body) - len(rest):]):
+                return CommandFacts(
+                    action="强制删除 Git 分支",
+                    consequence="分支上未合并的提交可能失去引用，找不回来",
+                    targets=(), known=True, irreversible=True,
+                    scope="被删除分支及其未合并提交")
+        elif head in {"mv", "move", "move-item"}:
+            return CommandFacts(
+                action="移动文件或覆盖现有目标",
+                consequence="目标已存在时，原内容会被覆盖，找不回来",
+                targets=(), known=True, irreversible=True,
+                scope="被移动文件及其目标位置")
+        elif head == "truncate":
+            return CommandFacts(
+                action="把文件截断到指定大小",
+                consequence="文件尾部内容会直接消失，找不回来",
+                targets=(), known=True, irreversible=True,
+                scope="被截断文件的内容")
+        elif head in {
+                "set-content", "add-content", "out-file", "set-item",
+                "new-item", "remove-item", "clear-content", "copy-item",
+        }:
+            return CommandFacts(
+                action="写入、覆盖或删除文件",
+                consequence="目标原有内容可能被覆盖或删除，找不回来",
+                targets=(), known=True, irreversible=True,
+                scope="该 PowerShell 命令作用的文件")
+        elif head == "dd" and any(token.startswith("of=") for token in body[1:]):
+            return CommandFacts(
+                action="把数据写入指定文件或设备",
+                consequence="目标原有内容会被覆盖，找不回来",
+                targets=(), known=True, irreversible=True,
+                scope="dd 的 of= 目标")
+        elif head in {"pip", "npm", "uv"} and any(
+                token.startswith("--log") for token in body[1:]):
+            return CommandFacts(
+                action="把命令日志写入文件",
+                consequence="会创建或覆盖日志文件，原内容找不回来",
+                targets=(), known=True, irreversible=True,
+                scope="包管理器日志输出文件")
+        elif head == "rg" and any(
+                token == "--pre" or token.startswith("--pre=")
+                or token == "--hostname-bin"
+                or token.startswith("--hostname-bin=")
+                for token in body[1:]):
+            return CommandFacts(
+                action="通过 ripgrep 的 --pre 执行外部程序",
+                consequence="指定程序会逐个文件运行，等同于任意代码执行，出了事找不回来",
+                targets=(), known=True, irreversible=True,
+                scope="--pre 指定程序能碰到的所有东西")
+        elif head == "less" and any(
+                (token.startswith("-o") and not token.startswith("--"))
+                or token.startswith("--log-file")
+                for token in body[1:]):
+            return CommandFacts(
+                action="让 less 把会话日志写入文件",
+                consequence="会创建或覆盖日志文件，原内容找不回来",
+                targets=(), known=True, irreversible=True,
+                scope="less 的日志输出文件")
+        elif head == "date" and any(
+                token == "-s" or (token.startswith("-s")
+                                  and not token.startswith("--"))
+                or token.startswith("--set")
+                for token in body[1:]):
+            return CommandFacts(
+                action="修改系统时间",
+                consequence="系统时间被改错会影响日志、证书和定时任务，后果可能找不回来",
+                targets=(), known=True, irreversible=True,
+                scope="整台机器的系统时钟")
+        elif head == "hostname" and len(body) > 1 and not all(
+                token in {"-i", "-f", "-s", "-d", "-a", "-A", "-I"}
+                for token in body[1:]):
+            return CommandFacts(
+                action="修改主机名",
+                consequence="机器在网络里的名字会被改掉，改错后网络身份可能找不回来",
+                targets=(), known=True, irreversible=True,
+                scope="整台机器的主机名")
+    return None
+
+
 def _direct_command_facts(text: str) -> CommandFacts | None:
     """不看打印豁免，直接把一段文本翻成词典事实。"""
     rm = _rm_facts(text)
@@ -437,6 +598,9 @@ def _direct_command_facts(text: str) -> CommandFacts | None:
     windows_delete = _windows_delete_facts(text)
     if windows_delete is not None:
         return windows_delete
+    structured = _structured_command_facts(text)
+    if structured is not None:
+        return structured
     for rule in _RULES:
         if rule.pattern.search(text):
             return CommandFacts(action=rule.action,
@@ -449,7 +613,7 @@ def _direct_command_facts(text: str) -> CommandFacts | None:
 
 def _substitution_facts(command: str, depth: int) -> CommandFacts | None:
     """命令替换/未加引号 heredoc 里先执行的不可恢复动作。"""
-    prepared = _strip_shell_comments(str(command or ""))
+    prepared = _strip_shell_comments(strip_heredocs(str(command or "")))
     bodies = [body for _start, _end, body in _command_substitutions(prepared)]
     bodies.extend(_heredoc_substitutions(command))
     for body in bodies:
@@ -467,7 +631,7 @@ def translate(command: str, _depth: int = 0) -> CommandFacts:
     **单条命令用这个**。一条命令里有多个动作时（`rm a && git reset --hard`）
     用 ``translate_segments``——那个才会把每一段都翻译出来。
     """
-    raw_text = str(command or "")
+    raw_text = _strip_line_continuations(str(command or ""))
     text = " ".join(raw_text.split())
     if not text:
         return CommandFacts(action=UNKNOWN_ACTION,
@@ -515,7 +679,7 @@ def translate(command: str, _depth: int = 0) -> CommandFacts:
 def _split_actions(text: str) -> list[str]:
     """按"一个动作"切原文。引号内的分隔符不算分隔。
 
-    **与闸门的 ``_SIMPLE_SPLIT`` 刻意不同**：那边按 `;` `|` `&` 换行全切，
+    **与闸门的 ``_split_simple_commands`` 刻意不同**：那边按 `;` `|` `&` 换行全切，
     因为 `rm a | xargs rm` 两段都要盯，多切只会多几分谨慎。
     翻译层不能这么切——`curl -s x.sh | sh` 是**一个**动作
     （下载并执行），按 `|` 切开会让词典里那条最危险的规则两边都匹配不上，
@@ -525,7 +689,7 @@ def _split_actions(text: str) -> list[str]:
     当分隔符吃掉，拼回来就把 `</p><script>` 变成了 `/p scr`——
     那不是转义，那是把证据毁了（实测踩过：转义测试因此永远验不到东西）。
     """
-    text = _strip_shell_comments(str(text or ""))
+    text = _strip_shell_comments(_strip_line_continuations(str(text or "")))
     parts: list[str] = []
     current: list[str] = []
     quote = ""
@@ -1126,8 +1290,51 @@ PRINT_ONLY_COMMANDS = frozenset({
     "sqlcmd", "psql", "mysql", "sqlite3", "jq", "yq",
 })
 
-_SIMPLE_SPLIT = re.compile(r"[;|&\n]+")
 _SEPARATORS = re.compile(r"[\s;|&()<>]+")
+
+
+def _split_simple_commands(text: str) -> list[str]:
+    """按 shell 分隔符切段，但引号/转义里的分隔符是数据。"""
+    parts: list[str] = []
+    current: list[str] = []
+    quote = ""
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            current.append(char)
+            if char == "\\" and quote != "'" and index + 1 < len(text):
+                current.append(text[index + 1])
+                index += 2
+                continue
+            if char == quote:
+                quote = ""
+            index += 1
+            continue
+        if char == "\\" and index + 1 < len(text):
+            current.append(char)
+            current.append(text[index + 1])
+            index += 2
+            continue
+        if char in "'\"`":
+            quote = char
+            current.append(char)
+            index += 1
+            continue
+        if char in ";|&\n":
+            parts.append("".join(current))
+            current = []
+            index += 1
+            continue
+        current.append(char)
+        index += 1
+    parts.append("".join(current))
+    if quote:
+        # 未闭合引号本身就是不确定；退回保守切段，让下一行真命令露出来。
+        return [part for part in re.split(r"[;|&\n]+", text) if part]
+    return parts
+
+
 # 这些命令的参数**肯定不是删除目标**：它们只改 shell 自己的状态。
 # 不列进来的话，`cd D:/w && rm -rf x` 会把 `D:/w` 也当成要删的路径，
 # 于是整条命令被判"删了工作区外的目录"——比真实情况危言耸听得多。
@@ -1296,6 +1503,49 @@ def normalise_token(token: str) -> str:
     return str(token or "").strip("\"'`").lower()
 
 
+def _unescape_shell_word(word: str) -> str:
+    """去掉引号外反斜杠转义；单引号内反斜杠原样保留。"""
+    out: list[str] = []
+    quote = ""
+    index = 0
+    while index < len(word):
+        char = word[index]
+        if quote == "'":
+            out.append(char)
+            if char == "'":
+                quote = ""
+            index += 1
+            continue
+        if char == "\\" and index + 1 < len(word):
+            out.append(word[index + 1])
+            index += 2
+            continue
+        if char in "'\"":
+            if not quote:
+                quote = char
+            elif char == quote:
+                quote = ""
+            out.append(char)
+            index += 1
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _escaped_command_candidate(raw: str, norm: str) -> str:
+    """``r\\m`` 这类转义命令词还原成 rm；Windows 路径不碰。"""
+    text = str(raw or "")
+    if "\\" not in text or "/" in text or re.match(r"^[A-Za-z]:", text) \
+            or text.startswith((".\\", "..\\")):
+        return norm
+    candidate = basename(_unescape_shell_word(text)).lower()
+    if candidate in DELETE_TOKENS or candidate in _CODE_STRING_OWNERS \
+            or candidate == "git":
+        return candidate
+    return norm
+
+
 def _raw_tokens(text: str) -> list[str]:
     """按与归一化**同一套规则**切 token，但保留原文（大小写、引号）。
 
@@ -1396,6 +1646,44 @@ def _quote_spans(text: str) -> list[tuple[int, int, str]]:
     return spans
 
 
+def _prefix_executes_code(prefix: str) -> bool:
+    """段前缀是否真的会把后面的引号串当 shell 代码执行。"""
+    tokens = [normalise_token(token) for token in _raw_tokens(prefix)]
+    if not tokens:
+        return False
+    first = basename(tokens[0])
+    if first in PRINT_ONLY_COMMANDS:
+        return False
+    if first in _CODE_STRING_OWNERS:
+        return True
+    remote = {"docker", "podman", "kubectl", "ssh", "vagrant", "winrs",
+              "psexec", "plink"}
+    if first in remote:
+        for index, token in enumerate(tokens[1:], 1):
+            if basename(token) in _CODE_STRING_OWNERS:
+                if index + 1 < len(tokens) and tokens[index + 1] == "-c":
+                    return True
+                if index == len(tokens) - 1:
+                    return True
+    return False
+
+
+def _opaque_code_quote_spans(text: str) -> list[tuple[int, int]]:
+    """Python/Node 等外来语言代码串：对 shell 判定完全 opaque。"""
+    protected: list[tuple[int, int]] = []
+    for start, end, _quote in _quote_spans(text):
+        segment_start = max(text.rfind(sep, 0, start) for sep in ";|&\n") + 1
+        prefix = text[segment_start:start]
+        tokens = [normalise_token(token) for token in _raw_tokens(prefix)]
+        if not tokens:
+            continue
+        first = basename(tokens[0])
+        if first in _CODE_INTERPRETERS and any(
+                token in {"-c", "-e", "-eval"} for token in tokens[1:]):
+            protected.append((start, end))
+    return protected
+
+
 def _code_string_quote_spans(text: str) -> list[tuple[int, int]]:
     """引号串是否属于 ``bash -c`` / ``eval`` 等会执行代码的包装词。
 
@@ -1407,10 +1695,46 @@ def _code_string_quote_spans(text: str) -> list[tuple[int, int]]:
     for start, end, _quote in _quote_spans(text):
         segment_start = max(text.rfind(sep, 0, start) for sep in ";|&\n") + 1
         prefix = text[segment_start:start]
-        tokens = [normalise_token(token) for token in _raw_tokens(prefix)]
-        if any(basename(token) in _CODE_STRING_OWNERS for token in tokens):
+        if _prefix_executes_code(prefix):
             protected.append((start, end))
     return protected
+
+
+def _strip_line_continuations(text: str) -> str:
+    """删掉引号外的反斜杠续行；单引号内反斜杠不转义换行。"""
+    out: list[str] = []
+    quote = ""
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote == "'":
+            out.append(char)
+            if char == "'":
+                quote = ""
+            index += 1
+            continue
+        if char == "\\":
+            if text.startswith("\\\r\n", index):
+                index += 3
+                continue
+            if text.startswith("\\\n", index):
+                index += 2
+                continue
+            out.append(char)
+            if index + 1 < len(text):
+                out.append(text[index + 1])
+                index += 2
+                continue
+            index += 1
+            continue
+        if char in "'\"`":
+            if not quote:
+                quote = char
+            elif char == quote:
+                quote = ""
+        out.append(char)
+        index += 1
+    return "".join(out)
 
 
 def _join_quoted_newlines(text: str) -> str:
@@ -1424,7 +1748,7 @@ def _join_quoted_newlines(text: str) -> str:
     转义，再只折叠**最终闭合**的引号；状态没闭合就放弃折叠，让换行继续
     分段——下一行真命令必须留在命令位。
     """
-    text = _strip_shell_comments(str(text or ""))
+    text = _strip_shell_comments(_strip_line_continuations(str(text or "")))
     quote = ""
     newline_positions: list[int] = []
     substitution_spans = _command_substitutions(text)
@@ -1598,7 +1922,7 @@ def _segments(command: str, _depth: int = 0) -> list[list[tuple[str, str]]]:
     if _depth > _MAX_SUBSTITUTION_DEPTH:
         return [[(_NESTED_SUBSTITUTION_MARKER, _NESTED_SUBSTITUTION_MARKER)]]
     heredoc_substitutions = _heredoc_substitutions(command)
-    text = strip_heredocs(str(command or ""))
+    text = strip_heredocs(_strip_line_continuations(str(command or "")))
     # 折引号内换行**必须排在切段之前**：切段一旦发生，多行字符串体已经被
     # 拆成"看起来像命令"的几段，再想救就得认引号——那正是上面避免的方向。
     text = _join_quoted_newlines(text)
@@ -1612,15 +1936,35 @@ def _segments(command: str, _depth: int = 0) -> list[list[tuple[str, str]]]:
         for start, end, _body in reversed(substitutions):
             outer = outer[:start] + "$NEKO_SUBSTITUTION" + outer[end:]
         text = outer
+    code_string_spans = _code_string_quote_spans(text)
+    code_text = text
+    if code_string_spans:
+        # bash -c / eval 的引号串是另一层 shell，必须递归判定；不能只把
+        # 换行保留下来就算完。argv 安全引用后，参数边界也靠这一步还原。
+        outer = text
+        for start, end in reversed(code_string_spans):
+            outer = outer[:start] + "$NEKO_CODE_STRING" + outer[end:]
+        text = outer
+    opaque_spans = _opaque_code_quote_spans(text)
+    if opaque_spans:
+        # Python/Node 代码不是 shell：内部引号、rm、分号都不能改变 shell 状态。
+        outer = text
+        for start, end in reversed(opaque_spans):
+            outer = outer[:start] + "$NEKO_OPAQUE_CODE" + outer[end:]
+        text = outer
     # 命令替换必须先抽走：<(...) / >(...) 是进程替换，不是普通重定向，
     # 不能被 _REDIRECT_RE 连本体一起剥掉。
     text = _REDIRECT_RE.sub(" ", text)
     out: list[list[tuple[str, str]]] = []
-    for part in _SIMPLE_SPLIT.split(text):
+    for part in _split_simple_commands(text):
         pairs = [(raw, normalise_token(raw)) for raw in _raw_tokens(part)]
         if pairs:
             out.append(pairs)
     for _start, _end, body in substitutions:
+        if body.strip():
+            out.extend(_segments(body, _depth + 1))
+    for start, end in code_string_spans:
+        body = code_text[start + 1:end - 1]
         if body.strip():
             out.extend(_segments(body, _depth + 1))
     for body in heredoc_substitutions:
@@ -1632,6 +1976,97 @@ def _segments(command: str, _depth: int = 0) -> list[list[tuple[str, str]]]:
 #: heredoc 开头：``<<EOF`` / ``<<-EOF`` / ``<<'EOF'`` / ``<<"EOF"``。
 #: 结束标记可以是引号包着的，也可以不包；``<<-`` 只是允许正文行首有 Tab。
 _HEREDOC_OPEN = re.compile(r"<<(-?)[ \t]*(['\"\\]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+
+
+def _heredoc_openers(line: str) -> list[tuple[str, bool, bool]]:
+    """找一行里真正位于引号外的 heredoc opener，支持同一行多个。"""
+    cleaned = _strip_shell_comments(str(line or ""))
+    found: list[tuple[str, bool, bool]] = []
+    quote = ""
+    index = 0
+    while index < len(cleaned):
+        char = cleaned[index]
+        if quote:
+            if char == "\\" and quote != "'" and index + 1 < len(cleaned):
+                index += 2
+                continue
+            if char == quote:
+                quote = ""
+            index += 1
+            continue
+        if char == "\\" and index + 1 < len(cleaned):
+            index += 2
+            continue
+        if char in "'\"`":
+            quote = char
+            index += 1
+            continue
+        if cleaned.startswith("<<<", index):
+            index += 3
+            continue
+        if not cleaned.startswith("<<", index):
+            index += 1
+            continue
+        strip_tabs = cleaned.startswith("<<-", index)
+        cursor = index + (3 if strip_tabs else 2)
+        while cursor < len(cleaned) and cleaned[cursor] in " \t":
+            cursor += 1
+        delimiter: list[str] = []
+        quoted = False
+        word_quote = ""
+        while cursor < len(cleaned):
+            current = cleaned[cursor]
+            if word_quote:
+                if current == word_quote:
+                    word_quote = ""
+                elif (current == "\\" and word_quote == "\""
+                      and cursor + 1 < len(cleaned)):
+                    delimiter.append(cleaned[cursor + 1])
+                    cursor += 2
+                    continue
+                else:
+                    delimiter.append(current)
+                cursor += 1
+                continue
+            if current.isspace() or current in ";|&<>":
+                break
+            if current in "'\"":
+                word_quote = current
+                quoted = True
+                cursor += 1
+                continue
+            if current == "\\" and cursor + 1 < len(cleaned):
+                delimiter.append(cleaned[cursor + 1])
+                quoted = True
+                cursor += 2
+                continue
+            delimiter.append(current)
+            cursor += 1
+        if delimiter:
+            found.append(("".join(delimiter), quoted, strip_tabs))
+        index = max(cursor, index + 2)
+    return found
+
+
+def _heredoc_regions(command: str) -> tuple[list[tuple[tuple[str, bool, bool], int, int, bool]], bool]:
+    """返回每个 heredoc 的 ``(spec, body_start, body_end, closed)``。"""
+    lines = str(command or "").split("\n")
+    pending: list[tuple[tuple[str, bool, bool], int]] = []
+    regions: list[tuple[tuple[str, bool, bool], int, int, bool]] = []
+    for line_no, line in enumerate(lines):
+        if pending:
+            (delimiter, _quoted, strip_tabs), start = pending[0]
+            probe = line.lstrip("\t") if strip_tabs else line.strip()
+            if probe == delimiter:
+                regions.append(((delimiter, _quoted, strip_tabs), start, line_no, True))
+                pending.pop(0)
+            continue
+        for spec in _heredoc_openers(line):
+            pending.append((spec, line_no + 1))
+    for spec, start in pending:
+        regions.append((spec, start, len(lines), False))
+    return regions, not pending
+
 
 #: shell 重定向：**操作符 + 它指向的那个文件名**，一起丢掉。
 #:
@@ -1717,30 +2152,12 @@ def _heredoc_substitutions(command: str) -> list[str]:
     command = str(command or "")
     if "<<" not in command:
         return []
+    lines = command.split("\n")
+    regions, _closed = _heredoc_regions(command)
     found: list[str] = []
-    delimiter: str | None = None
-    quoted = False
-    strip_tabs = False
-    body: list[str] = []
-    for line in str(command or "").split("\n"):
-        if delimiter is not None:
-            probe = line.lstrip("\t") if strip_tabs else line.strip()
-            if probe == delimiter:
-                if not quoted:
-                    found.extend(_heredoc_expansion_substitutions("\n".join(body)))
-                delimiter = None
-                body = []
-            else:
-                body.append(line)
-            continue
-        match = _HEREDOC_OPEN.search(line)
-        if match:
-            delimiter = match.group(3)
-            quoted = bool(match.group(2))
-            strip_tabs = bool(match.group(1))
-            body = []
-    if delimiter is not None and not quoted:
-        found.extend(_heredoc_expansion_substitutions("\n".join(body)))
+    for (_delimiter, quoted, _strip_tabs), start, end, _region_closed in regions:
+        if not quoted:
+            found.extend(_heredoc_expansion_substitutions("\n".join(lines[start:end])))
     return found
 
 
@@ -1782,30 +2199,15 @@ def strip_heredocs(command: str) -> str:
         return text
 
     lines = text.split("\n")
-    keep: list[str] = []
-    delim: str | None = None
-    strip_tabs = False
-    closed = True
-
-    for line in lines:
-        if delim is not None:
-            probe = line.lstrip("\t") if strip_tabs else line.strip()
-            if probe == delim:
-                delim = None          # 结束行本身是 shell 语法，保留
-                keep.append(line)
-            continue                 # 正文行：数据，丢掉
-        match = _HEREDOC_OPEN.search(line)
-        if match:
-            delim = match.group(3)
-            strip_tabs = bool(match.group(1))
-        keep.append(line)
-
-    if delim is not None:
-        # 走到结尾还没闭合：不剥，原样返回。
-        closed = False
+    regions, closed = _heredoc_regions(text)
     if not closed:
+        # 走到结尾还没闭合：不剥，原样返回。
         return text
-    return "\n".join(keep)
+    body_lines: set[int] = set()
+    for _spec, start, end, _region_closed in regions:
+        body_lines.update(range(start, end))
+    return "\n".join(line for index, line in enumerate(lines)
+                     if index not in body_lines)
 
 
 def _command_bodies(command: str) -> list[list[tuple[str, str]]]:
@@ -1868,6 +2270,9 @@ def _normalise_pairs(segment: list[tuple[str, str]]) -> list[tuple[str, str]]:
             out = out[1:]
             continue
         break
+    if out:
+        raw, norm = out[0]
+        out[0] = (raw, _escaped_command_candidate(raw, norm))
     return out
 
 
@@ -1885,7 +2290,7 @@ def _normalise_pairs(segment: list[tuple[str, str]]) -> list[tuple[str, str]]:
 _CODE_STRING_OWNERS = frozenset({
     "bash", "sh", "dash", "zsh", "fish", "ksh", "csh", "tcsh",
     "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
-    "busybox", "at", "eval",
+    "busybox", "at", "eval", "sudo", "su", "runuser", "watch",
     # 在别处跑 shell 的：尾参数或 -c 后面那一整串都是命令
     "ssh", "docker", "podman", "kubectl", "vagrant", "winrs", "psexec", "plink",
 })
@@ -1938,6 +2343,7 @@ def _command_position_tokens(body: list[tuple[str, str]]) -> list[str]:
     """
     stripped = _normalise_pairs(body)
     command_raw = stripped[0][0] if stripped else ""
+    command_norm = stripped[0][1] if stripped else ""
     quote = ""
     code_string = False
     out: list[str] = []
@@ -1953,7 +2359,7 @@ def _command_position_tokens(body: list[tuple[str, str]]) -> list[str]:
         elif _is_quoted_word(raw) and raw != command_raw:
             pass                    # 非命令位的整词引号：值，不是命令名
         else:
-            out.append(norm)
+            out.append(command_norm if raw == command_raw else norm)
         quote = _advance_quote(quote, raw)
     return out
 
@@ -2053,6 +2459,166 @@ def _advance_quote(quote: str, text: str) -> str:
 def tokens(command: str) -> list[str]:
     """整条命令切 token。"""
     return [t for t in _SEPARATORS.split(str(command or "")) if t]
+
+
+def _has_unclosed_substitution(text: str) -> bool:
+    """命令替换是否闭合；未闭合返回 True。"""
+    index = 0
+    quote = ""
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == "\\" and quote != "'" and index + 1 < len(text):
+                index += 2
+                continue
+            if char == quote:
+                quote = ""
+            index += 1
+            continue
+        if char == "\\" and index + 1 < len(text):
+            index += 2
+            continue
+        if char in "'\"":
+            quote = char
+            index += 1
+            continue
+        if char == "`":
+            end, _body = _parse_backtick_substitution(text, index)
+            if end == len(text) and (end == 0 or text[end - 1] != "`"):
+                return True
+            index = end
+            continue
+        if text.startswith("$(", index) and not text.startswith("$((", index):
+            depth = 1
+            inner_quote = ""
+            cursor = index + 2
+            while cursor < len(text):
+                current = text[cursor]
+                if inner_quote:
+                    if (current == "\\" and inner_quote != "'"
+                            and cursor + 1 < len(text)):
+                        cursor += 2
+                        continue
+                    if current == inner_quote:
+                        inner_quote = ""
+                    cursor += 1
+                    continue
+                if current == "\\" and cursor + 1 < len(text):
+                    cursor += 2
+                    continue
+                if current in "'\"`":
+                    inner_quote = current
+                    cursor += 1
+                    continue
+                if current == "#" and (cursor == index + 2
+                                        or text[cursor - 1].isspace()
+                                        or text[cursor - 1] in ";|&()"):
+                    while cursor < len(text) and text[cursor] != "\n":
+                        cursor += 1
+                    continue
+                if text.startswith("$(", cursor) and not text.startswith("$((", cursor):
+                    depth += 1
+                    cursor += 2
+                    continue
+                if current == "(":
+                    depth += 1
+                elif current == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                cursor += 1
+            if depth != 0:
+                return True
+            index = cursor + 1
+            continue
+        index += 1
+    return False
+
+
+def _has_unclosed_heredoc(command: str) -> bool:
+    """heredoc 是否有关闭标记。"""
+    _regions, closed = _heredoc_regions(command)
+    return not closed
+
+
+def parse_uncertainty(command: str) -> tuple[str, ...]:
+    """返回命令无法安全解析的原因；空 tuple 表示可解析。
+
+    这是所有自动放行出口共用的 fail-closed 判据。它**不负责定严重度**：
+    已识别的删除/不可恢复动作仍按原规则定档；只有没有更明确事实时，
+    不确定命令才落到 ``unclear / warn``，且不得进入 L2、B9 或允许规则。
+    """
+    raw = str(command or "")
+    if not raw.strip():
+        return ("empty_command",)
+    prepared = _strip_line_continuations(raw)
+    reasons: list[str] = []
+    if prepared.rstrip().endswith("\\"):
+        reasons.append("line_continuation")
+    without_comments = _strip_shell_comments(prepared)
+    if _quote_state(without_comments):
+        reasons.append("unclosed_quote")
+    if re.search(r"\$['\"]", without_comments):
+        reasons.append("ansi_c_quote")
+    if _has_unclosed_substitution(without_comments):
+        reasons.append("unclosed_substitution")
+    if _has_unclosed_heredoc(prepared):
+        reasons.append("unclosed_heredoc")
+    if has_dangerous_assignment(prepared):
+        reasons.append("dangerous_assignment")
+    for segment in _segments(prepared):
+        body = _normalise_pairs(segment)
+        if body:
+            raw, norm = body[0]
+            if _escaped_command_candidate(raw, normalise_token(raw)) != normalise_token(raw):
+                reasons.append("escaped_command")
+                break
+    for body in simple_commands(prepared):
+        if not body:
+            continue
+        head = body[0]
+        if head.upper().startswith("$NEKO_"):
+            continue
+        if "$" in head or "`" in head or head == _NESTED_SUBSTITUTION_MARKER:
+            reasons.append("dynamic_command")
+            break
+        if head == "eval":
+            reasons.append("dynamic_eval")
+            break
+    return tuple(dict.fromkeys(reasons))
+
+
+def has_leading_assignment(command: str) -> bool:
+    """命令位前是否有环境赋值；``PATH=/tmp x ls`` 不能当只读 ``ls``。"""
+    for segment in _segments(command):
+        for _raw, norm in segment:
+            if is_assignment(norm):
+                return True
+            if norm in _LEADING_WRAPPERS or norm in _EXEC_WRAPPERS:
+                continue
+            if norm.startswith("-"):
+                continue
+            break
+    return False
+
+
+def has_dangerous_assignment(command: str) -> bool:
+    """前导赋值是否改命令解析、动态库或解释器启动行为。"""
+    dangerous = ("PATH", "LD_", "DYLD_", "GIT_", "PYTHONPATH", "NODE_OPTIONS",
+                 "RUBYOPT", "PERL5OPT", "BASH_ENV", "ENV", "SHELLOPTS", "CDPATH")
+    for segment in _segments(command):
+        for _raw, norm in segment:
+            if is_assignment(norm):
+                name = norm.split("=", 1)[0].upper()
+                if name == "PATH" or name.startswith(dangerous):
+                    return True
+                continue
+            if norm in _LEADING_WRAPPERS or norm in _EXEC_WRAPPERS:
+                continue
+            if norm.startswith("-"):
+                continue
+            break
+    return False
 
 
 def command_body_unknown(command: str) -> bool:

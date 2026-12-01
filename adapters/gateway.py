@@ -18,6 +18,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from ..events import UnifiedEvent, parse_gateway_row
 
@@ -32,6 +33,14 @@ GATEWAY_COLUMNS = (
     "app_type", "model", "input_tokens", "output_tokens", "total_cost_usd",
     "latency_ms", "status_code", "error_message", "session_id", "created_at",
 )
+
+
+def _connect(path: Path) -> sqlite3.Connection:
+    """只读打开；没有 WAL 时用 immutable，避免在用户目录新建侧文件。"""
+    wal = path.with_name(path.name + "-wal")
+    mode = "mode=ro" if wal.is_file() else "immutable=1"
+    uri = "file:" + quote(path.as_posix(), safe="/:") + "?" + mode
+    return sqlite3.connect(uri, uri=True)
 
 
 def read_new_gateway_events(db_path: Any, watermark: int = 0,
@@ -52,7 +61,7 @@ def read_new_gateway_events(db_path: Any, watermark: int = 0,
     events: list[UnifiedEvent] = []
     new_watermark = watermark
     columns = ", ".join(GATEWAY_COLUMNS)
-    connection = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    connection = _connect(path)
     try:
         connection.row_factory = sqlite3.Row
         cursor = connection.execute(
@@ -81,7 +90,7 @@ def current_watermark(db_path: Any) -> int:
     path = Path(db_path)
     if not path.is_file():
         return 0
-    connection = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    connection = _connect(path)
     try:
         row = connection.execute(f"SELECT MAX(rowid) FROM {_TABLE}").fetchone()
         return int(row[0]) if row and row[0] is not None else 0

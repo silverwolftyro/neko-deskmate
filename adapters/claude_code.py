@@ -23,11 +23,21 @@ from ..events import UnifiedEvent, parse_transcript_line
 def iter_transcript_files(projects_dir: Any) -> list[Path]:
     """列出转录目录下所有 ``*.jsonl``，按修改时间从新到旧。"""
     root = Path(projects_dir)
-    if not root.is_dir():
+    try:
+        if not root.is_dir():
+            return []
+        candidates = list(root.rglob("*.jsonl"))
+    except OSError:
         return []
-    files = [p for p in root.rglob("*.jsonl") if p.is_file()]
-    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return files
+    files: list[tuple[int, Path]] = []
+    for path in candidates:
+        try:
+            if path.is_file():
+                files.append((path.stat().st_mtime, path))
+        except OSError:
+            continue
+    files.sort(key=lambda item: item[0], reverse=True)
+    return [path for _mtime, path in files]
 
 
 def read_new_transcript_events(path: Any, offset: int = 0) -> tuple[list[UnifiedEvent], int]:
@@ -160,6 +170,7 @@ class ClaudeCodeAdapter:
     def __init__(self, projects_dir: Any, logger: Any = None) -> None:
         self.projects_dir = Path(projects_dir)
         self._offsets: dict[str, int] = {}
+        self._prefixes: dict[str, bytes] = {}
         # B8：跨轮次记住每个会话的 cwd。放在适配器里而不是全局——
         # 它是"这一批观测源"的状态，跟 offset 一样重启即失效。
         self._cwd = CwdCache()
@@ -177,6 +188,14 @@ class ClaudeCodeAdapter:
 
     def available(self) -> bool:
         return self.projects_dir.is_dir()
+
+    @staticmethod
+    def _prefix(path: Path, length: int) -> bytes:
+        try:
+            with path.open("rb") as handle:
+                return handle.read(length)
+        except OSError:
+            return b""
 
     def poll(self, max_files: int = 20) -> list[UnifiedEvent]:
         """扫一遍所有转录文件，返回新增事件（按文件从新到旧，最多 max_files 个）。"""
@@ -197,12 +216,22 @@ class ClaudeCodeAdapter:
                     #    从 0 开始读，否则它开头的事件全丢
                     #    （老实现不区分，一律跳到末尾——新会话的首次删除就这么没了）。
                     if key in self._seen_at_startup:
-                        self._offsets[key] = path.stat().st_size
+                        size = path.stat().st_size
+                        self._offsets[key] = size
+                        self._prefixes[key] = self._prefix(path, min(size, 256))
                         self._initialized.add(key)
                         continue
                     # 运行期新文件：offset 保持 0，落到下面的读取里
+                if offset and key in self._prefixes:
+                    current_prefix = self._prefix(path, min(offset, 256))
+                    if current_prefix != self._prefixes[key]:
+                        # 等长或更长的原地轮转：size 没有缩小，只能比文件头。
+                        offset = 0
+                        self._initialized.discard(key)
                 new_events, new_offset = read_new_transcript_events(path, offset)
                 self._offsets[key] = new_offset
+                if new_offset:
+                    self._prefixes[key] = self._prefix(path, min(new_offset, 256))
                 events.extend(new_events)
             except OSError as exc:
                 # 被删/被移走/被锁/权限不够都落到这儿。只跳过这一个，

@@ -369,6 +369,14 @@ def test_the_gate_counts_raw_newlines_in_the_prompt_budget() -> None:
     assert "超过自动审查上限" in why
 
 
+def test_the_gate_rejects_unclosed_quotes_before_calling_the_model() -> None:
+    eligible, why = auto_review_gate(
+        severity="warn", rule="delete", risk_tier="normal", enabled=True,
+        authorized_scopes=(AUTH_SCOPE_REVIEW,), command='echo "x')
+    assert eligible is False
+    assert "解析不确定" in why
+
+
 # ── 5. 客户端：任何失败都不放行 ─────────────────────────────────────────
 
 def test_the_reviewer_is_off_unless_fully_configured() -> None:
@@ -672,6 +680,21 @@ def test_a_medium_verdict_still_needs_a_human_click(tmp_path: Path) -> None:
         # 只有 grant 写的那条授权行，**没有决定行**
         assert [row for row in gateway.audit_rows()
                 if row["kind"] == "decision"] == []
+    finally:
+        gateway.stop()
+
+
+def test_an_unclosed_quote_never_reaches_the_reviewer(tmp_path: Path) -> None:
+    from plugin.plugins.agent_deskmate.auto_review import Review
+
+    reviewer = _FakeReviewer(Review(OUTCOME_AUTO_ALLOW, risk=RISK_LOW,
+                                    decision=DECISION_ALLOW, reason="ok"))
+    gateway = _gateway(reviewer, tmp_path)
+    try:
+        pending = _record('echo "x')
+        assert gateway._maybe_auto_allow(pending) is False  # noqa: SLF001
+        assert reviewer.calls == []
+        assert pending.decision is None
     finally:
         gateway.stop()
 

@@ -1,0 +1,57 @@
+{"command":"echo \"mv a b\"","is_delete":false,"discard":false,"l2_allowed":true,"uncertain":false}
+{"command":"git commit -m 'git restore .'","is_delete":false,"discard":false,"l2_allowed":false,"uncertain":false}
+{"command":"rg foo .","is_delete":false,"discard":false,"l2_allowed":true,"uncertain":false}
+{"command":"rg --pre-glob '*.py' x .","is_delete":false,"discard":false,"l2_allowed":true,"uncertain":false}
+{"command":"git config --list","is_delete":false,"discard":false,"l2_allowed":true,"uncertain":false}
+{"command":"uv pip list","is_delete":false,"discard":false,"l2_allowed":true,"uncertain":false}
+{"command":"date","is_delete":false,"discard":false,"l2_allowed":true,"uncertain":false}
+{"command":"hostname","is_delete":false,"discard":false,"l2_allowed":true,"uncertain":false}
+{"command":"rg --pre=whoami.exe x .","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"rg --pre whoami.exe --pre-glob '*.py' x .","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"rg --hostname-bin=whoami.exe x .","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"date -s 2000-01-01","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"hostname evil","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"PATH=/tmp/evil ls","is_delete":false,"discard":false,"l2_allowed":false,"uncertain":true}
+{"command":"LD_PRELOAD=/tmp/evil.so ls","is_delete":false,"discard":false,"l2_allowed":false,"uncertain":true}
+{"command":"less -o out f","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"less -oout f","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"git clean --dry-run","is_delete":true,"discard":false,"l2_allowed":false,"uncertain":false}
+{"command":"mv a b","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"truncate -s 0 x","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"dd if=/dev/zero of=./x","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"git restore .","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"git checkout -- .","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"git stash drop","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"git branch -D feature","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"git -C repo reset --hard","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"git -c core.editor=true reset --hard","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"git reset \\\n--hard","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"rm -rf \\\nbuild/","is_delete":true,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"echo \"x","uncertain":true,"l2_allowed":false}
+{"command":"git status 'x","uncertain":true,"l2_allowed":false}
+{"command":"echo \"$(echo x","uncertain":true,"l2_allowed":false}
+{"command":"echo `rm -rf ~","uncertain":true,"l2_allowed":false}
+{"command":"cat <<EOF\nx","uncertain":true,"l2_allowed":false}
+{"command":"cmd=rm; $cmd -rf ~","uncertain":true,"l2_allowed":false}
+{"command":"eval \"$X\"","uncertain":true,"l2_allowed":false}
+{"command":"echo $'x\nrm -rf ~\necho '","uncertain":true,"l2_allowed":false}
+{"command":"echo \"<<printf\"\nrm -rf ~\nprintf","is_delete":true,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"echo \"<<printf\"\ntruncate -s 0 important.txt\nprintf","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"echo bash \"harmless\nrm -rf ~\"","is_delete":false,"discard":false,"l2_allowed":true,"uncertain":false}
+{"command":"cat <<A <<'B'\nx\nA\n$(rm -rf ~)\nB","is_delete":false,"discard":false,"l2_allowed":false,"uncertain":false}
+{"command":"sudo -s 'ls; rm -rf ~'","is_delete":true,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"su -c 'ls; rm -rf ~'","is_delete":true,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"runuser -c 'ls; rm -rf ~'","is_delete":true,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"watch 'ls; rm -rf ~'","is_delete":true,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"git -c diff.external=/tmp/pwn diff","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"git -c core.fsmonitor=/tmp/pwn status","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"pip list --log out.log","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"cmd /c move a b","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"powershell Set-Content x evil","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"date -s2000-01-01","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"hostname -I","is_delete":false,"discard":false,"l2_allowed":true,"uncertain":false}
+{"command":"mv --help","is_delete":false,"discard":false,"l2_allowed":false,"uncertain":false}
+{"command":"truncate --help","is_delete":false,"discard":false,"l2_allowed":false,"uncertain":false}
+{"command":"Move-Item -WhatIf a b","is_delete":false,"discard":false,"l2_allowed":false,"uncertain":false}
+{"command":"r\\m -rf .git","is_delete":true,"discard":true,"l2_allowed":false,"uncertain":true}
+{"command":"base64 -d | sh","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
