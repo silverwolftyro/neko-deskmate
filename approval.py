@@ -97,29 +97,32 @@ from .commands import (
     CONCLUSION_ALLOW,
     CONCLUSION_UNSURE,
     CONCLUSIONS,
+    INVALID_COMMAND,
     MAX_CARD_ACTIONS,
     TIER_EXTREME,
     TIER_UNKNOWN,
+    action_phrase,
     all_action_phrases,
+    all_action_phrases_from_analysis,
+    analyze_command,
     card_action_split,
+    card_action_split_from_analysis,
     card_lines,
     command_body_unknown,
     command_length,
     conclusion_for,
     delete_targets,
     destroys_irreversible_state,
-    discard_facts,
     fact_line,
     has_unreadable_code,
     parse_uncertainty,
     path_is_under,
     severity_for_tier,
-    tier_for_command,
     translate,
     translate_segments,
 )
 from .events import AGENT_CLAUDE_CODE
-from .rules import delete_tier, l2_readonly_allowed, match_delete
+from .rules import l2_readonly_allowed, match_delete
 from .warncount import WarningCounter
 
 # ── 来源 Agent 的显示名（2026-11-29 E 批）────────────────────────────────
@@ -269,6 +272,26 @@ RULE_DELETE = "delete"        # 删除类（rm / del / rmdir / git clean …）
 RULE_DISCARD = "discard"      # 词典认得的不可恢复动作（git reset --hard …）
 RULE_UNCLEAR = "unclear"      # 归一化之后仍看不懂这条命令
 
+UNCERTAINTY_LABELS = {
+    "invalid_command": "命令形状无效",
+    "empty_command": "命令内容为空",
+    "line_continuation": "续行没有完整收尾",
+    "unclosed_quote": "引号没有闭合",
+    "ansi_c_quote": "包含 ANSI-C 引号",
+    "unclosed_substitution": "命令替换没有闭合",
+    "unclosed_heredoc": "heredoc 没有闭合",
+    "dangerous_assignment": "前导环境赋值会改变命令行为",
+    "escaped_command": "命令名被转义拼接",
+    "dynamic_command": "命令名由变量动态生成",
+    "dynamic_eval": "包含动态 eval",
+}
+
+
+def uncertainty_text(reasons: tuple[str, ...] | list[str]) -> str:
+    labels = [UNCERTAINTY_LABELS.get(str(reason), "解析不完整")
+              for reason in reasons]
+    return "；".join(dict.fromkeys(labels))
+
 
 def _command_of(tool_input: Any) -> str:
     """从 tool_input 里取命令原文。只认 ``command`` 一个键——不猜。
@@ -301,62 +324,51 @@ def _class_for_tier(tier: str) -> str:
             else DEFAULT_ACTION_CLASS)
 
 
-def _classify(command: str, working_directory: str | None
-              ) -> tuple[str, str, str, str]:
-    """一条 Bash 命令的完整判定。返回 ``(severity, rule, action_class, tier)``。
+@dataclass(frozen=True)
+class Classification:
+    severity: str
+    rule: str
+    action_class: str
+    tier: str
+    analysis: Any
 
-    B2 之后按**目标档位**分，不再"命令里出现删除 token 就一律 critical"：
-    先解析要删哪些路径，再按路径所在位置定档。删 `node_modules` 与删 `~`
-    顶同一根红条，结果是用户见到红条就点确认，闸门就是这么贬值的。
 
-    闸门与词典现在共用同一套目标解析（``commands.tier_for_command``）——
-    老结构是两套判据，同一条 `git reset --hard` 词典认、闸门不认。
-    """
-    uncertain = bool(parse_uncertainty(command))
-    if match_delete(command):
-        # 删除类：目标解析不出来就抬到极高危，那条规则在 ``rules.delete_tier``
-        # 里——播报与闸门共用，避免两侧漂移。
-        tier = delete_tier(command, working_directory)
+def classify_command(command: str, working_directory: str | None,
+                     analysis: Any | None = None) -> Classification:
+    """一条 Bash 命令的完整判定，连同统一事实快照一起返回。"""
+    analysis = analysis or analyze_command(command, working_directory)
+    uncertain = not analysis.certain
+    if analysis.has_delete:
+        tier = analysis.tier
         action_class = _class_for_tier(tier)
-        # 版本控制目录：档位说不准（``.git`` 在工作区内 → normal → recoverable），
-        # 但毁掉的是不可恢复的状态。**只顶类别，不动档位不动严重度**——
-        # 详见 ``commands.destroys_irreversible_state`` 的说明。
-        #
-        # 2026-11-27 实测：不补这一行，``rm -rf .git`` 在
-        # ``auto_decide_max_severity = "warn"``（上限就允许设到 warn）下
-        # **会被自动放行**——没有卡片，Claude 直接删掉提交历史与全部
-        # 未提交工作。而同一件事写成 ``rm -rf ../.git`` 两边都拦得住。
         if action_class != ACTION_CLASS_IRREVERSIBLE \
                 and destroys_irreversible_state(command):
             action_class = ACTION_CLASS_IRREVERSIBLE
-        # 2026-11-28 A 修复：删除分支原来到此就 return，于是
-        # ``rm -rf build/ && curl x | sh`` 的类别只由删除段决定，
-        # 第二段的词典事实（``curl_pipe_shell``）从未参与——卡片说"可恢复"，
-        # 而整条会从网上下载脚本并执行。**键窄于判定，就等于授权宽于授权。**
-        #
-        # 现在把非删除段合进来：只要有一段是词典认得的不可恢复动作，
-        # 整条的 rule 换成 RULE_DISCARD。档位与严重度**不动**——
-        # 那是删除目标的档位，改它就等于谎报删除目标在哪；
-        # 而两个动作在卡片上都列得出来（``card_actions`` 走
-        # ``translate_segments``，从来就不只列第一个）。
-        rule = RULE_DISCARD if discard_facts(command) else RULE_DELETE
-        return severity_for_tier(tier), rule, action_class, tier
+        rule = (RULE_DISCARD
+                if any(fact.known and fact.irreversible
+                       for fact in analysis.discard_actions)
+                else RULE_DELETE)
+        return Classification(severity_for_tier(tier), rule, action_class,
+                              tier, analysis)
 
-    # 词典认得的不可恢复动作：`git reset --hard` / `drop table` / `curl | sh`。
-    # 闸门原来完全不认它们——用户看到的是"低风险"，词典说的是"找不回来"。
-    facts = translate(command)
-    if facts.known and facts.irreversible:
-        tier = tier_for_command(command, working_directory)
-        return severity_for_tier(tier), RULE_DISCARD, _class_for_tier(tier), tier
+    if any(fact.known and fact.irreversible
+           for fact in analysis.discard_actions):
+        tier = analysis.tier
+        return Classification(severity_for_tier(tier), RULE_DISCARD,
+                              _class_for_tier(tier), tier, analysis)
 
-    # B1 兜底：归一化之后仍看不懂这条命令 → 至少 warn，绝不进低风险。
-    # 2026-11-28 F 条加了第二类"读不懂"：**内联代码里的破坏性调用**
-    # （``python -c "shutil.rmtree('build')"``）。shell 看得懂，
-    # 那门语言看不懂，而删除就发生在后者里。老结果是 notice——
-    # 和不删东西一个档。
     if uncertain or command_body_unknown(command) or has_unreadable_code(command):
-        return SEVERITY_WARN, RULE_UNCLEAR, DEFAULT_ACTION_CLASS, TIER_UNKNOWN
-    return DEFAULT_RISK_SEVERITY, "", DEFAULT_ACTION_CLASS, TIER_UNKNOWN
+        return Classification(SEVERITY_WARN, RULE_UNCLEAR,
+                              DEFAULT_ACTION_CLASS, TIER_UNKNOWN, analysis)
+    return Classification(DEFAULT_RISK_SEVERITY, "", DEFAULT_ACTION_CLASS,
+                          TIER_UNKNOWN, analysis)
+
+
+def _classify(command: str, working_directory: str | None
+              ) -> tuple[str, str, str, str]:
+    """兼容旧调用方：返回 ``(severity, rule, action_class, tier)``。"""
+    result = classify_command(command, working_directory)
+    return result.severity, result.rule, result.action_class, result.tier
 
 
 def assess_risk(tool_name: str, tool_input: Any,
@@ -557,6 +569,7 @@ def auto_decide_gate(*, severity: str, ai_judgement: bool,
 def auto_review_gate(*, severity: str, rule: str, risk_tier: str,
                      enabled: bool, authorized_scopes: tuple[str, ...] = (),
                      command: str = "", action_class: str = DEFAULT_ACTION_CLASS,
+                     uncertainty_reasons: tuple[str, ...] = (),
                      ) -> tuple[bool, str]:
     """B9：值得**去问模型一次**的本地门槛。过了才发起审查。
 
@@ -589,7 +602,7 @@ def auto_review_gate(*, severity: str, rule: str, risk_tier: str,
         return False, "自动审查档未开启"
     if AUTH_SCOPE_REVIEW not in authorized_scopes:
         return False, "未确认 auto_review 授权（见 approval_authorize）"
-    if command and parse_uncertainty(command):
+    if uncertainty_reasons or (command and parse_uncertainty(command)):
         return False, "命令解析不确定，不送自动审查"
     if action_class in IRREVERSIBLE_CLASSES:
         return False, "不可恢复动作不进自动审查"
@@ -722,7 +735,7 @@ ADVICE_CONFLICT_NOTE = "模型建议与风险档冲突，已按无法判断呈�
 
 
 def safe_conclusion(suggestion: str, *, risk: str,
-                    action_class: str) -> tuple[str, str]:
+                    action_class: str, rule: str = "") -> tuple[str, str]:
     """把模型的建议收拢到安全区间。返回 ``(结论, 冲突说明)``。
 
     **critical / 不可恢复的请求永不显示「建议允许」**（规格 §2 硬规则 3）：
@@ -738,6 +751,7 @@ def safe_conclusion(suggestion: str, *, risk: str,
     """
     conclusion = conclusion_for(suggestion)
     high_risk = (action_class in IRREVERSIBLE_CLASSES
+                 or rule == RULE_DISCARD
                  or SEVERITY_ORDER.get(risk, 0) >= SEVERITY_ORDER["critical"])
     if high_risk and conclusion == CONCLUSION_ALLOW:
         return CONCLUSION_UNSURE, ADVICE_CONFLICT_NOTE
@@ -833,6 +847,16 @@ class PendingApproval:
         self.explain_card_id: str | None = None
         # 按需模型复核只跑一次；失败也缓存，避免用户连点重复烧 key。
         self.explain_review: dict[str, str] | None = None
+        # 统一命令事实快照；分类、卡片、Hub 与解释复核共用，不重复解析。
+        self.analysis: Any | None = None
+
+    @property
+    def uncertain(self) -> bool:
+        return self.analysis is not None and not self.analysis.certain
+
+    @property
+    def uncertainty_reasons(self) -> tuple[str, ...]:
+        return tuple(getattr(self.analysis, "reasons", ()) or ())
 
     @property
     def key(self) -> tuple[str, str]:
@@ -873,6 +897,8 @@ class PendingApproval:
                 or self.decision == APPROVE_DENY),
             "tool_name": self.request.tool_name,
             "tool_summary": self.request.tool_summary,
+            "actions": ([action_phrase(fact) for fact in self.analysis.actions
+                         if fact.known] if self.analysis is not None else []),
             # **完整命令**的字数，不是摘要的字数（2026-11-28 B 条）。
             # HUD 那个一键放行面只显示前 ``COMMAND_DISPLAY_MAX`` 字，
             # 不告诉用户"你没看全"就是请他在信息不全的情况下点"允许"。
@@ -885,6 +911,8 @@ class PendingApproval:
             "risk": self.severity,
             "rule": self.rule,
             "action_class": self.action_class,
+            "uncertain": self.uncertain,
+            "uncertainty_reasons": list(self.uncertainty_reasons),
             "decision": self.decision,
             "decided_by": self.decided_by,
             "auto": self.auto,
@@ -896,7 +924,7 @@ def _clip(text: str, limit: int = 120) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-_INVALID_COMMAND = "$NEKO_INVALID_COMMAND"
+_INVALID_COMMAND = INVALID_COMMAND
 
 
 def _command_text(value: Any) -> str:
@@ -1520,11 +1548,14 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
                     advice_state: str = ADVICE_STATE_FALLBACK,
                     risk: str = DEFAULT_RISK_SEVERITY,
                     action_class: str = DEFAULT_ACTION_CLASS,
+                    rule: str = "",
                     command: str = "",
                     upstream: Any = (), warning: WarningPolicy | None = None,
                     logger: Any = None,
                     agent: str = "",
-                    timeout_seconds: int | None = None) -> str:
+                    timeout_seconds: int | None = None,
+                    uncertainty_reasons: tuple[str, ...] = (),
+                    analysis: Any | None = None) -> str:
     """审批卡片的 HTML。纯函数——卡片文案是验收项，必须能单测。
 
     **只放决策需要的东西**（2026-11-22 真机反馈：原来半屏是免责声明与
@@ -1606,6 +1637,7 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     # 不是规则名（C3）——规则名会随规则库变，警示不能跟着漏。
     # ``WarningPolicy`` 只决定它长成红字还是徽标，**不决定放不放行**。
     high_risk = (action_class in IRREVERSIBLE_CLASSES
+                 or rule == RULE_DISCARD
                  or SEVERITY_ORDER.get(risk, 0) >= SEVERITY_ORDER["critical"])
     warn_kind = (warning or WarningPolicy()).kind() if high_risk else "none"
     if warn_kind == "banner":
@@ -1626,6 +1658,12 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
                      f"{_escape(WARNING_BADGE)}</span></div>")
     else:
         warn_html = ""
+    uncertainty_html = ""
+    if uncertainty_reasons:
+        uncertainty_html = (
+            f'<div class="also" style="{flat_style};{whole_style}">'
+            f"命令解析不确定：{_escape(uncertainty_text(uncertainty_reasons))}；"
+            "动作清单可能不完整。</div>")
 
     # 主卡正文（B7 重排）：**空字段不占位，无价值不显示**。
     #
@@ -1670,8 +1708,10 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
 
     # 认得的动作逐条列 + 认不出的报数量（commands.card_action_split）。
     # 主卡不摊原始命令，只给一句「共 N 个动作：…」；每个动作仍然被说到。
-    known_actions, unknown_count = card_action_split(
-        command or tool_summary, working_directory=working_directory)
+    known_actions, unknown_count = (
+        card_action_split_from_analysis(analysis) if analysis is not None
+        else card_action_split(command or tool_summary,
+                               working_directory=working_directory))
     all_known_actions = known_actions[:]
     # 2026-11-24 真机验收 §5.1：第一行必须是**能扫读的事实摘要**，
     # 不是「建议拒绝 / 属于高风险」。用户要决策的是「这个文件删了要不要紧」。
@@ -1759,6 +1799,7 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     # 顺序：高风险横幅 → 事实简述 → 目录 → 允许/拒绝 → 多动作摘要。
     # 高风险永远置顶且不折叠；解释与完整命令不进主卡。
     body_lines = ([warn_html] if warn_html else []) + \
+        ([uncertainty_html] if uncertainty_html else []) + \
         [line for line in (fact_html, cwd_html, outcome_html) if line] + \
         auxiliary + ([action_html] if action_html else [])
 
@@ -1983,7 +2024,9 @@ def explain_request(*, tool_name: str, tool_summary: str,
                     subject: str = "", upstream: Any = (),
                     conclusion: str = "",
                     advice_state: str = ADVICE_STATE_FALLBACK,
-                    agent: str = AGENT_CLAUDE_CODE) -> dict[str, str]:
+                    agent: str = AGENT_CLAUDE_CODE,
+                    uncertainty_reasons: tuple[str, ...] = (),
+                    analysis: Any | None = None) -> dict[str, str]:
     """「这是什么」按钮的落点：解释，只说事实，不猜意图。
 
     主卡的正文只有四行（规格 P3），所以**会话 id、工作目录、超时说明、
@@ -2071,10 +2114,14 @@ def explain_request(*, tool_name: str, tool_summary: str,
     # 限定语从 verdict 的括号里取（``fact_line`` 已经算好并印在那儿），
     # **不重新算一遍**——再调一次 ``_compact_qualifiers`` 就是两套判据。
     qualifiers = _verdict_qualifiers(verdict)
+    if analysis is not None:
+        primary = next((fact for fact in analysis.actions if fact.known),
+                       analysis.actions[0] if analysis.actions else None)
+    else:
+        primary = translate(command) if command else None
     lines = plain_lines(
-        command=command, action=(translate(command).action if command else ""),
-        target=(translate(command).targets[0]
-                if command and translate(command).targets else ""),
+        command=command, action=(primary.action if primary else ""),
+        target=(primary.targets[0] if primary and primary.targets else ""),
         qualifiers=qualifiers,
         file_fact=file_facts(command) if command else "",
     )
@@ -2087,6 +2134,11 @@ def explain_request(*, tool_name: str, tool_summary: str,
     lifted = [q for q in qualifiers if q not in reassuring]
     explanation["why"] = "；".join(lifted)
     explanation["also"] = "；".join(reassuring)
+    if uncertainty_reasons:
+        explanation["uncertainty_note"] = (
+            f"命令解析不确定：{uncertainty_text(uncertainty_reasons)}；"
+            "以下动作清单可能不完整，模型建议只作参考。"
+        )
     # **最要紧的事实放第一行**（Opus 5.5 第 1 条）。这次就是
     # 「这个目录现在不存在，真跑也删不掉东西」——它比"要删什么"更该先被看到。
     explanation["bottom_line"] = _bottom_line(
@@ -2115,7 +2167,9 @@ def explain_request(*, tool_name: str, tool_summary: str,
     # **剩下的在这里一条不少地列全**。主卡装不下不等于可以不知道——
     # 那是"没被描述的动作被默认批准"的另一种形式。
     if command.strip():
-        everything = all_action_phrases(command, working_directory)
+        everything = (all_action_phrases_from_analysis(analysis)
+                      if analysis is not None
+                      else all_action_phrases(command, working_directory))
         if len(everything) > MAX_CARD_ACTIONS:
             explanation["all_actions"] = "；".join(
                 text.lstrip("⚠️ ") for text in everything)
@@ -2215,6 +2269,7 @@ def build_explain_html(explanation: dict[str, str]) -> str:
         ("review_origin", "怎么来的"),
         ("review_retention", "还要保留吗"),
         ("prompt_alignment", "与初始任务"),
+        ("uncertainty_note", "解析完整性"),
     ):
         value = explanation.get(key)
         if value:
@@ -2427,6 +2482,9 @@ class AuditRecord(BaseModel):
     # B9：自动审查档给出的风险档。**只有自动放行时才非空**——
     # 它是"凭什么放行"的一部分，与 decision/model/reason 并列。
     review_risk: str = Field(default="", description="自动审查档判出的风险档；空 = 未走该档")
+    uncertain: bool = Field(default=False, description="命令是否存在解析不确定性")
+    uncertainty_reasons: tuple[str, ...] = Field(
+        default=(), description="解析不确定性原因码")
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -2452,10 +2510,14 @@ class AuditRecord(BaseModel):
             "advice_note": self.advice_note or "-",
             # B9：自动审查档的风险档。空 = 没走那条路（用 "-" 与其他空值一致）。
             "review_risk": self.review_risk or "-",
+            "uncertain": self.uncertain,
+            "uncertainty_reasons": list(self.uncertainty_reasons),
         }
 
     def as_text(self) -> str:
         note = f" | {self.advice_note}" if self.advice_note else ""
+        uncertainty = (f" | uncertain={','.join(self.uncertainty_reasons)}"
+                       if self.uncertainty_reasons else "")
         return (f"{_iso(self.ts)} | {self.kind} | {self.decision or '无决定'} | "
                 f"by={self.decided_by} | rule={self.rule or '-'} | "
                 f"class={self.action_class or '-'} | "
@@ -2463,7 +2525,7 @@ class AuditRecord(BaseModel):
                 f"agent={self.agent or AGENT_CLAUDE_CODE} | "
                 f"req={self.request_id or '-'} | "
                 f"session={self.session_id or '无'} | {self.tool_summary}"
-                f" | {self.reason}{note}")
+                f" | {self.reason}{note}{uncertainty}")
 
 
 def audit_row_for_disk(entry: AuditRecord) -> dict[str, Any]:
@@ -2708,14 +2770,15 @@ class ApprovalGateway:
         """
         request = build_request(payload)
         record = PendingApproval(request)
-        tool_input = (payload or {}).get("tool_input") if isinstance(payload, dict) else None
-        # 判定跑一遍、取两个视图：severity/rule/action_class 进门控与审计，
-        # risk_tier 进警示计数（B2：红字按目标档位计，极高危永不递减）。
-        # 两份视图出自同一个 ``_classify``，不会打架。
-        record.severity, record.rule, record.action_class = assess_risk(
-            request.tool_name, tool_input, request.working_directory)
-        record.risk_tier = assess_tier(
-            request.tool_name, tool_input, request.working_directory)
+        # 判定只跑一次，分类与统一事实快照一起保存；非命令工具保持默认低风险。
+        if request.full_command:
+            classified = classify_command(
+                request.full_command, request.working_directory)
+            record.severity = classified.severity
+            record.rule = classified.rule
+            record.action_class = classified.action_class
+            record.risk_tier = classified.tier
+            record.analysis = classified.analysis
         with self._lock:
             self._records[record.key] = record
             self._prune_locked()
@@ -2925,6 +2988,7 @@ class ApprovalGateway:
                 authorized_scopes=scopes,
                 # 命令原文进长度否决（2026-11-28，深审 E 条）。
                 command=_command_of_record(record),
+                uncertainty_reasons=record.uncertainty_reasons,
             )
             if allowed:
                 return self._auto_allow_by_review(record, review_why)
@@ -3159,6 +3223,8 @@ class ApprovalGateway:
             advice_note=str(getattr(record, "advice", {}).get("conflict", "") or ""),
             # B9：自动审查档的风险档。"凭什么放行"的一部分。
             review_risk=str(getattr(record, "review_risk", "") or ""),
+            uncertain=record.uncertain,
+            uncertainty_reasons=record.uncertainty_reasons,
         )
         self._audit.append(entry)
         if len(self._audit) > AUDIT_MEMORY_LIMIT:

@@ -175,6 +175,7 @@ class ApprovalRow:
     #: **不给人看原始值**——那几个词在 ``BANNED_INTERNAL`` 里；徽标走
     #: ``broadcast.SEVERITY_LABEL`` 那套人话。
     risk: str = ""
+    rule: str = ""
     #: **完整命令**的字数，不是摘要的字数。用户拿它判断"我看全了没有"。
     command_length: int = 0
     #: 这条已经等了多久。**不是会话的"最近动静"**——会话可能刚跑完一步，
@@ -183,6 +184,9 @@ class ApprovalRow:
     #: L0 判定的动作类别（``recoverable`` / ``irreversible``）。
     #: 与严重度独立：可恢复不等于低风险，横幅必须同时看这一维。
     action_class: str = ""
+    uncertain: bool = False
+    uncertainty_reasons: tuple[str, ...] = ()
+    actions: tuple[str, ...] = ()
 
     @property
     def buttons(self) -> dict[str, dict[str, object]]:
@@ -243,8 +247,9 @@ class SessionCard:
         # 漏在签名外，于是「等了 N 分钟」是冻结的：分钟数改了签名不变，
         # 早退那条先 return，update 永远走不到。
         return (self.agent, self.session, self.status,
-                tuple((a.request_id, a.risk, a.action_class, a.command_length,
-                       a.working_directory)
+                tuple((a.request_id, a.risk, a.rule, a.action_class,
+                       a.command_length, a.uncertain, a.uncertainty_reasons,
+                       a.actions, a.working_directory)
                       for a in self.approvals),
                 _age_bucket(self.elapsed),
                 tuple(_age_bucket(a.wait_age) for a in self.approvals),
@@ -314,7 +319,11 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
             text=_clip(str(row.get("tool_summary") or "")),
             working_directory=str(row.get("working_directory") or ""),
             risk=str(row.get("risk") or ""),
+            rule=str(row.get("rule") or ""),
             action_class=str(row.get("action_class") or ""),
+            uncertain=bool(row.get("uncertain")),
+            uncertainty_reasons=tuple(row.get("uncertainty_reasons") or ()),
+            actions=tuple(row.get("actions") or ()),
             command_length=int(row.get("command_length") or 0),
             wait_age=max(0.0, now - created) if created else 0.0,
         ))
@@ -371,6 +380,7 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
         if not card.approvals:
             return (1, 99)
         irreversible = any(row.action_class in IRREVERSIBLE_CLASSES
+                           or row.rule == "discard"
                            for row in card.approvals)
         return (0 if irreversible else 1,
                 min(risk_rank.get(row.risk, 98) for row in card.approvals))
@@ -535,6 +545,7 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
         risk_badge = (
             '<span class="badge risk">高风险</span>'
             if any(row.action_class in IRREVERSIBLE_CLASSES
+                   or row.rule == "discard"
                    for row in card.approvals) else ""
         )
         detail = card.doing or card.summary
@@ -559,6 +570,7 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
     asks = "".join(_ask_html(row) for row in card.approvals)
     high_risk = any(
         row.risk in ("critical", "high")
+        or row.rule == "discard"
         or row.action_class in IRREVERSIBLE_CLASSES
         for row in card.approvals
     )
@@ -573,8 +585,11 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
 
 
 def _ask_html(row: ApprovalRow) -> str:
-    line = html.escape(row.text or "未知工具")
+    line = html.escape("；".join(row.actions[:2]) if row.actions
+                       else row.text or "未知工具")
     badge = _risk_badge(row)
+    if row.uncertain:
+        badge += '<span class="badge risk">解析不确定</span>'
     where = _cwd_html(row.working_directory)
     # 宽授权按钮从 hub 撤掉：这里只给当前这一次的允许/拒绝与解释；
     # 「始终允许 / 这件事里都允许」仍只能去聊天审批卡。

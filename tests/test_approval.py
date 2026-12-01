@@ -93,6 +93,8 @@ from plugin.plugins.agent_deskmate.commands import (
     CONCLUSION_ALLOW,
     CONCLUSION_DENY,
     CONCLUSION_UNSURE,
+    INVALID_COMMAND,
+    parse_uncertainty,
 )
 
 PAYLOAD = {
@@ -346,7 +348,8 @@ def test_an_argv_command_is_classified_like_a_string_command() -> None:
     # 没有 command 键 → 空串（不猜）；非法 argv 形状 → 不确定哨兵
     assert _command_of({"file_path": "x"}) == ""
     assert _command_of({"command": ["ok", ["嵌套", "数组"]]}) == \
-        "$NEKO_INVALID_COMMAND"
+        INVALID_COMMAND
+    assert "invalid_command" in parse_uncertainty(INVALID_COMMAND)
     assert _command_of(None) == ""
 
 
@@ -931,6 +934,13 @@ def test_safe_conclusion_only_caps_allow(risk: str, action_class: str,
         assert conflict, "压掉了一次 allow，却没说为什么"
     else:
         assert conflict == ""
+
+
+def test_safe_conclusion_caps_allow_for_discard_rule() -> None:
+    conclusion, conflict = safe_conclusion(
+        "allow", risk="warn", action_class="recoverable", rule="discard")
+    assert conclusion == CONCLUSION_UNSURE
+    assert conflict
 
 
 def test_safe_conclusion_never_invents_a_value() -> None:

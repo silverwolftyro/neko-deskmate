@@ -122,6 +122,22 @@ class CommandFacts:
 
 
 @dataclass(frozen=True)
+class CommandAnalysis:
+    """一条命令的统一事实快照：分类、卡片、Hub 与模型复核共用。"""
+
+    actions: tuple[CommandFacts, ...] = ()
+    discard_actions: tuple[CommandFacts, ...] = ()
+    delete_segments: tuple[str, ...] = ()
+    tier: str = TIER_UNKNOWN
+    certain: bool = True
+    reasons: tuple[str, ...] = ()
+
+    @property
+    def has_delete(self) -> bool:
+        return bool(self.delete_segments)
+
+
+@dataclass(frozen=True)
 class _Rule:
     name: str
     pattern: re.Pattern[str]
@@ -349,6 +365,8 @@ def _windows_delete_facts(command: str) -> CommandFacts | None:
         name = basename(tokens[0]).lower()
         if name not in DELETE_TOKENS:
             continue
+        if any(_is_whatif(token) for token in tokens[1:]):
+            continue
         recursive = any(token.lower() in ("-recurse", "/s")
                         for token in tokens[1:])
         raw_targets = tuple(
@@ -412,13 +430,23 @@ _PRINT_ONLY_RE = re.compile(r"^\s*(?:echo|printf|write-output|write-host)\b",
                             re.IGNORECASE)
 
 
+_GIT_GLOBAL_VALUE_OPTIONS = frozenset({
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path",
+    "--config-env", "--super-prefix",
+})
+
+
 def _git_args(body: list[str]) -> list[str]:
     """剥掉 git 的全局选项，返回子命令及其参数。"""
     index = 1
     while index < len(body):
         token = body[index]
-        if token in {"-C", "-c"}:
+        if token in _GIT_GLOBAL_VALUE_OPTIONS:
             index += 2
+            continue
+        if any(token.startswith(option + "=")
+               for option in _GIT_GLOBAL_VALUE_OPTIONS if option.startswith("--")):
+            index += 1
             continue
         if token.startswith("-"):
             index += 1
@@ -432,12 +460,43 @@ def _dangerous_git_config(body: list[str]) -> bool:
     dangerous = ("core.fsmonitor", "core.pager", "pager.", "diff.external",
                  "core.sshcommand", "credential.helper", "alias.")
     for index, token in enumerate(body[1:], 1):
+        if token == "--config-env" and index + 1 < len(body):
+            key = body[index + 1].split("=", 1)[0].lower()
+            if key in dangerous or key.startswith("alias."):
+                return True
+        if token.startswith("--config-env="):
+            key = token.split("=", 2)[1].split("=", 1)[0].lower()
+            if key in dangerous or key.startswith("alias."):
+                return True
         if token != "-c" or index + 1 >= len(body):
             continue
         key = body[index + 1].split("=", 1)[0].lower()
         if key in dangerous or key.startswith("alias."):
             return True
     return False
+
+
+HELP_FLAGS = frozenset({"--help", "-h", "/?", "-?", "-whatif"})
+
+
+def _is_whatif(token: str) -> bool:
+    text = str(token or "").lower()
+    return text == "-whatif" or text.startswith("-whatif:") \
+        or text.startswith("-whatif=")
+
+
+def is_help_only(rest: list[str]) -> bool:
+    """只有命令名之后全是开关且含帮助开关，才算纯帮助。
+
+    这是刻意的跨平台保守策略：``rm -rf ~ --help`` 在部分 GNU 工具上会
+    打印帮助，但 Windows/其他 shell 的同形参数语义并不保证一致；审计与
+    闸门不为这种写法赌一次"不会执行"。``--`` 之后的操作数同样不豁免。
+    """
+    if "--" in rest:
+        return False
+    if not rest or not any(token in HELP_FLAGS for token in rest):
+        return False
+    return all(token.startswith("-") or token in {"/?", "-?"} for token in rest)
 
 
 def _structured_command_facts(text: str) -> CommandFacts | None:
@@ -448,10 +507,28 @@ def _structured_command_facts(text: str) -> CommandFacts | None:
     for pairs in bodies:
         body = [norm for _raw, norm in pairs]
         raw_body = [raw for raw, _norm in pairs]
-        if any(token in {"--help", "-h", "/?", "-?", "-whatif"}
-               for token in body):
+        if is_help_only(body[1:]):
             continue
         head = basename(body[0])
+        if head in {"move-item", "remove-item", "copy-item", "rename-item",
+                    "new-item", "set-content", "add-content", "clear-content"} \
+                and any(_is_whatif(token) for token in body[1:]):
+            continue
+        if head in {"curl", "wget"} and any(
+                token in {"-o", "-O", "--output", "--output-document",
+                          "--remote-name", "--remote-name-all"}
+                or token.startswith("--output=")
+                or token.startswith("--output-document=")
+                or (head == "curl" and token.startswith("-o") and len(token) > 2)
+                or (head == "wget" and token.startswith("-o") and len(token) > 2)
+                for token in body[1:]) \
+                and not any(rule.name == "curl_pipe_shell"
+                            and rule.pattern.search(text) for rule in _RULES):
+            return CommandFacts(
+                action="下载内容并写入本地文件",
+                consequence="目标文件会被创建或覆盖",
+                targets=(), known=True, irreversible=False,
+                scope="下载目标文件")
         if head in PRINT_ONLY_COMMANDS and head not in {"rg", "less"}:
             continue
         if head == "git":
@@ -490,18 +567,37 @@ def _structured_command_facts(text: str) -> CommandFacts | None:
                     consequence="别人推上去的提交可能被抹掉",
                     targets=(), known=True, irreversible=False,
                     scope="远端仓库的历史")
+            if sub == "push" and any(
+                    token in {"--delete", "-d"}
+                    or (token.startswith(":") and not token.startswith("::"))
+                    for token in rest):
+                return CommandFacts(
+                    action="删除远端分支或引用",
+                    consequence="远端引用会消失，别人可能因此找不到分支",
+                    targets=(), known=True, irreversible=False,
+                    scope="远端仓库的分支引用")
             if sub == "restore":
                 return CommandFacts(
                     action="用仓库版本覆盖工作区文件",
                     consequence="未提交的修改会丢失，找不回来",
                     targets=(), known=True, irreversible=True,
                     scope="被恢复路径对应的本地修改")
-            if sub == "checkout" and "--" in rest:
+            if sub == "checkout" and (
+                    "--" in rest
+                    or any(token in {"-f", "--force"} for token in rest)
+                    or any(token in {".", ".."} for token in rest)):
                 return CommandFacts(
                     action="用仓库版本覆盖工作区文件",
                     consequence="未提交的修改会丢失，找不回来",
                     targets=(), known=True, irreversible=True,
                     scope="被 checkout 路径对应的本地修改")
+            if sub == "switch" and any(
+                    token in {"-f", "--force"} for token in rest):
+                return CommandFacts(
+                    action="强制切换分支并覆盖本地修改",
+                    consequence="未提交的修改可能被丢弃，找不回来",
+                    targets=(), known=True, irreversible=True,
+                    scope="当前工作区里未提交的修改")
             if sub == "stash" and rest and rest[0] in {"drop", "clear"}:
                 return CommandFacts(
                     action="删除已保存的 Git 暂存记录",
@@ -516,6 +612,34 @@ def _structured_command_facts(text: str) -> CommandFacts | None:
                     consequence="分支上未合并的提交可能失去引用，找不回来",
                     targets=(), known=True, irreversible=True,
                     scope="被删除分支及其未合并提交")
+        elif head == "cp":
+            return CommandFacts(
+                action="复制文件，目标已存在时会覆盖原内容",
+                consequence="被覆盖的旧内容可能找不回来",
+                targets=(), known=True, irreversible=True,
+                scope="复制目标文件")
+        elif head == "tee":
+            return CommandFacts(
+                action="把输入写入文件",
+                consequence="目标文件原有内容会被替换或追加",
+                targets=(), known=True, irreversible=True,
+                scope="tee 的输出文件")
+        elif head == "sed" and any(
+                token == "-i" or token.startswith("-i")
+                or token == "--in-place" or token.startswith("--in-place=")
+                for token in body[1:]):
+            return CommandFacts(
+                action="直接改写文件内容",
+                consequence="原文件没有自动备份，旧内容可能丢失",
+                targets=(), known=True, irreversible=True,
+                scope="sed 就地修改的文件")
+        elif head == "rsync" and any(
+                token.startswith("--delete") for token in body[1:]):
+            return CommandFacts(
+                action="同步目录并删除目标端多余文件",
+                consequence="目标目录里不在源目录中的文件会被删除",
+                targets=(), known=True, irreversible=True,
+                scope="rsync 目标目录")
         elif head in {"mv", "move", "move-item"}:
             return CommandFacts(
                 action="移动文件或覆盖现有目标",
@@ -592,6 +716,10 @@ def _structured_command_facts(text: str) -> CommandFacts | None:
 
 def _direct_command_facts(text: str) -> CommandFacts | None:
     """不看打印豁免，直接把一段文本翻成词典事实。"""
+    bodies = [body for body in _command_bodies(text) if body]
+    if bodies and all(is_help_only([norm for _, norm in body[1:]])
+                       for body in bodies):
+        return None
     rm = _rm_facts(text)
     if rm is not None:
         return rm
@@ -892,12 +1020,24 @@ def card_action_split(command: str, *, working_directory: str | None = None,
     return known, unknown
 
 
+def card_action_split_from_analysis(analysis: CommandAnalysis,
+                                    limit: int = MAX_CARD_ACTIONS) -> tuple[list[str], int]:
+    facts = analysis.actions
+    unknown = sum(1 for fact in facts if not fact.known)
+    known = [action_phrase(fact) for fact in facts if fact.known][:limit]
+    return known, unknown
+
+
 def all_action_phrases(command: str,
                        working_directory: str | None = None) -> list[str]:
     """**全部**动作短语，一条不省。「这是什么」用——主卡装不下的得有地方看。"""
     return [action_phrase(fact)
             for fact in translate_segments(command,
                                            working_directory=working_directory)]
+
+
+def all_action_phrases_from_analysis(analysis: CommandAnalysis) -> list[str]:
+    return [action_phrase(fact) for fact in analysis.actions]
 
 
 # ── 删除类判定（B3 从 rules.py 搬过来）────────────────────────────────────
@@ -1275,6 +1415,20 @@ _EXEC_WRAPPERS = frozenset({
     "python", "python3", "py", "node", "deno", "perl", "ruby", "php",
     "busybox", "at", "parallel",
 })
+_WRAPPER_VALUE_OPTIONS = {
+    "sudo": {"-u", "-g", "-h", "-p", "-C", "-T", "-R", "-D",
+             "--user", "--group", "--host", "--prompt", "--close-from",
+             "--command-timeout", "--chroot", "--role", "--type"},
+    "nice": {"-n", "--adjustment"},
+    "timeout": {"-s", "-k", "--signal", "--kill-after"},
+    "env": {"-u", "--unset", "-C", "--chdir"},
+    "watch": {"-n", "--interval"},
+    "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
+    "runuser": {"-u", "-g", "-G", "-s", "--user", "--group",
+                "--supp-group", "--shell"},
+    "su": {"-s", "--shell", "-c", "--command", "-g", "--group"},
+    "doas": {"-u", "-C"},
+}
 # 这些词**不执行**参数：参数是给人看的字符串。
 # 列出来是为了让兜底匹配不误伤——`echo "rm -rf 是危险操作"` 每张卡都顶红字，
 # 用户会被训练成无脑点确认，最后闸门真的失效。
@@ -1903,7 +2057,19 @@ def _command_substitutions(text: str) -> list[tuple[int, int, str]]:
     return found
 
 
-_NESTED_SUBSTITUTION_MARKER = "__neko_nested_substitution__"
+# 内部占位符用 NUL 包围：真实 shell 命令里不可能出现，用户输入也不能撞上。
+_INTERNAL_MARKER_PREFIX = "\x00neko:"
+_SUBSTITUTION_MARKER = _INTERNAL_MARKER_PREFIX + "substitution$\x00"
+_CODE_STRING_MARKER = _INTERNAL_MARKER_PREFIX + "code-string$\x00"
+_OPAQUE_CODE_MARKER = _INTERNAL_MARKER_PREFIX + "opaque-code$\x00"
+_NESTED_SUBSTITUTION_MARKER = _INTERNAL_MARKER_PREFIX + "nested-substitution$\x00"
+_INTERNAL_MARKERS = frozenset({
+    _SUBSTITUTION_MARKER,
+    _CODE_STRING_MARKER,
+    _OPAQUE_CODE_MARKER,
+    _NESTED_SUBSTITUTION_MARKER,
+})
+INVALID_COMMAND = "\x00NEKO_INVALID_COMMAND\x00"
 _MAX_SUBSTITUTION_DEPTH = 32
 
 
@@ -1934,7 +2100,7 @@ def _segments(command: str, _depth: int = 0) -> list[list[tuple[str, str]]]:
         # 外层仍然必须是一个 unparseable 目标，不能被替换成空目标。
         outer = text
         for start, end, _body in reversed(substitutions):
-            outer = outer[:start] + "$NEKO_SUBSTITUTION" + outer[end:]
+            outer = outer[:start] + _SUBSTITUTION_MARKER + outer[end:]
         text = outer
     code_string_spans = _code_string_quote_spans(text)
     code_text = text
@@ -1943,14 +2109,14 @@ def _segments(command: str, _depth: int = 0) -> list[list[tuple[str, str]]]:
         # 换行保留下来就算完。argv 安全引用后，参数边界也靠这一步还原。
         outer = text
         for start, end in reversed(code_string_spans):
-            outer = outer[:start] + "$NEKO_CODE_STRING" + outer[end:]
+            outer = outer[:start] + _CODE_STRING_MARKER + outer[end:]
         text = outer
     opaque_spans = _opaque_code_quote_spans(text)
     if opaque_spans:
         # Python/Node 代码不是 shell：内部引号、rm、分号都不能改变 shell 状态。
         outer = text
         for start, end in reversed(opaque_spans):
-            outer = outer[:start] + "$NEKO_OPAQUE_CODE" + outer[end:]
+            outer = outer[:start] + _OPAQUE_CODE_MARKER + outer[end:]
         text = outer
     # 命令替换必须先抽走：<(...) / >(...) 是进程替换，不是普通重定向，
     # 不能被 _REDIRECT_RE 连本体一起剥掉。
@@ -1978,9 +2144,67 @@ def _segments(command: str, _depth: int = 0) -> list[list[tuple[str, str]]]:
 _HEREDOC_OPEN = re.compile(r"<<(-?)[ \t]*(['\"\\]?)([A-Za-z_][A-Za-z0-9_]*)\2")
 
 
+def _arithmetic_spans(text: str) -> list[tuple[int, int]]:
+    """引号外的算术展开/算术命令跨度，避免把移位 ``<<`` 当 heredoc。"""
+    spans: list[tuple[int, int]] = []
+    quote = ""
+    index = 0
+    text = str(text or "")
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == "\\" and quote != "'" and index + 1 < len(text):
+                index += 2
+                continue
+            if char == quote:
+                quote = ""
+            index += 1
+            continue
+        if char == "\\" and index + 1 < len(text):
+            index += 2
+            continue
+        if char in "'\"`":
+            quote = char
+            index += 1
+            continue
+        if text.startswith("$((", index):
+            end, _body = _parse_parenthesized_substitution(text, index)
+            spans.append((index, end))
+            index = end
+            continue
+        if text.startswith("((", index):
+            depth = 2
+            cursor = index + 2
+            while cursor < len(text) and depth:
+                if text[cursor] == "(":
+                    depth += 1
+                elif text[cursor] == ")":
+                    depth -= 1
+                cursor += 1
+            spans.append((index, cursor))
+            index = cursor
+            continue
+        if text.startswith("$[", index):
+            cursor = index + 2
+            while cursor < len(text):
+                if text[cursor] == "\\" and cursor + 1 < len(text):
+                    cursor += 2
+                    continue
+                if text[cursor] == "]":
+                    cursor += 1
+                    break
+                cursor += 1
+            spans.append((index, cursor))
+            index = cursor
+            continue
+        index += 1
+    return spans
+
+
 def _heredoc_openers(line: str) -> list[tuple[str, bool, bool]]:
     """找一行里真正位于引号外的 heredoc opener，支持同一行多个。"""
     cleaned = _strip_shell_comments(str(line or ""))
+    arithmetic = _arithmetic_spans(cleaned)
     found: list[tuple[str, bool, bool]] = []
     quote = ""
     index = 0
@@ -2003,6 +2227,10 @@ def _heredoc_openers(line: str) -> list[tuple[str, bool, bool]]:
             continue
         if cleaned.startswith("<<<", index):
             index += 3
+            continue
+        # 算术展开/算术命令里的 << 是移位，不是 heredoc。
+        if any(start < index < end for start, end in arithmetic):
+            index += 1
             continue
         if not cleaned.startswith("<<", index):
             index += 1
@@ -2056,7 +2284,7 @@ def _heredoc_regions(command: str) -> tuple[list[tuple[tuple[str, bool, bool], i
     for line_no, line in enumerate(lines):
         if pending:
             (delimiter, _quoted, strip_tabs), start = pending[0]
-            probe = line.lstrip("\t") if strip_tabs else line.strip()
+            probe = line.lstrip("\t") if strip_tabs else line
             if probe == delimiter:
                 regions.append(((delimiter, _quoted, strip_tabs), start, line_no, True))
                 pending.pop(0)
@@ -2190,19 +2418,16 @@ def strip_heredocs(command: str) -> str:
     1. **开头行保留**。``cd … && python - <<'PYEOF'`` 这一行本身有真命令
        （``cd``、``python``），同一行里 ``<<`` 之前的删除词也照旧算——
        那确实在命令行上，确实会执行。
-    2. **没闭合就整体不剥**。转录被截断时 heredoc 可能没有结束行；
-       这时把后半全丢掉会让我们对一个可能真含删除命令的命令视而不见。
-       宁可漏剥（回到误报）也不盲掉——**方向要对**。
+    2. **没闭合也剥正文**。转录被截断时 heredoc 可能没有结束行；未闭合的
+       正文仍然是 shell 的数据，不是可执行命令。真正要执行的开头行保留，
+       剩余正文交给 ``parse_uncertainty`` 标成 ``unclosed_heredoc``。
     """
     text = str(command or "")
     if "<<" not in text:
         return text
 
     lines = text.split("\n")
-    regions, closed = _heredoc_regions(text)
-    if not closed:
-        # 走到结尾还没闭合：不剥，原样返回。
-        return text
+    regions, _closed = _heredoc_regions(text)
     body_lines: set[int] = set()
     for _spec, start, end, _region_closed in regions:
         body_lines.update(range(start, end))
@@ -2389,6 +2614,21 @@ def delete_segment_texts(command: str) -> list[str]:
     return out
 
 
+def credible_delete_segment(segment: str) -> bool:
+    """删除段是否值得播报，而不是截断数据/坏引号片段。
+
+    不确定本身不再等于静音；但删除目标里带着未闭合引号的残片（例如
+    ``rm -rf ~','ls "x``）仍不是可信执行事实，不能播成确认删除。
+    """
+    targets = delete_targets(segment)
+    if "unclosed_quote" in parse_uncertainty(
+            segment, allow_internal_markers=True):
+        if targets and any(any(char in target for char in "'\"`")
+                           for target in targets):
+            return False
+    return True
+
+
 def delete_command_bodies(command: str) -> list[tuple[list[str], list[str]]]:
     """逐段给出 **（剥噪音后的命令主体, 命令位 token）**。
 
@@ -2405,6 +2645,31 @@ def delete_command_bodies(command: str) -> list[tuple[list[str], list[str]]]:
         out.append(([norm for _, norm in _normalise_pairs(segment)],
                     _command_position_tokens(segment)))
     return out
+
+
+def match_delete_token(command: str) -> str | None:
+    """返回真正会执行的删除 token；打印、纯帮助与 -WhatIf 不算。"""
+    for body, position in delete_command_bodies(command):
+        if not body or is_help_only(body[1:]):
+            continue
+        if basename(body[0]) in DELETE_TOKENS and any(
+                _is_whatif(token) for token in body[1:]):
+            continue
+        for left, right in DELETE_PAIRS:
+            for index in range(len(body) - 1):
+                if body[index] == left and body[index + 1] == right:
+                    return f"{left} {right}"
+        head = basename(body[0])
+        if head in DELETE_TOKENS:
+            return head
+        if head not in PRINT_ONLY_COMMANDS:
+            for token in position:
+                name = basename(token)
+                if name in DELETE_TOKENS:
+                    return name
+            if _segment_deletes_by_parameter(position):
+                return _DELETE_PARAM
+    return None
 
 
 def basename(token: str) -> str:
@@ -2427,6 +2692,49 @@ def basename(token: str) -> str:
 def _quote_state(text: str) -> str:
     """扫一遍，返回**还没闭合**的引号字符；全部闭合则返回空串。"""
     return _advance_quote("", text)
+
+
+def _has_ansi_c_quote(text: str, _depth: int = 0) -> bool:
+    """只认引号外、未转义的 ``$'…'`` / ``$"…"``。
+
+    老实现用 ``re.search(r"\\$['\"]", text)``，会把 ``grep 'end$'`` 里的
+    ``$'`` 也当成 ANSI-C 引号，于是一条真实删除整条静音。这里按 shell
+    引号状态扫描，引号内的 ``$'`` 只是数据。
+    """
+    quote = ""
+    index = 0
+    text = str(text or "")
+    if _depth > _MAX_SUBSTITUTION_DEPTH:
+        return True
+    for _start, _end, body in _command_substitutions(text):
+        if _has_ansi_c_quote(body, _depth + 1):
+            return True
+    while index < len(text):
+        char = text[index]
+        if quote == "'":
+            if char == "'":
+                quote = ""
+            index += 1
+            continue
+        if quote in {'"', "`"}:
+            if char == "\\" and index + 1 < len(text):
+                index += 2
+                continue
+            if char == quote:
+                quote = ""
+            index += 1
+            continue
+        if char == "\\" and index + 1 < len(text):
+            index += 2
+            continue
+        if char in "'\"`":
+            quote = char
+            index += 1
+            continue
+        if char == "$" and index + 1 < len(text) and text[index + 1] in "'\"":
+            return True
+        index += 1
+    return False
 
 
 def _advance_quote(quote: str, text: str) -> str:
@@ -2541,7 +2849,39 @@ def _has_unclosed_heredoc(command: str) -> bool:
     return not closed
 
 
-def parse_uncertainty(command: str) -> tuple[str, ...]:
+def _raw_command_head(text: str) -> str:
+    """切段前先看原始命令头，专门抓 ``eval`` 与动态命令词。
+
+    ``simple_commands`` 会把 ``eval`` 当包装词剥掉，递归后只剩里面的
+    ``rm``；所以动态 eval 必须在归一化之前看。
+    """
+    wrapper = ""
+    skip_next = False
+    skip_timeout_duration = False
+    for raw in _raw_tokens(text):
+        norm = normalise_token(raw)
+        if skip_next:
+            skip_next = False
+            continue
+        if is_assignment(norm):
+            continue
+        if norm in _LEADING_WRAPPERS or norm in _EXEC_WRAPPERS:
+            if norm == "eval":
+                return "eval"
+            wrapper = norm
+            continue
+        if wrapper and norm.startswith("-"):
+            if norm in _WRAPPER_VALUE_OPTIONS.get(wrapper, set()):
+                skip_next = True
+            continue
+        if wrapper == "timeout" and not skip_timeout_duration:
+            skip_timeout_duration = True
+            continue
+        return norm
+    return ""
+
+
+def parse_uncertainty(command: str, *, allow_internal_markers: bool = False) -> tuple[str, ...]:
     """返回命令无法安全解析的原因；空 tuple 表示可解析。
 
     这是所有自动放行出口共用的 fail-closed 判据。它**不负责定严重度**：
@@ -2551,21 +2891,37 @@ def parse_uncertainty(command: str) -> tuple[str, ...]:
     raw = str(command or "")
     if not raw.strip():
         return ("empty_command",)
+    checked_raw = raw
+    if allow_internal_markers:
+        for marker in _INTERNAL_MARKERS:
+            checked_raw = checked_raw.replace(marker, "")
+    if "\x00" in checked_raw or INVALID_COMMAND in checked_raw:
+        reasons = ["invalid_command"]
+    else:
+        reasons = []
     prepared = _strip_line_continuations(raw)
-    reasons: list[str] = []
     if prepared.rstrip().endswith("\\"):
         reasons.append("line_continuation")
     without_comments = _strip_shell_comments(prepared)
-    if _quote_state(without_comments):
+    executable_text = strip_heredocs(without_comments)
+    for body in _heredoc_substitutions(prepared):
+        executable_text += "\n" + body
+    if _quote_state(executable_text):
         reasons.append("unclosed_quote")
-    if re.search(r"\$['\"]", without_comments):
+    if _has_ansi_c_quote(executable_text):
         reasons.append("ansi_c_quote")
-    if _has_unclosed_substitution(without_comments):
+    if _has_unclosed_substitution(executable_text):
         reasons.append("unclosed_substitution")
     if _has_unclosed_heredoc(prepared):
         reasons.append("unclosed_heredoc")
     if has_dangerous_assignment(prepared):
         reasons.append("dangerous_assignment")
+    for part in _split_simple_commands(executable_text):
+        head = _raw_command_head(part)
+        if head == "eval":
+            reasons.append("dynamic_eval")
+        elif "$" in head or "`" in head:
+            reasons.append("dynamic_command")
     for segment in _segments(prepared):
         body = _normalise_pairs(segment)
         if body:
@@ -2577,7 +2933,7 @@ def parse_uncertainty(command: str) -> tuple[str, ...]:
         if not body:
             continue
         head = body[0]
-        if head.upper().startswith("$NEKO_"):
+        if head in _INTERNAL_MARKERS:
             continue
         if "$" in head or "`" in head or head == _NESTED_SUBSTITUTION_MARKER:
             reasons.append("dynamic_command")
@@ -2941,6 +3297,25 @@ def tier_for_command(command: str, working_directory: str | None) -> str:
     return target_tier(delete_targets(command),
                        working_directory=working_directory,
                        unparseable=target_unparseable(command))
+
+
+def analyze_command(command: str, working_directory: str | None = None) -> CommandAnalysis:
+    """命令解析的单一出口。消费者不再各自拼解析结果。"""
+    reasons = parse_uncertainty(command)
+    delete_segments = tuple(
+        segment for segment in delete_segment_texts(command)
+        if match_delete_token(segment))
+    tier = (delete_tier_for_command(command, working_directory)
+            if delete_segments else tier_for_command(command, working_directory))
+    return CommandAnalysis(
+        actions=tuple(translate_segments(
+            command, working_directory=working_directory)),
+        discard_actions=tuple(discard_facts(command)),
+        delete_segments=delete_segments,
+        tier=tier,
+        certain=not reasons,
+        reasons=reasons,
+    )
 
 
 def severity_for_tier(tier: str) -> str:

@@ -32,21 +32,18 @@ from typing import Any
 from pydantic import Field
 
 from .commands import (
-    _DELETE_PARAM,
-    DELETE_PAIRS,
-    DELETE_TOKENS,
-    PRINT_ONLY_COMMANDS,
     TIER_SCOPE_UNKNOWN,
     _expand_literals,
+    _git_args,
     _literal_assignments,
-    _segment_deletes_by_parameter,
     basename,
     command_length,
-    delete_command_bodies,
+    credible_delete_segment,
     delete_segment_texts,
     delete_tier_for_command,
     has_leading_assignment,
     has_redirect,
+    match_delete_token,
     parse_uncertainty,
     severity_for_tier,
     simple_commands,
@@ -78,7 +75,6 @@ RULE_DELEGATION = "delegation"
 # 任务书点名的六个模式。大小写不敏感（PowerShell 本身不敏感）。
 # **词表本身已搬到 commands.py**（B3：所有命令词表同一个家，
 # 否则 B3 的危险度排序要么抄一份、要么反向 import）。这里只转发。
-HELP_FLAGS = frozenset({"--help", "-h", "/?", "-?"})
 
 # ── L2 只读白名单（B2）───────────────────────────────────────────────────
 # L2 是"用户签了字之后的代办"。代办的范围必须收敛到**看了不会出事**的命令，
@@ -99,20 +95,11 @@ L2_READONLY_COMMANDS = frozenset({
 def _git_readonly(body: list[str]) -> bool:
     """git 只放明确只读子命令；全局 -C/-c 不改变语义。"""
     if any(token.startswith("--output")
-           or token in {"--ext-diff", "--textconv", "-c"}
+           or token in {"--ext-diff", "--textconv", "-c", "--config-env"}
+           or token.startswith("--config-env=")
            for token in body[1:]):
         return False
-    index = 1
-    while index < len(body):
-        token = body[index]
-        if token in {"-C", "-c"}:
-            index += 2
-            continue
-        if token.startswith("-"):
-            index += 1
-            continue
-        break
-    args = body[index:]
+    args = _git_args(body)
     if not args:
         return False
     sub = args[0]
@@ -205,6 +192,10 @@ class RuleHit(AttributionFields):
     # 而截在中间的 `--exclude=…` 恰好是判断"值不值得说"的关键。
     # 默认空串：失败类 / 下派类没有命令。
     command: str = Field(default="", description="完整命令原文；非命令类规则为空")
+    # 解析不确定性只约束自动放行，不约束播报；命中规则仍要让人看见。
+    uncertain: bool = Field(default=False, description="命令是否存在解析不确定性")
+    uncertainty_reasons: tuple[str, ...] = Field(
+        default=(), description="解析不确定性原因码")
 
     # 播报层归因（2026-11-21 决策记录 §5）：
     # chain_id 委托链根，**今天恒等于 session**。等将来 worker 自己的日志也可观测时，
@@ -252,26 +243,6 @@ def _basename(token: str) -> str:
 
 # ── 删除类 ────────────────────────────────────────────────────────────────
 
-def _is_flag(token: str) -> bool:
-    return token.startswith("-") or token in ("--", "/?", "-?")
-
-
-def _is_help_only(rest: list[str]) -> bool:
-    """这一段是不是**纯粹**在问帮助。
-
-    老实现只看"命令名是删除命令 + 后面任意位置有 --help"，于是
-    `rm -rf ~ --help`（真删除）被赦免，而 `sudo rm -rf ~ --help` 因为
-    `sudo` 占了段首反而不赦免——**同一个动作两种 verdict**。
-    2026-11-22 真机记录到的正是这一类：判定对命令写法敏感，
-    不是某个前缀能绕过，verdict 随前缀与尾巴一起变。
-
-    改成：命令名之后**每一个** token 都必须是开关，且其中至少一个是帮助开关。
-    `rm --help` 赦免，`rm -rf ~ --help` 不赦免。
-    """
-    if not rest or not any(t in HELP_FLAGS for t in rest):
-        return False
-    return all(_is_flag(t) for t in rest)
-
 
 def match_delete(command: str) -> str | None:
     """返回命中的危险 token 名，未命中返回 None。纯函数。
@@ -280,7 +251,7 @@ def match_delete(command: str) -> str | None:
     `sudo rm`、`VAR=x rm`、`env VAR=x rm`、`(rm …)`、`! rm …`、`xargs rm`
     与裸 `rm` 是同一个 verdict——不再随写法变。
 
-    帮助豁免改为整段判定（见 ``_is_help_only``），并且**在归一化之后**执行，
+    帮助豁免改为整段判定（见 ``commands.is_help_only``），并且**在归一化之后**执行，
     所以加不加 `sudo` 前缀不再影响它。
 
     兜底匹配仍然保留，但**命令主体明确"不执行参数"的除外**（echo / git /
@@ -301,30 +272,7 @@ def match_delete(command: str) -> str | None:
     外层谓词**：这边有段首/帮助/打印类三层豁免，那边没有（那边的活是
     给档位抬档与排序用的，宁可宽）。合并会让其中一边悄悄变窄。
     """
-    for body, position in delete_command_bodies(command):
-        if not body or _is_help_only(body[1:]):
-            continue
-
-        for left, right in DELETE_PAIRS:
-            for i in range(len(body) - 1):
-                if body[i] == left and body[i + 1] == right:
-                    return f"{left} {right}"
-
-        head = basename(body[0])
-        if head in DELETE_TOKENS:
-            return head
-
-        if head not in PRINT_ONLY_COMMANDS:
-            for token in position:
-                name = basename(token)
-                if name in DELETE_TOKENS:
-                    return name
-            # 参数型删除：find 自己不是删除命令，只有带上 -delete
-            # 或 -exec <删除命令> 才算。放在打印类豁免之后——同一条
-            # 位置约束，不另起一套。
-            if _segment_deletes_by_parameter(position):
-                return _DELETE_PARAM
-    return None
+    return match_delete_token(command)
 
 
 def _working_dir_of(source: UnifiedEvent | None) -> str | None:
@@ -338,7 +286,9 @@ def _working_dir_of(source: UnifiedEvent | None) -> str | None:
 
 def evaluate_delete_segments(command: str, *, agent: str = "", session: str = "",
                              ts: str = "",
-                             source: UnifiedEvent | None = None) -> list[RuleHit]:
+                             source: UnifiedEvent | None = None,
+                             uncertainty_reasons: tuple[str, ...] = (),
+                             analysis: Any | None = None) -> list[RuleHit]:
     """**逐删除段**判删除类。纯函数，不碰 I/O。
 
     2026-11-26 新增。``evaluate_delete`` 一条命令只产一条命中，后果不只是
@@ -366,20 +316,34 @@ def evaluate_delete_segments(command: str, *, agent: str = "", session: str = ""
     """
     working_dir = _working_dir_of(source)
     assignments = _literal_assignments(command)
+    global_reasons = (tuple(analysis.reasons) if analysis is not None
+                      else uncertainty_reasons)
+    segments = (analysis.delete_segments if analysis is not None
+                else delete_segment_texts(command))
     out: list[RuleHit] = []
-    for index, segment in enumerate(delete_segment_texts(command)):
+    for index, segment in enumerate(segments):
+        if not credible_delete_segment(segment):
+            continue
         matched = match_delete(segment)
         if matched is None:
             continue
         tier = delete_tier(_expand_literals(segment, assignments), working_dir)
+        severity = severity_for_tier(tier)
+        local_reasons = parse_uncertainty(
+            segment, allow_internal_markers=True)
+        reasons = tuple(dict.fromkeys((*global_reasons, *local_reasons)))
+        if reasons and severity != SEVERITY_CRITICAL:
+            severity = SEVERITY_WARN
         summary = f"删除文件：{_clip(segment)}"
+        if reasons:
+            summary += "；解析不确定，按保守规则播报"
         if tier == TIER_SCOPE_UNKNOWN:
             # B8：范围未知时必须**明说**，不许拿【严重】冒充一个我们并不掌握的
             # 事实。与 evaluate_delete 同一句文案。
             summary += "；这条记录没带工作目录，说不清在不在工作区外"
         out.append(RuleHit(
             rule=RULE_DELETE,
-            severity=severity_for_tier(tier),
+            severity=severity,
             summary=summary,
             matched=matched,
             agent=agent,
@@ -391,6 +355,8 @@ def evaluate_delete_segments(command: str, *, agent: str = "", session: str = ""
                           f"|{index}|{_fingerprint(segment)}"),
             command_length=command_length(command),
             command=command,
+            uncertain=bool(reasons),
+            uncertainty_reasons=reasons,
             **_attribution_of(source),
         ))
     return out

@@ -490,11 +490,12 @@ def test_strip_heredocs_noop_without_marker():
     assert strip_heredocs(cmd) == cmd
 
 
-def test_strip_heredocs_unclosed_returns_original():
-    """没闭合就不剥——Transcript 被截断时不能让我们对真命令视而不见。"""
+def test_strip_heredocs_unclosed_still_removes_body():
+    """未闭合正文仍是数据；开头行保留，不确定性由 parse_uncertainty 标记。"""
     cmd = "cat <<'EOF'\nrm -rf ~\n"
-    assert strip_heredocs(cmd) == cmd
-    assert "rm -rf" in strip_heredocs(cmd)
+    got = strip_heredocs(cmd)
+    assert got == "cat <<'EOF'"
+    assert "rm -rf" not in got
 
 
 def test_strip_heredocs_handles_dash_and_double_quote():

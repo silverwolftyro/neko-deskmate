@@ -493,7 +493,8 @@ def parse_explanation_review(text: str) -> ExplanationReview:
 
 def build_explanation_prompt(*, tool_name: str, command: str, cwd: str,
                              severity: str, rule: str, action_class: str,
-                             facts: str) -> str:
+                             facts: str,
+                             uncertainty_reasons: tuple[str, ...] = ()) -> str:
     """按需复核只发命令、目录、规则与本地事实，不发会话正文。"""
     from .broadcast import redact
 
@@ -504,6 +505,7 @@ def build_explanation_prompt(*, tool_name: str, command: str, cwd: str,
         "rule": rule or "未命中",
         "action_class": action_class or "未知",
         "facts": facts or "（无）",
+        "uncertainty_reasons": list(uncertainty_reasons),
         "command": redact(_clip(command)) or "（未提供）",
     }
     return (
@@ -612,7 +614,8 @@ class ModelAdvisor:
 
     def explain(self, *, tool_name: str, command: str, cwd: str,
                 severity: str, rule: str, action_class: str,
-                facts: str) -> ExplanationReview:
+                facts: str,
+                uncertainty_reasons: tuple[str, ...] = ()) -> ExplanationReview:
         """按需解释复核。失败只返回状态，绝不抛给审批入口。"""
         if not self.enabled:
             return ExplanationReview(STATE_DISABLED, detail="未开启模型建议")
@@ -622,7 +625,7 @@ class ModelAdvisor:
         prompt = build_explanation_prompt(
             tool_name=tool_name, command=command, cwd=cwd,
             severity=severity, rule=rule, action_class=action_class,
-            facts=facts,
+            facts=facts, uncertainty_reasons=uncertainty_reasons,
         )
         request = urllib.request.Request(
             _endpoint(self.base_url, self.protocol),

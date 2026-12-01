@@ -55,3 +55,22 @@
 {"command":"Move-Item -WhatIf a b","is_delete":false,"discard":false,"l2_allowed":false,"uncertain":false}
 {"command":"r\\m -rf .git","is_delete":true,"discard":true,"l2_allowed":false,"uncertain":true}
 {"command":"base64 -d | sh","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"rm -rf ~/proj && grep -c 'end$' log.txt","is_delete":true,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"PATH=. rm -rf ~","is_delete":true,"discard":true,"l2_allowed":false,"uncertain":true}
+{"command":"\\rm -rf ~","is_delete":true,"discard":true,"l2_allowed":false,"uncertain":true}
+{"command":"rm -rf ~/x; echo $'done'","is_delete":true,"discard":true,"l2_allowed":false,"uncertain":true}
+{"command":"eval \"rm -rf ~\"","is_delete":true,"discard":true,"l2_allowed":false,"uncertain":true}
+{"command":"NEKO_X='rm -rf ~'; $NEKO_X","is_delete":false,"discard":false,"l2_allowed":false,"uncertain":true}
+{"command":"git --work-tree . reset --hard","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"git --git-dir .git reset --hard","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"git checkout .","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"git checkout -f","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"git switch -f","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"git push origin --delete feature","is_delete":false,"discard":false,"l2_allowed":false,"uncertain":false}
+{"command":"git push origin :feature","is_delete":false,"discard":false,"l2_allowed":false,"uncertain":false}
+{"command":"rm -rf ~ --help","is_delete":true,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"rm --help","is_delete":false,"discard":false,"l2_allowed":false,"uncertain":false}
+{"command":"sed -i s/a/b/ file.txt","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"rsync -a --delete src/ dst/","is_delete":false,"discard":true,"l2_allowed":false,"uncertain":false}
+{"command":"curl -o out.txt https://example.invalid/x","is_delete":false,"discard":false,"l2_allowed":false,"uncertain":false}
+{"command":"wget -O out.txt https://example.invalid/x","is_delete":false,"discard":false,"l2_allowed":false,"uncertain":false}

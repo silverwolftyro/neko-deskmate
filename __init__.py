@@ -135,6 +135,7 @@ from .codex_hooksetup import (
 from .commands import (
     COMMAND_DISPLAY_MAX,
     CONCLUSION_UNSURE,
+    analyze_command,
     command_length,
     destroys_irreversible_state,
     opacity_is_the_only_reason,
@@ -828,7 +829,7 @@ def _reviewable_broadcast(hit: RuleHit) -> bool:
     它两难（刚 clone 完删是常规），所以不升红字，但**不许没人看就过去**。
     """
     command = hit.command or hit.summary
-    if parse_uncertainty(command):
+    if hit.uncertain or hit.uncertainty_reasons or parse_uncertainty(command):
         return False
     if len(command) > REVIEW_MAX_COMMAND_CHARS:
         return False
@@ -975,15 +976,16 @@ def _hits_for_event(event: UnifiedEvent, mine_roots: list[Path] = ()) -> list[Ru
             hit = evaluate_delegation(attributed)
             if hit is not None:
                 hits.append(hit)
-        elif attributed.command and not parse_uncertainty(attributed.command):
-            # **逐删除段**判（2026-11-26）。一条 Bash 里
-            # ``rm -rf a; rm -rf b; rm -rf c`` 只产一条命中的后果不只是
-            # "少播几条"——审查也只有一个项，模型对整批点头就把三条一起
-            # 压掉，包括里面那个 config.yaml。逐段判才能让它对每段各自表态。
+        elif attributed.command:
+            # 不确定性不再整条静音：删除段仍有可信目标就播，并标注不确定。
+            # 自动放行侧由 parse_uncertainty 继续 fail-closed。
+            analysis = analyze_command(
+                attributed.command, attributed.working_directory)
             hits.extend(evaluate_delete_segments(
                 attributed.command,
                 agent=attributed.agent, session=attributed.session, ts=attributed.ts,
                 source=attributed,
+                analysis=analysis,
             ))
 
     elif attributed.event == "error":
@@ -2468,11 +2470,14 @@ class AgentDeskmatePlugin(NekoPluginBase):
             working_directory=request.working_directory,
             advice_state=advice["state"],
             risk=pending.severity, action_class=pending.action_class,
+            rule=pending.rule,
             command=command,
             upstream=request.upstream, warning=warning,
             logger=self.logger,
             agent=request.agent,
             timeout_seconds=self._approval.timeout_seconds,
+            uncertainty_reasons=pending.uncertainty_reasons,
+            analysis=pending.analysis,
         )
         try:
             card = await self.ctx.create_card(
@@ -2561,9 +2566,9 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # 而事后复盘时这两件事的差别很大。
         conclusion, conflict = safe_conclusion(
             advice.suggestion, risk=pending.severity,
-            action_class=pending.action_class)
-        if over_limit:
-            # 看不全的时候不给"建议允许"（A 批 A1 第 5 条）。
+            action_class=pending.action_class, rule=pending.rule)
+        if over_limit or getattr(pending, "uncertain", False):
+            # 看不全或解析不确定时不给"建议允许"。
             conclusion = CONCLUSION_UNSURE
         if conflict:
             self.logger.warning(
@@ -2632,6 +2637,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
                                 rule=pending.rule,
                                 action_class=pending.action_class,
                                 facts=local_facts_for(pending),
+                                uncertainty_reasons=pending.uncertainty_reasons,
                             ),
                         )
                     else:
@@ -2643,6 +2649,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
                             rule=pending.rule,
                             action_class=pending.action_class,
                             facts=local_facts_for(pending),
+                            uncertainty_reasons=pending.uncertainty_reasons,
                         )
                     result = review.as_dict()
                     if review.state != STATE_OK:
@@ -3074,6 +3081,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 requester_evidence="", requester=None,
             ),
             upstream=pending.request.upstream,
+            uncertainty_reasons=pending.uncertainty_reasons,
+            analysis=pending.analysis,
         )
         explanation["prompt_alignment"] = (
             "无法核对：审批记录没有保存初始 prompt，不能据此判断是否偏离原任务。"
@@ -3088,15 +3097,21 @@ class AgentDeskmatePlugin(NekoPluginBase):
         if recommendation in {"allow", "deny", "unsure"}:
             safe, conflict = safe_conclusion(
                 recommendation, risk=pending.severity,
-                action_class=pending.action_class,
+                action_class=pending.action_class, rule=pending.rule,
             )
             explanation["review_recommendation"] = (
-                "unsure" if conflict else recommendation
+                "unsure" if conflict or getattr(pending, "uncertain", False)
+                else recommendation
             )
             if conflict:
                 explanation["review_reason"] = (
                     explanation["review_reason"]
                     + "；本地规则为高风险，未采纳模型的允许建议。"
+                ).strip("；")
+            if getattr(pending, "uncertain", False):
+                explanation["review_reason"] = (
+                    explanation["review_reason"]
+                    + "；命令解析不确定，未采纳模型的允许建议。"
                 ).strip("；")
         explanation["review_note"] = review.get("note") or (
             "仅基于命令与本地事实；是否还要保留，只有你能判断。"

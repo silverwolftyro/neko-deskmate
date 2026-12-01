@@ -6,6 +6,7 @@ import json
 
 from plugin.plugins.agent_deskmate import AgentDeskmatePlugin
 from plugin.plugins.agent_deskmate.approval import ApprovalRequest, PendingApproval, build_explain_html
+from plugin.plugins.agent_deskmate.commands import analyze_command
 from plugin.plugins.agent_deskmate.model_advice import (
     STATE_INVALID,
     STATE_OK,
@@ -85,6 +86,16 @@ def test_explanation_prompt_redacts_secrets_and_marks_prompt_unknown() -> None:
     assert "初始 prompt：未提供" in prompt
 
 
+def test_explanation_prompt_includes_uncertainty_reasons() -> None:
+    prompt = build_explanation_prompt(
+        tool_name="Bash", command="PATH=. rm -rf ~", cwd=r"D:\demo",
+        severity="critical", rule="delete", action_class="irreversible",
+        facts="~：存在", uncertainty_reasons=("dangerous_assignment",),
+    )
+    assert "dangerous_assignment" in prompt
+    assert "初始 prompt：未提供" in prompt
+
+
 def test_explain_html_renders_review_and_escapes_model_text() -> None:
     explanation = {
         "title": "这是什么",
@@ -109,6 +120,7 @@ def test_explain_html_renders_review_and_escapes_model_text() -> None:
 
 def test_explanation_review_is_cached_and_high_risk_allow_is_not_adopted() -> None:
     pending = _pending()
+    pending.analysis = analyze_command("PATH=. rm -rf D:/probe", r"C:\work")
     calls = 0
 
     class Advisor:
@@ -159,4 +171,5 @@ def test_explanation_review_is_cached_and_high_risk_allow_is_not_adopted() -> No
     assert calls == 1
     assert captured["review_recommendation"] == "unsure"
     assert "未采纳" in captured["review_reason"]
+    assert "解析不确定" in captured["review_reason"]
     assert "无法核对" in captured["prompt_alignment"]
