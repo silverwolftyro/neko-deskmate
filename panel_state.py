@@ -38,6 +38,7 @@ def build_panel_state(
     broadcast_review_stats: dict[str, int] | None = None,
     authorized_scopes: list[str],
     explain_verbosity: str,
+    explain_include_context: bool = False,
     warning_emphasis: str,
     warning_first_n: int,
     speak: bool = False,
@@ -241,6 +242,7 @@ def build_panel_state(
             "auto_signed": "auto_decide" in authorized_scopes,
         },
         "explain_verbosity": explain_verbosity,
+        "explain_include_context": bool(explain_include_context),
         "warning_emphasis": warning_emphasis,
         "warning_first_n": warning_first_n,
         # 播报方式。``speak_available`` 单独一个字段而不是让前端去推：

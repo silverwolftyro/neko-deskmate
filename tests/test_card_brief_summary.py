@@ -112,8 +112,8 @@ def test_the_unknown_command_card_still_carries_the_scan_marker() -> None:
 def test_the_promised_raw_command_really_is_in_the_explain_card() -> None:
     """主卡说「原文在『这是什么』里」——这句承诺必须为真。
 
-    不然就是把用户指去一个什么都没有的地方；原文一条不少地在
-    ``explain_request`` 的 ``does`` 字段里。
+    不然就是把用户指去一个什么都没有的地方；复合命令的每个未知动作
+    都要在 ``explain_request`` 的 ``does`` 字段里。
     """
     command = "foobar x && baz y"
     html = _card(command=command)
@@ -123,7 +123,9 @@ def test_the_promised_raw_command_really_is_in_the_explain_card() -> None:
                               working_directory=WD, rule="some_rule",
                               severity="warn", command=command,
                               session_id="800257f3", subject="claude-code")
-    assert "foobar x && baz y" in explain["does"]
+    assert "foobar x" in explain["does"]
+    assert "baz y" in explain["does"]
+    assert "这条命令包含多个动作" in explain["does"]
 
 
 # ── 3. 认得出的命令：一句人话简述 ───────────────────────────────────────

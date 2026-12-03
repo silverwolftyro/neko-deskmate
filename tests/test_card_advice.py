@@ -261,7 +261,7 @@ def test_successful_advice_survives_the_whole_card_path() -> None:
         # 2026-11-24 真机验收 §5.1：**第一行必须是事实摘要**，不是结论。
         # （规格 P2 的"置于最上"在这里被用户的实测反馈推翻——结论是别人的
         # 判断，事实是自己的依据，依据该在前。这条钉住新顺序。）
-        assert html.index('class="outcome"') < html.index(
+        assert html.index('class="act"') < html.index(
             'data-neko-action="deskmate_approve"')
         # 依据不进主卡（规格 P3：折叠进「这是什么」），但必须留在记录上
         basis = pending.advice.get("basis", "")

@@ -177,16 +177,8 @@ def test_the_warning_sits_above_the_buttons() -> None:
     assert unknown.index("不认识") < unknown.index("允许</button>")
 
 
-def test_explain_card_carries_the_unseen_tail_only() -> None:
-    """「这是什么」只补**主卡没显示的那一截**，不重复印全文。
-
-    2026-11-29 改。原来这里断言"完整等宽文本进卡片"（A1 第 4 条），
-    但 Opus 5.5 指出那样是把 126 字让人再读一遍——他已经读过前 80 字了。
-    真正该补的是 ``&&`` 后面接的，那才是他真看不到的。
-
-    A1 的意图没丢：用户仍然看得到全文，只不过是"前 80 字在主卡 +
-    剩下的在这里"，两处拼起来才是完整命令。
-    """
+def test_explain_card_carries_the_complete_long_command() -> None:
+    """长命令在说明卡里显示完整原文，不再只显示无语境的尾部碎片。"""
     import html
 
     explanation = explain_request(
@@ -195,12 +187,10 @@ def test_explain_card_carries_the_unseen_tail_only() -> None:
         full_command=TAIL_COMMAND,
     )
     rendered = build_explain_html(explanation)
-    # 尾部必须在，而且是转义后的等价文本
-    assert html.escape(TAIL_COMMAND[COMMAND_DISPLAY_MAX:], quote=True) in rendered
-    # 前 80 字不重复印——那正是主卡已经显示的
-    assert html.escape(TAIL_COMMAND[:COMMAND_DISPLAY_MAX], quote=True) not in rendered
+    assert html.escape(TAIL_COMMAND, quote=True) in rendered
     assert 'class="cmd"' in rendered
-    # 尾部那段要真的在——只送前半段等于没送
+    assert "完整命令" in rendered
+    assert "上面没显示的部分" not in rendered
     assert "rm -rf ~" in rendered
 
 

@@ -150,6 +150,7 @@ type DeskmateState = {
     auto_signed?: boolean
   }
   explain_verbosity?: string
+  explain_include_context?: boolean
   warning_emphasis?: string
   warning_first_n?: number
   // 播报方式。``speak_available`` 由后端算好——没配 key 时 respond 走不了，
@@ -226,6 +227,10 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   const [savingRoots, setSavingRoots] = useLocalState("saving_roots", false)
   const [savingSpeak, setSavingSpeak] = useLocalState("saving_speak", false)
   const [savingReview, setSavingReview] = useLocalState("saving_review", false)
+  const [savingExplainContext, setSavingExplainContext] = useLocalState(
+    "saving_explain_context",
+    false,
+  )
   const [speakDraft, setSpeakDraft] = useLocalState("speak_draft", "")
   const [speaking, setSpeaking] = useLocalState("speaking", false)
   // AgentHUD 视图探针（2026-11-27）。``probing`` 只防重复点——
@@ -379,6 +384,23 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       toast.error(String(err && err.message ? err.message : err))
     } finally {
       setSavingReview(false)
+    }
+  }
+
+  const onSetExplainContext = async (want: boolean) => {
+    setSavingExplainContext(true)
+    try {
+      await props.api.call(
+        "settings_set_explain_context",
+        { enabled: want },
+        { userInitiated: true },
+      )
+      await props.api.refresh()
+      toast.success(t("panel.settings.saved", { defaultValue: "已保存" }))
+    } catch (err: any) {
+      toast.error(String(err && err.message ? err.message : err))
+    } finally {
+      setSavingExplainContext(false)
     }
   }
 
@@ -932,6 +954,55 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
           />
         </Stack>
       </Card>
+
+      {hasAction("settings_set_explain_context") ? (
+        <Card
+          title={t("panel.settings.explain_context", {
+            defaultValue: "复核时附带对话上下文",
+          })}
+        >
+          <Stack gap="sm">
+            <Inline gap="sm">
+              <Button
+                tone={state.explain_include_context ? "default" : "primary"}
+                disabled={!running || savingExplainContext || state.explain_include_context !== true}
+                onClick={() => onSetExplainContext(false)}
+              >
+                {t("panel.settings.explain_context.off", {
+                  defaultValue: "关闭，不读转录",
+                })}
+              </Button>
+              <Button
+                tone={state.explain_include_context ? "primary" : "default"}
+                disabled={!running || savingExplainContext || state.explain_include_context === true}
+                onClick={() => onSetExplainContext(true)}
+              >
+                {t("panel.settings.explain_context.on", {
+                  defaultValue: "开启，附带上下文",
+                })}
+              </Button>
+            </Inline>
+            <StatusBadge
+              tone={state.explain_include_context ? "success" : "default"}
+              label={
+                state.explain_include_context
+                  ? t("panel.settings.explain_context.on", {
+                      defaultValue: "开启，附带上下文",
+                    })
+                  : t("panel.settings.explain_context.off", {
+                      defaultValue: "关闭，不读转录",
+                    })
+              }
+            />
+            <Text>
+              {t("panel.settings.explain_context_help", {
+                defaultValue:
+                  "仅 Claude Code。开启后，复核时会把你最近一条真实消息和 agent 调用前的一段说明（各至多 500 字）发给复核模型，不保存。关闭时插件完全不读转录文件。",
+              })}
+            </Text>
+          </Stack>
+        </Card>
+      ) : null}
 
       {/* B11：让模型先过一遍，不值一提的就不播。
           设计依据（2026-11-26 实测 120 条删除命中）：L0 判出 69 条【警告】，

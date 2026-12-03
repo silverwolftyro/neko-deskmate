@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 import pytest
 
@@ -52,6 +53,23 @@ def _base(**kw):
 
 
 # ── attention ────────────────────────────────────────────────────────────
+
+
+def test_explain_context_switch_defaults_off_and_can_be_shown_on() -> None:
+    assert _base()["explain_include_context"] is False
+    assert _base(explain_include_context=True)["explain_include_context"] is True
+
+
+@pytest.mark.parametrize("filename", ["panel.tsx", "panel.en.tsx"])
+def test_explain_context_on_button_is_enabled_when_switch_is_off(filename: str) -> None:
+    """关闭时“开启”必须可点；写反 disabled 条件会让开关永远打不开。"""
+    panel = Path(__file__).parents[1] / "ui" / filename
+    text = panel.read_text(encoding="utf-8")
+    on_button = text.split("onClick={() => onSetExplainContext(true)}", 1)[0].rsplit("<Button", 1)[1]
+    assert "state.explain_include_context === true" in on_button
+    assert "!state.explain_include_context" not in on_button
+    off_button = text.split("onClick={() => onSetExplainContext(false)}", 1)[0].rsplit("<Button", 1)[1]
+    assert "state.explain_include_context !== true" in off_button
 
 
 def test_stopped_plugin_is_the_first_attention_item() -> None:

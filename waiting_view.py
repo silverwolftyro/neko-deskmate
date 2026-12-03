@@ -84,20 +84,26 @@ MAX_NOTICES = 5
 WAITING_RETRY_SECONDS = 30.0
 
 WAITING_CSS = """
-section { padding: 12px; font-size: 13px; line-height: 1.5;
+section { padding: 12px; font-size: 13px; line-height: 1.5; max-width: 100%;
+          width: 100%; box-sizing: border-box; overflow-x: hidden;
+          overflow-wrap: anywhere; word-break: break-word;
           color: var(--neko-popup-text, #333); }
 .head { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; }
 .count { color: var(--neko-popup-text-sub, #888); font-size: 12px; }
 .session { border: 1px solid var(--neko-popup-border-color, #e4e4e7);
            border-radius: 9px; padding: 8px 10px; margin: 0 0 8px;
-           background: var(--neko-popup-bg, rgba(255,255,255,.9)); }
+           background: var(--neko-popup-bg, rgba(255,255,255,.9));
+           max-width: 100%; width: 100%; min-width: 0; box-sizing: border-box;
+           overflow-x: hidden; overflow-wrap: anywhere;
+           word-break: break-word; }
 .session.expanded { max-height: 360px; overflow: auto; }
 .session.collapsed { padding: 6px 10px; }
 .session.waiting { border-color: var(--neko-popup-accent, #2a7bc4); }
 .session.error { border-color: var(--neko-popup-error, #dc2626); }
 .session.done { border-color: var(--neko-popup-border-color, #a1a1aa); }
 .who { font-weight: 600; margin: 0 0 2px; display: flex;
-      align-items: center; gap: 6px; flex-wrap: wrap; }
+      align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0;
+      max-width: 100%; overflow-wrap: anywhere; }
 .pending { color: var(--neko-popup-text-sub, #666); font-size: 11px;
            font-weight: 400; }
 .badge { display: inline-block; font-size: 10px; padding: 1px 6px;
@@ -117,20 +123,37 @@ section { padding: 12px; font-size: 13px; line-height: 1.5;
 .risk-banner { background: var(--neko-popup-error-bg, rgba(220,38,38,.08));
                border: 1px solid var(--neko-popup-error-border, rgba(220,38,38,.2));
                color: var(--neko-popup-error, #dc2626);
-               padding: 6px 8px; border-radius: 6px; margin: 4px 0 6px; }
-.doing { color: var(--neko-popup-text, #3f3f46); font-size: 12px; margin: 0 0 2px; }
-.meta { color: var(--neko-popup-text-sub, #71717a); font-size: 12px; margin: 0 0 6px; }
+               padding: 6px 8px; border-radius: 6px; margin: 4px 0 6px;
+               max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+.notice-banner { background: var(--neko-hud-subtle-bg, rgba(0,0,0,.05));
+                 border: 1px solid var(--neko-popup-border-color, #e5e7eb);
+                 color: var(--neko-popup-text-sub, #52525b);
+                 padding: 6px 8px; border-radius: 6px; margin: 4px 0 6px;
+                 max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+.doing { color: var(--neko-popup-text, #3f3f46); font-size: 12px; margin: 0 0 2px;
+        max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+.meta { color: var(--neko-popup-text-sub, #71717a); font-size: 12px; margin: 0 0 6px;
+       max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
 .ask { background: var(--neko-hud-subtle-bg, rgba(0,0,0,.04));
-       border-radius: 7px; padding: 7px 8px; margin: 6px 0 0; }
-.ask > p { margin: 0 0 4px; display: -webkit-box; -webkit-box-orient: vertical;
-           -webkit-line-clamp: 3; overflow-wrap: anywhere; }
-.ask .dir, .dir { color: var(--neko-popup-text-sub, #71717a); font-size: 11px; }
-.path-more { display: inline-block; margin-left: 6px; }
+       border-radius: 7px; padding: 7px 8px; margin: 6px 0 0;
+       max-width: 100%; width: 100%; min-width: 0; box-sizing: border-box;
+       overflow: hidden; }
+.ask > p { margin: 0 0 4px; display: block; max-height: 4.8em; overflow: hidden;
+           white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-all;
+           max-width: 100%; }
+.ask .dir, .dir { color: var(--neko-popup-text-sub, #71717a); font-size: 11px;
+                 max-width: 100%; width: 100%; min-width: 0; box-sizing: border-box;
+                 overflow: hidden; }
+.dir-text { display: block; max-width: 100%; white-space: nowrap; overflow: hidden;
+            text-overflow: ellipsis; }
+.path-more { display: block; margin-left: 0; max-width: 100%; clear: both;
+             overflow-wrap: anywhere; word-break: break-all; }
 .path-more summary { cursor: pointer; color: var(--neko-popup-accent, #2a7bc4); }
 .path-more code { display: block; margin-top: 4px; padding: 6px 8px;
                   border-radius: 6px; white-space: pre-wrap; word-break: break-all;
                   background: var(--neko-popup-bg, rgba(255,255,255,.9));
-                  font: 11px/1.5 Consolas, Menlo, monospace; }
+                  font: 11px/1.5 Consolas, Menlo, monospace; max-width: 100%;
+                  overflow-wrap: anywhere; }
 .row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .row button { font-size: 12px; padding: 4px 10px; cursor: pointer;
               border-radius: 6px; border: 1px solid var(--neko-popup-accent, #2a7bc4);
@@ -187,6 +210,11 @@ class ApprovalRow:
     uncertain: bool = False
     uncertainty_reasons: tuple[str, ...] = ()
     actions: tuple[str, ...] = ()
+    #: 检查时唯一目标不存在；只抑制红色风险外观，不放宽审批门控。
+    target_missing: bool = False
+    #: 只读预览与目标路径不确定：Hub 也要给出明确结论，不能套高风险模板。
+    dry_run: bool = False
+    opaque_target: bool = False
 
     @property
     def buttons(self) -> dict[str, dict[str, object]]:
@@ -249,7 +277,7 @@ class SessionCard:
         return (self.agent, self.session, self.status,
                 tuple((a.request_id, a.risk, a.rule, a.action_class,
                        a.command_length, a.uncertain, a.uncertainty_reasons,
-                       a.actions, a.working_directory)
+                       a.actions, a.working_directory, a.target_missing)
                       for a in self.approvals),
                 _age_bucket(self.elapsed),
                 tuple(_age_bucket(a.wait_age) for a in self.approvals),
@@ -324,6 +352,9 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
             uncertain=bool(row.get("uncertain")),
             uncertainty_reasons=tuple(row.get("uncertainty_reasons") or ()),
             actions=tuple(row.get("actions") or ()),
+            target_missing=bool(row.get("target_missing")),
+            dry_run=bool(row.get("dry_run")),
+            opaque_target=bool(row.get("opaque_target")),
             command_length=int(row.get("command_length") or 0),
             wait_age=max(0.0, now - created) if created else 0.0,
         ))
@@ -379,11 +410,14 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
     def card_risk(card: SessionCard) -> tuple[int, int]:
         if not card.approvals:
             return (1, 99)
-        irreversible = any(row.action_class in IRREVERSIBLE_CLASSES
-                           or row.rule == "discard"
+        irreversible = any(not row.dry_run and not row.target_missing
+                           and (row.action_class in IRREVERSIBLE_CLASSES
+                                or row.rule == "discard")
                            for row in card.approvals)
         return (0 if irreversible else 1,
-                min(risk_rank.get(row.risk, 98) for row in card.approvals))
+                min(4 if row.dry_run else
+                    3 if row.target_missing else risk_rank.get(row.risk, 98)
+                    for row in card.approvals))
 
     cards.sort(key=lambda c: (not c.waiting, card_risk(c), -c.elapsed))
     return tuple(cards[:max_sessions])
@@ -409,6 +443,12 @@ def _risk_badge(row: ApprovalRow) -> str:
     没有严重度就不显示：徽标的价值在于"这一条比别人危险"，
     人人都有一个的时候它只是噪音。
     """
+    if row.dry_run:
+        return '<span class="badge done">只预览</span>'
+    if row.target_missing:
+        return '<span class="badge done">提交时不存在</span>'
+    if row.opaque_target or row.uncertain:
+        return '<span class="badge wait">待确认</span>'
     label = SEVERITY_LABEL.get(row.risk)
     if not label:
         return ""
@@ -523,10 +563,11 @@ def _cwd_html(path: str) -> str:
         return ""
     compact = compact_path(path)
     if compact == path:
-        return f'<div class="dir">在目录 {html.escape(path)}</div>'
+        return (f'<div class="dir"><span class="dir-text">在目录 '
+                f'{html.escape(path)}</span></div>')
     return (
-        f'<div class="dir">在目录 {html.escape(compact)}'
-        '<details class="path-more"><summary>看全部</summary>'
+        f'<div class="dir"><span class="dir-text">在目录 {html.escape(compact)}</span>'
+        '<details class="path-more"><summary>完整目录</summary>'
         f'<code>{html.escape(path)}</code></details></div>'
     )
 
@@ -542,12 +583,25 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
         # 折叠行：会话 + 状态 + 待审批数 + 一句概括。没有假“点开”按钮——
         # SDK 视图没有 JS 运行时，展开哪张由后端按风险决定。
         pending = f" · {len(card.approvals)} 个待审批" if card.approvals else ""
-        risk_badge = (
-            '<span class="badge risk">高风险</span>'
-            if any(row.action_class in IRREVERSIBLE_CLASSES
-                   or row.rule == "discard"
-                   for row in card.approvals) else ""
+        real_high_risk = any(
+            not row.dry_run and not row.target_missing
+            and (row.action_class in IRREVERSIBLE_CLASSES or row.rule == "discard")
+            for row in card.approvals
         )
+        all_dry = bool(card.approvals) and all(row.dry_run for row in card.approvals)
+        all_missing = bool(card.approvals) and all(row.target_missing for row in card.approvals)
+        if real_high_risk:
+            risk_badge = '<span class="badge risk">建议拒绝</span>'
+        elif all_dry:
+            risk_badge = '<span class="badge done">只预览</span>'
+        elif all_missing:
+            risk_badge = '<span class="badge done">提交时不存在</span>'
+        elif any(row.opaque_target or row.uncertain for row in card.approvals):
+            risk_badge = '<span class="badge wait">先确认</span>'
+        elif any(not row.dry_run and not row.target_missing for row in card.approvals):
+            risk_badge = '<span class="badge wait">需确认</span>'
+        else:
+            risk_badge = ""
         detail = card.doing or card.summary
         summary = f" · {html.escape(detail)}" if detail else ""
         return (
@@ -568,16 +622,27 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
                   if card.doing else "")
     where_html = _cwd_html(card.workspace)
     asks = "".join(_ask_html(row) for row in card.approvals)
-    high_risk = any(
-        row.risk in ("critical", "high")
-        or row.rule == "discard"
-        or row.action_class in IRREVERSIBLE_CLASSES
+    real_high_risk = any(
+        not row.dry_run and not row.target_missing
+        and (row.risk in ("critical", "high")
+             or row.rule == "discard"
+             or row.action_class in IRREVERSIBLE_CLASSES)
         for row in card.approvals
     )
-    risk_html = (
-        '<div class="risk-banner">⚠ 高风险：当前请求正在等你确认。</div>'
-        if high_risk else ""
-    )
+    all_dry = bool(card.approvals) and all(row.dry_run for row in card.approvals)
+    all_missing = bool(card.approvals) and all(row.target_missing for row in card.approvals)
+    if real_high_risk:
+        risk_html = '<div class="risk-banner">本地规则：建议拒绝</div>'
+    elif all_dry:
+        risk_html = '<div class="notice-banner">只预览，不删除。</div>'
+    elif all_missing:
+        risk_html = '<div class="notice-banner">提交时目标不存在。</div>'
+    elif any(row.opaque_target or row.uncertain for row in card.approvals):
+        risk_html = '<div class="notice-banner">目标或命令不确定，先确认。</div>'
+    elif any(not row.dry_run and not row.target_missing for row in card.approvals):
+        risk_html = '<div class="notice-banner">本地规则：谨慎确认。</div>'
+    else:
+        risk_html = ""
     return (f'<div class="session expanded {css}">'
             f'<p class="who">{who}'
             f'<span class="badge {css}">{label}</span></p>'
@@ -585,8 +650,11 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
 
 
 def _ask_html(row: ApprovalRow) -> str:
-    line = html.escape("；".join(row.actions[:2]) if row.actions
-                       else row.text or "未知工具")
+    raw_line = "；".join(row.actions[:2]) if row.actions else row.text or "未知工具"
+    line = html.escape(raw_line)
+    line = line.replace("/", "/<wbr>").replace("\\", "\\<wbr>")
+    if len(raw_line) > 180:
+        line = html.escape(raw_line[:177] + "…").replace("/", "/<wbr>").replace("\\", "\\<wbr>")
     badge = _risk_badge(row)
     if row.uncertain:
         badge += '<span class="badge risk">解析不确定</span>'

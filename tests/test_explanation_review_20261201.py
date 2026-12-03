@@ -11,6 +11,7 @@ from plugin.plugins.agent_deskmate.model_advice import (
     STATE_INVALID,
     STATE_OK,
     ExplanationReview,
+    ModelAdvisor,
     build_explanation_prompt,
     parse_explanation_review,
 )
@@ -32,15 +33,63 @@ def _pending() -> PendingApproval:
 def test_explanation_review_parses_strict_json() -> None:
     review = parse_explanation_review(json.dumps({
         "summary": "删除探针目录",
+        "task_evidence": "用户要求检查未跟踪文件",
         "necessity": "目标不存在，没必要执行",
         "origin": "可能是审批联调，推测",
         "retention": "不存在，无保留问题",
         "recommendation": "deny",
         "reason": "没有实际收益",
+        "alternative": "先使用 git status 查看",
     }, ensure_ascii=False))
     assert review.state == STATE_OK
     assert review.summary == "删除探针目录"
+    assert review.task_evidence == "用户要求检查未跟踪文件"
+    assert review.alternative == "先使用 git status 查看"
     assert review.recommendation == "deny"
+
+
+def test_real_model_adapter_preserves_task_evidence_fields(monkeypatch) -> None:
+    payload = {
+        "summary": "删除构建目录",
+        "task_evidence": "用户要求清理构建产物",
+        "necessity": "这是任务的一部分",
+        "alignment": "与任务一致",
+        "recommendation": "deny",
+        "reason": "目录仍被任务使用",
+        "alternative": "先删除 dist 目录",
+    }
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return json.dumps({"choices": [{"message": {"content": json.dumps(payload, ensure_ascii=False)}}]}).encode("utf-8")
+
+    monkeypatch.setattr("urllib.request.urlopen", lambda *_args, **_kwargs: Response())
+    advisor = ModelAdvisor(protocol="openai", base_url="https://example.test/v1",
+                           api_key="test", model="fake", enabled=True)
+    review = advisor.explain(tool_name="Bash", command="rm -rf build/",
+                             cwd=r"D:\repo", severity="critical", rule="delete",
+                             action_class="irreversible", facts="",
+                             intent={"user_task": "清理构建产物", "agent_lead": "删除 build"})
+    assert review.task_evidence == "用户要求清理构建产物"
+    assert review.alignment == "与任务一致"
+    assert review.alternative == "先删除 dist 目录"
+
+
+def test_explanation_prompt_redacts_context_secrets() -> None:
+    prompt = build_explanation_prompt(
+        tool_name="Bash", command="echo ok", cwd=r"D:\repo",
+        severity="notice", rule="", action_class="recoverable", facts="",
+        intent={"user_task": "token=sk-123456789", "agent_lead": "使用 GITHUB_TOKEN=ghp_abcdefghijklmnop"},
+    )
+    assert "sk-123456789" not in prompt
+    assert "ghp_abcdefghijklmnop" not in prompt
+    assert "***" in prompt
 
 
 def test_explanation_review_accepts_code_fence_and_normalises_recommendation() -> None:
@@ -102,17 +151,22 @@ def test_explain_html_renders_review_and_escapes_model_text() -> None:
         "does": "删除目录",
         "ask": "你还要吗？",
         "note": "事实",
-        "prompt_alignment": "无法核对初始 prompt",
+        "prompt_alignment": "符合用户检查未跟踪文件的任务",
         "review_summary": "<script>alert(1)</script>",
-        "review_necessity": "没必要",
+        "review_task_evidence": "用户要求检查未跟踪文件",
+        "review_necessity": "<script>alert(1)</script>",
+        "review_alternative": "先使用 git status 查看",
         "review_origin": "联调探针",
         "review_retention": "无保留价值",
         "review_recommendation": "deny",
+        "review_model_recommendation": "deny",
         "review_reason": "目标不存在",
     }
     markup = build_explain_html(explanation)
     assert "模型复核" in markup
-    assert "与初始任务" in markup
+    assert "任务匹配" in markup
+    assert "任务依据" in markup
+    assert "更安全做法" in markup
     assert "建议拒绝" in markup
     assert "<script>" not in markup
     assert "&lt;script&gt;" in markup
@@ -120,6 +174,7 @@ def test_explain_html_renders_review_and_escapes_model_text() -> None:
 
 def test_explanation_review_is_cached_and_high_risk_allow_is_not_adopted() -> None:
     pending = _pending()
+    pending.target_missing = False
     pending.analysis = analyze_command("PATH=. rm -rf D:/probe", r"C:\work")
     calls = 0
 
@@ -170,6 +225,7 @@ def test_explanation_review_is_cached_and_high_risk_allow_is_not_adopted() -> No
     asyncio.run(host.approval_explain("r1", {}))
     assert calls == 1
     assert captured["review_recommendation"] == "unsure"
-    assert "未采纳" in captured["review_reason"]
-    assert "解析不确定" in captured["review_reason"]
-    assert "无法核对" in captured["prompt_alignment"]
+    assert "未采纳" in captured["review_rule_reason"]
+    assert "解析不确定" in captured["review_rule_reason"]
+    assert "prompt_alignment" not in captured
+    assert captured["review_necessity"] == ""

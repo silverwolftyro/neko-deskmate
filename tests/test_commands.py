@@ -313,6 +313,7 @@ def _explanation(**overrides) -> dict:
     base = dict(tool_name="Bash", tool_summary="Bash: rm -f x.txt",
                 working_directory=CWD, rule="delete", severity="critical",
                 command="rm -f D:/other/x.txt",
+                target_missing=False,
                 model_reason="只读命令，无副作用",
                 basis="工具 Bash；工作目录 %s；风险档 critical" % CWD,
                 model_note="当前只做提醒，未接入模型。安全兜底与模型无关。")

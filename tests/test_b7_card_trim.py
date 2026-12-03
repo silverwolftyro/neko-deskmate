@@ -50,7 +50,8 @@ def _text_lines(html: str) -> list[str]:
 def _card(**overrides) -> str:
     base = dict(subject="claude-code", tool_summary="Bash: rm -f x.txt",
                 session_id="800257f3", working_directory=WD,
-                command="rm -f D:/other/x.txt")
+                command="rm -f D:/other/x.txt",
+                target_missing=False)
     base.update(overrides)
     return build_card_html(**base)
 

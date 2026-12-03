@@ -427,7 +427,7 @@ def test_irreversible_warn_is_expanded_before_recoverable_critical() -> None:
     assert cards[0].session == "b"
     html = build_waiting_html(_state(cards))
     assert html.count('class="session expanded') == 1
-    assert "高风险" in html
+    assert "本地规则：建议拒绝" in html
 
 
 def test_a_recoverable_notice_request_has_no_banner() -> None:

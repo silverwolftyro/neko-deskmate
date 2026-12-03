@@ -494,6 +494,20 @@
                 "detailed"
               ]
             },
+            "explain_include_context": {
+              "type": "boolean",
+              "title": "Include conversation context in review",
+              "description": "Claude Code only. When on, reviewing a request sends your latest real message and the agent's preceding explanation (up to 500 characters each) to the review model. Nothing is saved. When off, the plugin does not read the transcript.",
+              "x-title-i18n": {
+                "en": "Include conversation context in review",
+                "zh-CN": "复核时附带对话上下文"
+              },
+              "x-description-i18n": {
+                "en": "Claude Code only. When on, reviewing a request sends your latest real message and the agent's preceding explanation (up to 500 characters each) to the review model. Nothing is saved. When off, the plugin does not read the transcript.",
+                "zh-CN": "仅 Claude Code。开启后，复核请求时会把你最近一条真实消息和 agent 调用前的一段说明（各至多 500 字）发给复核模型，不保存。关闭时插件完全不读转录文件。"
+              },
+              "default": false
+            },
             "broadcast_speak": {
               "type": "boolean",
               "title": "Broadcast style",

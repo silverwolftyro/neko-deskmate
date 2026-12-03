@@ -14,9 +14,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import socket
+import subprocess
 import threading
 import time
 import urllib.error
@@ -67,6 +69,7 @@ from plugin.plugins.agent_deskmate.approval import (
     AuthorizationRecord,
     PendingApproval,
     _command_of,
+    _command_text,
     advice_state,
     advice_text,
     assess_risk,
@@ -80,6 +83,7 @@ from plugin.plugins.agent_deskmate.approval import (
     build_explain_html,
     build_request,
     build_result_html,
+    classify_command,
     effective_max_severity,
     explain_request,
     hook_response,
@@ -360,6 +364,46 @@ def test_argv_round_trip_preserves_argument_boundaries() -> None:
     assert shlex.split(text) == argv
     # 分号在参数里，不能凭空变成一条删除命令
     assert assess_risk("Bash", {"command": argv}, r"D:\demo")[1] != "delete"
+
+
+def test_windows_argv_display_and_classification_use_separate_representations() -> None:
+    argv = [r"C:\Tools\rm.exe", "-rf", "D:\\other\\dir\\", "", 'a"b',
+            "x; rm -rf ~"]
+    windows_text = _command_text(argv, platform="nt")
+    assert windows_text == subprocess.list2cmdline(argv)
+    # 展示给 Windows 用户的文本不能反送 POSIX 分类器；分类必须消费原 argv。
+    assert _command_of({"command": argv}) == shlex.join(argv)
+    request = build_request({
+        "tool_name": "shell",
+        "tool_input": {"command": argv},
+        "cwd": r"D:\demo\proj",
+    })
+    assert request.command_argv == tuple(argv)
+    expected_display = (subprocess.list2cmdline(argv)
+                        if os.name == "nt" else shlex.join(argv))
+    assert request.full_command == expected_display
+    classified = classify_command(
+        request.full_command, request.working_directory, argv=request.command_argv)
+    assert (classified.severity, classified.rule,
+            classified.action_class) == (
+                "critical", "delete", ACTION_CLASS_IRREVERSIBLE)
+
+
+def test_invalid_argv_is_fail_closed_end_to_end() -> None:
+    for argv in ([], ["rm", 1], ["rm", ["nested"]]):
+        request = build_request({
+            "tool_name": "shell",
+            "tool_input": {"command": argv},
+            "cwd": r"D:\demo\proj",
+        })
+        assert request.command_argv is None
+        classified = classify_command(
+            request.full_command, request.working_directory,
+            argv=request.command_argv)
+        assert (classified.severity, classified.rule,
+                classified.action_class, classified.tier) == (
+                    "warn", "unclear", ACTION_CLASS_RECOVERABLE, TIER_UNKNOWN)
+        assert "invalid_command" in classified.analysis.reasons
 
 
 def test_argv_bash_code_string_keeps_newlines_and_remains_a_delete() -> None:
@@ -1502,7 +1546,8 @@ def _card(**overrides) -> str:
     base = dict(subject="claude-code", tool_summary="Bash: rm -f x.txt",
                 session_id="800257f3", working_directory=r"D:\demo",
                 command="rm -f D:/other/x.txt",
-                advice_state=ADVICE_STATE_READY)
+                advice_state=ADVICE_STATE_READY,
+                target_missing=False)
     base.update(overrides)
     return build_card_html(**base)
 
@@ -1521,9 +1566,9 @@ def test_card_html_has_only_what_the_decision_needs() -> None:
     # 2) 事实摘要行（§5.1：第一行必须是能扫读的事实，不是结论）
     assert 'class="fact"' in html
     assert "删除文件：D:/other/x.txt" in html
-    # 3) 允许/拒绝分别会怎样（§5.4/§5.7）
-    assert "允许 → 执行这次操作" in html
-    assert "拒绝 → 这次调用不执行" in html
+    # 3) 按钮语义自明，主卡不再重复“允许→执行 / 拒绝→不执行”
+    assert "允许 → 执行这次操作" not in html
+    assert "拒绝 → 这次调用不执行" not in html
     # 4) **不在主卡上的东西**（B7：空字段不占位，无价值不显示）
     assert "执行：" not in html, "执行者还压在卡片上（B7 搬去「这是什么」了）"
     assert "上游：" not in html, "上游还压在卡片上（B7 搬去「这是什么」了）"
@@ -1686,7 +1731,7 @@ def test_card_highlights_high_risk_in_red() -> None:
     """
     html = _card(action_class=ACTION_CLASS_IRREVERSIBLE)
     assert 'class="risk"' in html
-    assert "正在等待你确认" in html
+    assert "本地规则：建议拒绝" in html
     assert "任何配置都不会" not in html
     assert "永远不会" not in html
 

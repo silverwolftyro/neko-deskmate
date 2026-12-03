@@ -73,6 +73,14 @@ def test_long_path_is_compacted_but_full_path_is_one_click_away() -> None:
     assert "…" in compact_path(path)
 
 
+def test_single_long_path_segment_still_gets_details() -> None:
+    path = "D:\\" + ("a" * 180)
+    html = _card(working_directory=path, command="echo ok")
+    assert compact_path(path) != path
+    assert "看全部" in html
+    assert path in html
+
+
 def test_risk_banner_is_above_the_summary() -> None:
     html = _card(risk="critical", action_class="delete")
     assert html.index('class="risk"') < html.index('class="fact"')
@@ -125,6 +133,77 @@ def test_hub_sorts_the_highest_risk_first() -> None:
 def test_hub_never_offers_wide_authorization() -> None:
     row = _row(risk="notice")
     assert set(row.buttons) == {"once_r1", "deny_r1", "explain_r1"}
+
+
+def test_hub_high_risk_banner_gives_a_conclusion() -> None:
+    row = ApprovalRow(request_id="r1", text="Bash: rm -rf x",
+                      working_directory=r"D:\work\proj", risk="critical",
+                      rule="delete", action_class="irreversible")
+    card = SessionCard(agent="codex", session="s1", status="waiting",
+                       elapsed=10.0, summary="", approvals=(row,),
+                       workspace=r"D:\work\proj")
+    markup = build_waiting_html(WaitingState(cards=(card,), notices=()))
+    assert "本地规则：建议拒绝" in markup
+    assert "当前请求正在等你确认" not in markup
+
+
+def test_hub_dry_run_uses_neutral_preview_banner() -> None:
+    row = ApprovalRow(request_id="r1", text="git clean -ndX",
+                      working_directory=r"D:\work\proj", risk="warn",
+                      rule="discard", action_class="recoverable", dry_run=True)
+    card = SessionCard(agent="codex", session="s1", status="waiting",
+                       elapsed=10.0, summary="", approvals=(row,),
+                       workspace=r"D:\work\proj")
+    markup = build_waiting_html(WaitingState(cards=(card,), notices=()))
+    assert "只预览，不删除" in markup
+    assert 'class="notice-banner"' in markup
+    assert 'class="risk-banner"' not in markup
+
+
+def test_hub_mixed_dry_run_and_real_delete_does_not_claim_preview() -> None:
+    dry = ApprovalRow(request_id="r1", text="git clean -ndX",
+                      working_directory=r"D:\work\proj", risk="warn",
+                      rule="discard", action_class="recoverable", dry_run=True)
+    real = ApprovalRow(request_id="r2", text="Bash: rm -rf file.txt",
+                       working_directory=r"D:\work\proj", risk="warn",
+                       rule="delete", action_class="recoverable")
+    card = SessionCard(agent="codex", session="s1", status="waiting",
+                       elapsed=10.0, summary="", approvals=(dry, real),
+                       workspace=r"D:\work\proj")
+    markup = build_waiting_html(WaitingState(cards=(card,), notices=()))
+    assert "只预览，不删除" not in markup
+    assert "本地规则：谨慎确认" in markup
+
+
+def test_hub_missing_target_says_snapshot_not_noop() -> None:
+    row = ApprovalRow(request_id="r1", text="Bash: rm -rf D:/newdir",
+                      working_directory=r"D:\work\proj", risk="critical",
+                      rule="delete", action_class="irreversible", target_missing=True)
+    card = SessionCard(agent="codex", session="s1", status="waiting",
+                       elapsed=10.0, summary="", approvals=(row,),
+                       workspace=r"D:\work\proj")
+    markup = build_waiting_html(WaitingState(cards=(card,), notices=()))
+    assert "提交时目标不存在" in markup
+    assert "无需操作" not in markup
+
+
+def test_hub_long_path_stays_inside_card() -> None:
+    path = r"D:\demo\workspace\packages\application\frontend\src\features\agent-deskmate\plugin\plugins\agent_deskmate"
+    row = ApprovalRow(request_id="r1", text="Bash: rm -rf x",
+                      working_directory=path, risk="critical",
+                      rule="delete", action_class="irreversible",
+                      actions=(f"删除目录及其全部内容 {path}",))
+    card = SessionCard(agent="codex", session="s1", status="waiting",
+                       elapsed=10.0, summary="", approvals=(row,), workspace=path)
+    markup = build_waiting_html(WaitingState(cards=(card,), notices=()))
+    assert 'class="dir-text"' in markup
+    assert "完整目录" in markup
+    assert "<wbr>" in markup
+    assert "max-width: 100%" in WAITING_CSS
+    assert "overflow-x: hidden" in WAITING_CSS
+    assert "word-break: break-all" in WAITING_CSS
+    assert "-webkit-box" not in WAITING_CSS
+    assert "width: 100%; min-width: 0; box-sizing: border-box;" in WAITING_CSS
 
 
 def test_hub_collapsed_row_has_no_workspace_or_resume_dump() -> None:

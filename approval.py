@@ -74,6 +74,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import threading
 import time
 import uuid
@@ -105,19 +106,23 @@ from .commands import (
     all_action_phrases,
     all_action_phrases_from_analysis,
     analyze_command,
+    basename,
     card_action_split,
     card_action_split_from_analysis,
     card_lines,
     command_body_unknown,
+    command_from_argv,
     command_length,
     conclusion_for,
     delete_targets,
     destroys_irreversible_state,
     fact_line,
+    has_redirect,
     has_unreadable_code,
     parse_uncertainty,
     path_is_under,
     severity_for_tier,
+    simple_commands,
     translate,
     translate_segments,
 )
@@ -293,6 +298,18 @@ def uncertainty_text(reasons: tuple[str, ...] | list[str]) -> str:
     return "；".join(dict.fromkeys(labels))
 
 
+def _argv_of(tool_input: Any) -> tuple[str, ...] | None:
+    """返回合法的 argv 结构；字符串命令或非法形状返回 None。"""
+    if not isinstance(tool_input, dict):
+        return None
+    value = tool_input.get("command")
+    if not isinstance(value, (list, tuple)):
+        return None
+    if not value or any(not isinstance(item, str) for item in value):
+        return None
+    return tuple(value)
+
+
 def _command_of(tool_input: Any) -> str:
     """从 tool_input 里取命令原文。只认 ``command`` 一个键——不猜。
 
@@ -309,12 +326,15 @@ def _command_of(tool_input: Any) -> str:
     ``rm -rf /`` 会被静默放行、一张卡都不弹。真机探针实录：
     ``rule="-" severity="notice" decided_by="ai"``。
 
-    复用 ``_field_text``（``build_request`` 那边拼 ``tool_summary`` 用的就是它），
-    不在这儿写第二套拼接——两套判据各自错得一样，正是本项目明令禁止的那件事。
+    合法 argv 走 ``command_from_argv`` 的无损内部表示；展示用的平台渲染只在
+    ``_command_text`` / ``_full_command`` 那一层，不能反过来送进分类器。
     """
     if not isinstance(tool_input, dict):
         return ""
-    return _command_text(tool_input.get("command"))
+    argv = _argv_of(tool_input)
+    if argv is not None:
+        return command_from_argv(argv)
+    return _command_text(tool_input.get("command"), platform="posix")
 
 
 def _class_for_tier(tier: str) -> str:
@@ -334,8 +354,15 @@ class Classification:
 
 
 def classify_command(command: str, working_directory: str | None,
-                     analysis: Any | None = None) -> Classification:
-    """一条 Bash 命令的完整判定，连同统一事实快照一起返回。"""
+                     analysis: Any | None = None,
+                     argv: tuple[str, ...] | list[str] | None = None) -> Classification:
+    """一条 Bash 命令的完整判定，连同统一事实快照一起返回。
+
+    ``argv`` 存在时先消费原始参数结构，再生成无损的内部表示；展示用的
+    Windows 命令行不参与分类，避免反斜杠被 POSIX 词法器当转义。
+    """
+    if argv is not None:
+        command = command_from_argv(argv)
     analysis = analysis or analyze_command(command, working_directory)
     uncertain = not analysis.certain
     if analysis.has_delete:
@@ -778,6 +805,11 @@ class ApprovalRequest(BaseModel):
     # 卡片/解释卡/模型 prompt 统一用它，不再从 summary 反推。
     # **只在内存里流转**：任何出口（日志/审计）都要先过 broadcast.for_log。
     full_command: str = Field(default="", description="未经截断的命令原文，仅内存流转")
+    #: 原始 argv 结构。分类直接消费它，不把 Windows 展示文本反解析成命令。
+    command_argv: tuple[str, ...] | None = Field(
+        default=None, description="shell 工具的原始 argv，仅内存流转")
+    #: Claude Code hook 提供的转录路径。仅内存流转；是否读取由复核开关决定。
+    transcript_path: str = Field(default="", description="Claude Code 转录路径，仅内存流转")
     working_directory: str | None = Field(default=None, description="会话 cwd")
     agent: str = Field(default="claude-code", description="来源 Agent")
     # 上游进程链：谁拉起了这个 Agent。由中继在转发时爬进程树填
@@ -847,8 +879,12 @@ class PendingApproval:
         self.explain_card_id: str | None = None
         # 按需模型复核只跑一次；失败也缓存，避免用户连点重复烧 key。
         self.explain_review: dict[str, str] | None = None
+        # 缓存键包含上下文开关与转录路径，避免关闭开关后仍显示旧上下文。
+        self.explain_review_key: tuple[str, str] | None = None
         # 统一命令事实快照；分类、卡片、Hub 与解释复核共用，不重复解析。
         self.analysis: Any | None = None
+        #: 检查时唯一目标不存在。只用于展示，不改变风险档位与门控。
+        self.target_missing: bool = False
 
     @property
     def uncertain(self) -> bool:
@@ -913,6 +949,9 @@ class PendingApproval:
             "action_class": self.action_class,
             "uncertain": self.uncertain,
             "uncertainty_reasons": list(self.uncertainty_reasons),
+            "target_missing": self.target_missing,
+            "dry_run": _is_git_clean_dry_run(self.request.full_command, self.analysis),
+            "opaque_target": _target_is_opaque(self.analysis),
             "decision": self.decision,
             "decided_by": self.decided_by,
             "auto": self.auto,
@@ -927,13 +966,12 @@ def _clip(text: str, limit: int = 120) -> str:
 _INVALID_COMMAND = INVALID_COMMAND
 
 
-def _command_text(value: Any) -> str:
+def _command_text(value: Any, *, platform: str | None = None) -> str:
     """命令字段的保真表示：字符串原样，argv 逐参数安全引用。
 
-    argv 用空格硬拼会改变命令本身：``["printf","%s","x; rm -rf ~"]``
-    会被拼成一条真实删除命令；``["bash","-c","echo x\\nrm -rf ~"]``
-    也会丢掉 ``-c`` 脚本参数的边界。这里用 ``shlex.join`` 保留每个参数，
-    空参数、引号、分号和换行都不会被吞掉。
+    分类与展示**故意分开**：分类先把 argv 无损规范化成 POSIX 引号形式，
+    避免 Windows 反斜杠被 ``shlex`` 当转义；用户看到的文本则按运行平台
+    渲染，Windows 用 ``list2cmdline``，POSIX 用 ``shlex.join``。
 
     非法形状返回一个带 ``$`` 的哨兵，让统一的 ``parse_uncertainty``
     把它判为不确定命令，而不是静默退化成 notice 后自动放行。
@@ -943,7 +981,10 @@ def _command_text(value: Any) -> str:
     if isinstance(value, (list, tuple)):
         if not value or any(not isinstance(item, str) for item in value):
             return _INVALID_COMMAND
-        return shlex.join(list(value))
+        argv = list(value)
+        renderer = subprocess.list2cmdline if (platform or os.name) == "nt" \
+            else shlex.join
+        return renderer(argv)
     if value is None:
         return ""
     return _INVALID_COMMAND
@@ -1038,6 +1079,9 @@ def build_request(payload: Any) -> ApprovalRequest:
     data = payload if isinstance(payload, dict) else {}
     tool_name = str(data.get("tool_name") or "")
     tool_input = data.get("tool_input")
+    agent = _agent_of(data.get(AGENT_FIELD))
+    transcript_path = (str(data.get("transcript_path") or "")
+                       if agent == AGENT_CLAUDE_CODE else "")
     return ApprovalRequest(
         session_id=str(data.get("session_id") or ""),
         request_id=uuid.uuid4().hex[:12],
@@ -1049,8 +1093,10 @@ def build_request(payload: Any) -> ApprovalRequest:
         # 全文单独存一份：卡片、解释卡、模型 prompt 都用它，
         # 不再有人从截断的 summary 里反推命令。
         full_command=_full_command(tool_name, tool_input),
+        command_argv=_argv_of(tool_input),
+        transcript_path=transcript_path,
         working_directory=(str(data["cwd"]) if data.get("cwd") else None),
-        agent=_agent_of(data.get(AGENT_FIELD)),
+        agent=agent,
         upstream=_clean_upstream(data.get(UPSTREAM_FIELD)),
     )
 
@@ -1398,50 +1444,50 @@ def warning_key(risk_tier: str) -> str:
     return f"tier:{tier}"
 
 CARD_CSS = (
-    "section { padding: 12px; font-size: 13px; }"
-    "strong { display: block; margin-bottom: 6px; }"
-    "p { margin: 4px 0; }"
-    ".loc { color: #888; font-size: 12px; }"
-    # 动作行：第一行，说得最直白，稍微大一点
-    ".act { font-size: 14px; margin: 8px 0 6px; }"
-    # 结论行：独立成行、加粗、置上（规格 P2）
-    ".verdict { font-size: 15px; margin: 8px 0 2px; }"
+    "section { padding: 12px; font-size: 13px; max-width: 100%;"
+    " overflow-wrap: anywhere; word-break: break-word; }"
+    "strong { display: block; margin-bottom: 6px; max-width: 100%;"
+    " overflow-wrap: anywhere; }"
+    "p { margin: 4px 0; max-width: 100%; overflow-wrap: anywhere;"
+    " word-break: break-word; }"
+    ".loc { color: #888; font-size: 12px; max-width: 100%;"
+    " overflow-wrap: anywhere; word-break: break-all; white-space: normal; }"
+    ".act { font-size: 14px; margin: 8px 0 6px; max-width: 100%;"
+    " overflow-wrap: anywhere; word-break: break-word; }"
+    ".verdict { font-size: 15px; margin: 8px 0 2px; max-width: 100%;"
+    " overflow-wrap: anywhere; word-break: break-word; }"
     ".verdict strong { display: inline; font-size: 15px; }"
-    # ── 「这是什么」四行的层次（2026-11-29）────────────────────────────
-    # 这四条 class 在 build_explain_html 里用了很久却一直**没有样式**，
-    # 于是整张卡是同一号灰字、同一个 13px——用户跳读时抓不到主次，
-    # 真机反馈"看不懂"里有一部分是这个，不是文字写得不好。
-    # 层次按"越能帮你做决定的越显眼"排，与渲染顺序一致。
-    # lead：最要紧的那句事实。加粗、稍大、留白隔开。
-    ".lead { font-size: 14px; font-weight: 600; margin: 10px 0 6px; }"
-    # why：为什么拦你。红色（与 .risk 同色）——它是抬高风险的那几项。
-    ".why { color: #c0392b; margin: 6px 0; }"
-    # also：让人安心的那几项（"不递归"、文件大小）。**弱化**——
-    # 它跟 why 说的是两回事，混在一起读会自相矛盾，所以另起一行 + 灰。
-    ".also { color: #888; font-size: 12px; margin: 6px 0; }"
-    # ask：你只需要想什么。这张卡的核心一句——答完它就能决定了，
-    # 所以最显眼：加粗 + 浅底色框起来，跟上面的事实行分开。
+    ".lead { font-size: 14px; font-weight: 600; margin: 10px 0 6px;"
+    " max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }"
+    ".why { color: #c0392b; margin: 6px 0; max-width: 100%;"
+    " overflow-wrap: anywhere; word-break: break-word; }"
+    ".also { color: #888; font-size: 12px; margin: 6px 0; max-width: 100%;"
+    " overflow-wrap: anywhere; word-break: break-word; }"
     ".ask { font-size: 14px; font-weight: 600; background: #f7f7f8;"
-    " border-radius: 6px; padding: 8px 10px; margin: 10px 0 6px; }"
+    " border-radius: 6px; padding: 8px 10px; margin: 10px 0 6px;"
+    " max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }"
     ".review { border: 1px solid #e5e7eb; border-radius: 7px;"
-    " padding: 8px 10px; margin: 10px 0 6px; background: #fafafa; }"
-    ".review p { margin: 4px 0; }"
+    " padding: 8px 10px; margin: 10px 0 6px; background: #fafafa;"
+    " max-width: 100%; max-height: 320px; overflow: auto;"
+    " overflow-wrap: anywhere; word-break: break-word; }"
+    ".review p { margin: 4px 0; max-width: 100%; overflow-wrap: anywhere;"
+    " word-break: break-word; }"
     ".review .label { color: #666; font-weight: 600; }"
-    ".risk { color: #c0392b; font-size: 13px; margin: 6px 0; }"
-    # 徽标：红字递减之后的形态。单行、小号、不占正文——用户在第二次之后
-    # 就不再逐字读它，但它得一直在（安全提示不能因为看腻了就消失）。
+    ".risk { color: #c0392b; font-size: 13px; margin: 6px 0; max-width: 100%;"
+    " overflow-wrap: anywhere; word-break: break-word; }"
     ".badge { display: inline-block; color: #c0392b; font-size: 12px;"
     " border: 1px solid #c0392b; border-radius: 3px; padding: 0 6px;"
-    " margin: 6px 0 0; }"
-    ".src { color: #888; font-size: 12px; margin: 8px 0 2px; }"
-    ".hint { color: #aaa; font-size: 12px; margin-top: 8px; }"
-    # 完整命令：等宽 + 保留换行 + 自动换行。它是「这是什么」里唯一一段
-    # 原文，长命令可能几百字，不能把它撑破卡片。
+    " margin: 6px 0 0; max-width: 100%; overflow-wrap: anywhere; }"
+    ".src { color: #888; font-size: 12px; margin: 8px 0 2px; max-width: 100%;"
+    " overflow-wrap: anywhere; word-break: break-all; white-space: normal; }"
+    ".hint { color: #aaa; font-size: 12px; margin-top: 8px; max-width: 100%;"
+    " overflow-wrap: anywhere; word-break: break-word; }"
     ".cmd { font-family: Consolas, 'Courier New', monospace; font-size: 12px;"
     " white-space: pre-wrap; word-break: break-all; background: #f5f5f5;"
     " border-left: 3px solid #ccc; padding: 6px 8px; margin: 6px 0;"
-    " max-height: 240px; overflow: auto; }"
-    "button { margin: 8px 8px 0 0; padding: 6px 18px; }"
+    " max-height: 240px; overflow: auto; max-width: 100%; }"
+    "pre, code { max-width: 100%; overflow-wrap: anywhere; word-break: break-all; }"
+    "button { margin: 8px 8px 0 0; padding: 6px 18px; max-width: 100%; }"
 )
 
 
@@ -1458,42 +1504,75 @@ def _minutes(seconds: float) -> str:
     return f"约 {minutes} 分钟"
 
 
-def file_facts(command: str) -> str:
-    """从命令里取第一个目标，报它在不在、多大。
-
-    2026-11-24 真机验收 §5.1 建议补的"文件事实"。**刻意只做这两项**：
-
-    * 「在不在 / 多大」——``os.stat`` 一次就有，失败就返回空串；
-    * 「有没有被 git 跟踪」要跑 ``git`` 或解析 ``.git``，那是子进程 +
-      路径猜测，而猜错的代价是把"未跟踪"说成"已跟踪"（用户据此判断能不能恢复）；
-    * 「能不能恢复」是**判断**不是事实，词典的原则是不猜。
-
-    **任何异常都返回空串**：目标可能是通配符（``*.log``）、可能已经被删了、
-    可能是 Agent 编造出来的路径。报不出来就不报——卡片上少一项没关系，
-    把 stat 的异常冒到卡片渲染会让整张卡消失，那才是事故。
-
-    **stat 用没截过的目标**（``CommandFacts.raw_targets``，2026-11-29）：
-    ``targets`` 是给人看的，被截到 80 字，而 Windows 上超过 79 字的路径
-    遍地都是。拿截过的路径去 stat 必然"不存在"，于是卡片第一行会说出
-    「这个目标现在不存在，真跑起来也删不掉东西」——文件明明在，
-    那是在一张高危审批卡上给用户假安慰。
-    """
+def _single_absolute_target(command: str) -> str:
+    """只在命令恰好有一个字面绝对目标时返回它；多目标/通配符一律不猜。"""
+    # 重定向、赋值和解析不确定性都可能带来删除之外的副作用；此时不能
+    # 用“删除目标不存在”把整条命令描述成空操作。
+    if has_redirect(command) or "<" in command or ">" in command:
+        return ""
+    if parse_uncertainty(command):
+        return ""
+    # 复合命令里，前置动作可能创建/修改目标；存在性检查整体弃权。
+    if len(simple_commands(command)) != 1:
+        return ""
     try:
-        facts = translate_segments(command)
-        if not facts:
-            return ""
-        target = ((facts[0].raw_targets or facts[0].targets)[0]
-                  if (facts[0].raw_targets or facts[0].targets) else "")
-        if not target:
-            return ""
-        path = Path(target)
-        if not path.is_absolute():
-            return ""           # 相对路径的基准不确定，不猜
-        if not path.exists():
+        fact_targets = [target for fact in translate_segments(command)
+                        for target in (fact.raw_targets or fact.targets)]
+        delete_targets_list = list(delete_targets(command))
+    except (OSError, ValueError, TypeError):
+        return ""
+    # ``delete_targets`` 会把简单的 ``X=...; rm "$X"`` 还原成字面路径，
+    # 但展示层不能据此声称“目标不存在”：变量在别的命令形状里可能指向别处。
+    # 原始目标含替换语法时，存在性检查整体弃权。
+    if any(any(char in str(target) for char in "$`%!") for target in fact_targets):
+        return ""
+    # PowerShell/cmd 的完整目标由 Windows 翻译器保留；通用删除分词会把
+    # 括号、空格拆掉。Windows 删除命令认翻译器结果，POSIX rm 仍逐目标保守处理。
+    windows_heads = {"remove-item", "del", "erase", "rd", "rmdir", "ri"}
+    heads = {basename(body[0]) for body in simple_commands(command) if body}
+    if len(fact_targets) == 1 and heads & windows_heads:
+        targets = fact_targets
+    elif (len(fact_targets) == 1 and len(delete_targets_list) > 1
+          and " ".join(delete_targets_list) == fact_targets[0]):
+        targets = fact_targets
+    else:
+        targets = delete_targets_list or fact_targets
+    if len(targets) != 1:
+        return ""
+    target = str(targets[0] or "")
+    if not target or any(char in target for char in "*?[]$`%!"):
+        return ""
+    try:
+        return target if Path(target).is_absolute() else ""
+    except (OSError, ValueError):
+        return ""
+
+
+def single_target_missing(command: str) -> bool:
+    """检查时是否只有一个目标且它不存在。只用于展示，不改变门控档位。"""
+    target = _single_absolute_target(command)
+    if not target:
+        return False
+    try:
+        return not Path(target).exists()
+    except (OSError, ValueError):
+        return False
+
+
+def file_facts(command: str) -> str:
+    """从命令里取唯一目标，报它在不在、多大。
+
+    多目标、通配符、变量或相对路径一律返回空串：只看第一个目标会把
+    “第一个不存在、第二个存在”误报成整条命令无风险，那是假安慰。
+    """
+    target = _single_absolute_target(command)
+    if not target:
+        return ""
+    try:
+        if not Path(target).exists():
             return "目标不存在"
-        size = os.stat(target).st_size
-        return _human_size(size)
-    except (OSError, ValueError, IndexError):
+        return _human_size(os.stat(target).st_size)
+    except (OSError, ValueError):
         return ""
 
 
@@ -1535,12 +1614,16 @@ def compact_path(path: str, *, max_chars: int = 54) -> str:
     elif text.startswith("\\\\"):
         drive, rest = "\\\\", text[2:].lstrip("\\")
     parts = [part for part in rest.split("\\") if part]
-    if len(parts) <= 2:
+    if not parts:
         return text
     candidate = f"{drive}…\\" + "\\".join(parts[-2:])
     if len(candidate) <= max_chars:
         return candidate
-    return f"{drive}…\\{parts[-1]}"
+    tail = parts[-1]
+    room = max(4, max_chars - len(drive) - 3)
+    if len(tail) > room:
+        tail = tail[:room - 1] + "…"
+    return f"{drive}…\\{tail}"
 
 
 def build_card_html(*, subject: str, tool_summary: str, session_id: str,
@@ -1555,7 +1638,8 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
                     agent: str = "",
                     timeout_seconds: int | None = None,
                     uncertainty_reasons: tuple[str, ...] = (),
-                    analysis: Any | None = None) -> str:
+                    analysis: Any | None = None,
+                    target_missing: bool | None = None) -> str:
     """审批卡片的 HTML。纯函数——卡片文案是验收项，必须能单测。
 
     **只放决策需要的东西**（2026-11-22 真机反馈：原来半屏是免责声明与
@@ -1599,7 +1683,8 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     #
     # 容器（官方 box）：纵向排布，行距 5px
     box_style = ("display:flex;flex-direction:column;gap:5px;margin-top:6px;"
-                 "font-size:12px;line-height:1.45")
+                 "font-size:12px;line-height:1.45;max-width:100%;min-width:0;"
+                 "overflow-wrap:anywhere;word-break:break-word")
     # 按钮行（官方 ROW）：横排，不够宽就换行
     row_style = "display:flex;flex-wrap:wrap;gap:4px"
     # 按钮基准（官方 BUTTON）。``margin:0`` 是压 CARD_CSS 里 ``button`` 的
@@ -1626,9 +1711,10 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     # 全文在「这是什么」里——那条路是截断之后的退路，跟官方一样。
     clamp_style = ("overflow:hidden;display:-webkit-box;"
                    "-webkit-box-orient:vertical;-webkit-line-clamp:3;"
-                   "overflow-wrap:anywhere")
+                   "max-width:100%;overflow-wrap:anywhere;word-break:break-word;"
+                   "white-space:normal")
     # 不该截断的行：全文展示（官方 cwd 行就这一条）。
-    whole_style = "overflow-wrap:anywhere"
+    whole_style = "max-width:100%;overflow-wrap:anywhere;word-break:break-word;white-space:normal"
     # 段落清零外边距：行间距由容器的 gap 管。CARD_CSS 的 ``p{margin:4px 0}``
     # 会跟 gap 叠加，间距变成官方规格的两倍。
     flat_style = "margin:0"
@@ -1636,26 +1722,63 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     # 高风险警示（规格 §2 硬规则 3 + §17.2）。判据是**动作类别或极高危档**，
     # 不是规则名（C3）——规则名会随规则库变，警示不能跟着漏。
     # ``WarningPolicy`` 只决定它长成红字还是徽标，**不决定放不放行**。
+    file_fact = file_facts(command) if command else ""
+    dry_run = _is_git_clean_dry_run(command, analysis)
+    opaque_target = _target_is_opaque(analysis)
+    if opaque_target:
+        target_missing = False
+        file_fact = ""
+    if target_missing is False and file_fact == "目标不存在":
+        file_fact = ""
     high_risk = (action_class in IRREVERSIBLE_CLASSES
                  or rule == RULE_DISCARD
                  or SEVERITY_ORDER.get(risk, 0) >= SEVERITY_ORDER["critical"])
-    warn_kind = (warning or WarningPolicy()).kind() if high_risk else "none"
-    if warn_kind == "banner":
-        # 高风险是**置顶横幅**：带底色、永不折叠。用户从上往下扫，
-        # 先看到风险，再看简述，最后才到按钮。
+    if target_missing is None:
+        target_missing = rule == RULE_DELETE and "目标不存在" in file_fact
+    # 目标不存在只改变展示，不改分类与门控：检查时没有可删除内容，就不该
+    # 用红色高风险横幅制造矛盾；多目标/通配符不会走这条分支。
+    display_high_risk = high_risk and not target_missing and not dry_run
+    warn_kind = (warning or WarningPolicy()).kind() if display_high_risk else "none"
+    uncertain = bool(uncertainty_reasons) or (analysis is not None and not analysis.certain)
+    if dry_run:
+        warn_html = (f'<div class="notice" style="{flat_style};'
+                     'padding:7px 9px;border-radius:7px;'
+                     'background:var(--neko-hud-subtle-bg,rgba(0,0,0,.05));'
+                     'border:1px solid var(--neko-popup-border-color,#e5e7eb);'
+                     'color:var(--neko-popup-text-sub,#52525b);'
+                     f'{whole_style}">'
+                     '只预览，不删除。</div>')
+    elif target_missing:
+        warn_html = (f'<div class="notice" style="{flat_style};'
+                     'padding:7px 9px;border-radius:7px;'
+                     'background:var(--neko-hud-subtle-bg,rgba(0,0,0,.05));'
+                     'border:1px solid var(--neko-popup-border-color,#e5e7eb);'
+                     'color:var(--neko-popup-text-sub,#52525b);'
+                     f'{whole_style}">'
+                     '提交时目标不存在。</div>')
+    elif opaque_target or uncertain:
+        warn_html = (f'<div class="notice" style="{flat_style};'
+                     'padding:7px 9px;border-radius:7px;'
+                     'background:var(--neko-hud-subtle-bg,rgba(0,0,0,.05));'
+                     'border:1px solid var(--neko-popup-border-color,#e5e7eb);'
+                     'color:var(--neko-popup-text-sub,#52525b);'
+                     f'{whole_style}">'
+                     '目标路径不确定，先确认具体对象。' if opaque_target else
+                     '命令解析不确定，先确认命令。')
+    elif warn_kind == "banner":
         warn_html = (f'<div class="risk" style="{flat_style};'
                      'padding:7px 9px;border-radius:7px;'
                      'background:var(--neko-popup-error-bg,rgba(220,38,38,.08));'
                      'border:1px solid var(--neko-popup-error-border,rgba(220,38,38,.2));'
                      'color:var(--neko-popup-error,#dc2626);'
                      f'{whole_style}">'
-                     f"<strong>{_escape(WARNING_BANNER)}</strong></div>")
+                     '<strong>本地规则：建议拒绝</strong></div>')
     elif warn_kind == "badge":
         warn_html = (f'<div style="{flat_style};{whole_style}">'
                      '<span class="badge" style="'
                      'color:var(--neko-popup-error,#dc2626);'
                      'border-color:var(--neko-popup-error,#dc2626)">'
-                     f"{_escape(WARNING_BADGE)}</span></div>")
+                     '本地规则：谨慎确认</span></div>')
     else:
         warn_html = ""
     uncertainty_html = ""
@@ -1712,6 +1835,9 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
         card_action_split_from_analysis(analysis) if analysis is not None
         else card_action_split(command or tool_summary,
                                working_directory=working_directory))
+    if dry_run:
+        # 只读预览不需要再把“未知命令”凑成动作行；事实行已经说明会列出什么。
+        known_actions, unknown_count = [], 0
     all_known_actions = known_actions[:]
     # 2026-11-24 真机验收 §5.1：第一行必须是**能扫读的事实摘要**，
     # 不是「建议拒绝 / 属于高风险」。用户要决策的是「这个文件删了要不要紧」。
@@ -1722,10 +1848,15 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     # 「看不出它会影响什么」，而动作行已经写着「未识别的命令：npm run build」。
     # 同一件事说两遍、其中一遍还是空话，正是 B7 从卡片上删掉的那类内容。
     fact_html = ""
-    if lines["known"]:
-        summary = fact_line(command=command,
-                            working_directory=working_directory,
-                            file_facts=file_facts(command))
+    if lines["known"] or dry_run or opaque_target:
+        if dry_run:
+            summary = "列出 Git clean 会清理的未跟踪和被忽略文件。"
+        elif opaque_target:
+            summary = "目标路径不确定，需要确认具体对象。"
+        else:
+            summary = fact_line(command=command,
+                                working_directory=working_directory,
+                                file_facts=file_fact)
         fact_html = (f'<p class="fact" style="{flat_style};{clamp_style}">'
                      f"{_escape(summary)}</p>")
         # 事实行说的就是**最危险那一段**，所以动作行的第一条与它重复。
@@ -1755,16 +1886,13 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
             action_html = (
                 f'<p class="act" style="{flat_style};font-size:12px;{clamp_style}">'
                 f"{_escape(text)}</p>")
-    if not action_html and not lines["known"] and not total_actions:
+    if not action_html and not lines["known"] and not total_actions and not dry_run:
         action_html = (
             f'<p class="act" style="{flat_style};font-size:12px;{clamp_style}">'
             "⚠️ 这条命令本插件不认识</p>")
-    # 2026-11-24 真机验收 §5.4/§5.7：**允许/拒绝分别会怎样**要进正文。
-    # 原来它只出现在「这是什么」里，而用户点按钮之前就该知道。
-    # 这两句都已真机验证过（§5.5），可以写死。
-    outcome_html = (f'<p class="outcome" style="{flat_style};{clamp_style}">'
-                    "允许 → 执行这次操作；"
-                    "拒绝 → 这次调用不执行，会话继续</p>")
+    # 允许/拒绝的含义由按钮本身表达；主卡不再重复“允许→执行、拒绝→不执行”
+    # 这类零信息量说明。需要完整语义时看「这是什么」的折叠细节。
+    outcome_html = ""
     # 目录行（2026-11-30 补回，照官方 `app-nekopower-ask.js` 的
     # `task-ask-cwd`）。官方原话理由：「同一条命令在另一个项目里做的
     # 是另一件事，所以它要挨着被批准的东西说」——目录是决策依据。
@@ -1775,23 +1903,25 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     # 80 字以上的 Windows 路径被切一刀，用户就以为删的是别处。
     cwd_html = ""
     if working_directory:
-        compact = compact_path(working_directory)
+        compact = compact_path(working_directory, max_chars=48)
+        cwd_html = (
+            f'<div class="cwd" style="{flat_style};font-size:11px;opacity:.85;'
+            'max-width:100%;min-width:0;overflow:hidden;word-break:break-all;'
+            'white-space:normal">'
+            '<span style="display:block;max-width:100%;white-space:nowrap;overflow:hidden;'
+            'text-overflow:ellipsis">在目录 '
+            f"{_escape(compact)}</span>")
         if compact != working_directory:
-            cwd_html = (
-                f'<div class="cwd" style="{flat_style};font-size:11px;'
-                f'opacity:.85;{whole_style}">在目录 {_escape(compact)}'
-                '<details style="display:inline-block;margin-left:6px">'
-                '<summary style="cursor:pointer;'
+            cwd_html += (
+                '<details style="display:block;max-width:100%;margin-top:2px;'
+                'overflow-wrap:anywhere;word-break:break-all"><summary style="cursor:pointer;'
                 'color:var(--neko-popup-accent,#2a7bc4)">看全部</summary>'
                 '<code style="display:block;margin-top:4px;padding:6px 8px;'
                 'border-radius:6px;white-space:pre-wrap;word-break:break-all;'
                 'background:var(--neko-hud-subtle-bg,rgba(0,0,0,.06));'
                 'font:11px/1.5 Consolas,Menlo,monospace">'
-                f"{_escape(working_directory)}</code></details></div>")
-        else:
-            cwd_html = (f'<div class="cwd" style="{flat_style};font-size:11px;'
-                        f'opacity:.85;{whole_style}">在目录 '
-                        f"{_escape(working_directory)}</div>")
+                f"{_escape(working_directory)}</code></details>")
+        cwd_html += "</div>"
     # 结论行**置于最上**（规格 P2）：快速扫读时眼睛先落在哪里，
     # 结论就该在那里。P3 的四行样例把结论排在最后，与 P2 的"置于最上"冲突；
     # 这里按 P2 排，因为 P2 给了理由（误读），P3 只给了内容清单。
@@ -1941,7 +2071,7 @@ def _bottom_line(file_fact: str, qualifiers: list[str]) -> str:
     硬凑一句，比不说更糟（用户会把它当成又一句废话划过去）。
     """
     if "目标不存在" in file_fact:
-        return "这个目标现在不存在，真跑起来也删不掉东西。"
+        return "检查时目标不存在，当前没有可删除内容。"
     if "不可恢复" in qualifiers:
         # 只说"找不回来"——"没有回收站"由第二行 does 说，这儿重复一遍
         # 就是让用户读同一件事两次（真机截图：两行都带"不进回收站"）。
@@ -1972,6 +2102,83 @@ def _is_reassuring(qualifier: str) -> bool:
             or bool(_SIZE_QUALIFIER.match(qualifier)))
 
 
+def _target_is_opaque(analysis: Any | None) -> bool:
+    """删除目标含变量/命令替换时，不把它当可 stat 的字面路径。"""
+    if analysis is None:
+        return False
+    return any(
+        any(char in str(target) for char in "$`%!")
+        for fact in analysis.actions
+        for target in (fact.raw_targets or fact.targets)
+    )
+
+
+def _git_clean_body_is_dry_run(body: list[tuple[str, str]] | tuple) -> bool:
+    """单个 git clean 段是否带 ``--`` 前的 dry-run 标记。"""
+    if not body or basename(body[0]) != "git":
+        return False
+    index = 1
+    global_with_value = {
+        "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path",
+    }
+    global_flags = {
+        "--no-pager", "--paginate", "-p", "--bare", "--no-replace-objects",
+    }
+    while index < len(body):
+        word = body[index]
+        if word in global_with_value:
+            index += 2
+            continue
+        if word in global_flags or any(
+            word.startswith(prefix) for prefix in
+            ("-C", "-c", "--git-dir=", "--work-tree=", "--namespace=", "--exec-path=")
+        ):
+            index += 1
+            continue
+        break
+    if index >= len(body) or body[index] != "clean":
+        return False
+    args = body[index + 1:]
+    if "--" in args:
+        args = args[:args.index("--")]
+    index = 0
+    while index < len(args):
+        word = args[index]
+        if word in {"-e", "--exclude"}:
+            index += 2
+            continue
+        if word.startswith("--exclude=") or (word.startswith("-e") and len(word) > 2):
+            index += 1
+            continue
+        if (word == "--dry-run"
+                or (word.startswith("-") and not word.startswith("--") and "n" in word[1:])):
+            return True
+        index += 1
+    return False
+
+
+def _git_clean_dry_run_flags(command: str) -> list[bool] | None:
+    """按段返回 Git clean 预览标记；有替换/重定向/管道时弃权。"""
+    if has_redirect(command) or any(char in command for char in "$`|<>\r\n"):
+        return None
+    return [_git_clean_body_is_dry_run(body) for body in simple_commands(command)]
+
+
+def _is_git_clean_dry_run(command: str, analysis: Any | None) -> bool:
+    """整条命令恰好是一个无副作用的 ``git clean --dry-run`` 才是预览。
+
+    不能因为任意一段带 dry-run 就把复合命令整体降成预览：后面的删除、
+    命令替换或重定向仍会执行。解析不确定时一律不给出只读结论。
+    """
+    if analysis is not None and not analysis.certain:
+        return False
+    if len(simple_commands(command)) != 1:
+        return False
+    if has_redirect(command) or any(char in command for char in "$`|<>;\r\n"):
+        return False
+    return _git_clean_body_is_dry_run(simple_commands(command)[0])
+
+
 def plain_lines(*, command: str, action: str, target: str,
                 qualifiers: list[str], file_fact: str) -> dict[str, str]:
     """三句人话。**纯函数**，全部输入都来自既有事实。
@@ -1985,8 +2192,12 @@ def plain_lines(*, command: str, action: str, target: str,
     """
     known = bool(action) and "看不出" not in action
     name = _plain_target_name(target)
+    target_missing = "目标不存在" in file_fact
     if not known:
         does = "看不出这条命令会动什么东西。"
+    elif target_missing:
+        does = (f"命令想删除「{name}」，但它现在不存在。" if name
+                else "命令想删除的目标现在不存在。")
     else:
         phrase = _PLAIN_ACTION.get(action, action)
         does = (f"把「{name}」{phrase}" if name else phrase) + "。"
@@ -1999,8 +2210,8 @@ def plain_lines(*, command: str, action: str, target: str,
     # 顺序即优先级：目标不存在（这把"最坏"直接消掉）> 不可恢复 > 工作目录外。
     if not known:
         worst = ""
-    elif "目标不存在" in file_fact:
-        worst = "这个目标本来就不存在，放了也不会有后果。"
+    elif target_missing:
+        worst = "当前没有可删除内容，不会影响现有文件。"
     elif "不可恢复" in qualifiers:
         worst = "删了就找不回来，没有第二次机会。"
     elif "工作目录之外" in qualifiers:
@@ -2009,7 +2220,10 @@ def plain_lines(*, command: str, action: str, target: str,
         worst = ""
 
     # ── 第三句：你只需要想什么 ──
-    ask = _ASK_BY_ACTION.get(action, _UNKNOWN_ASK) if known else _UNKNOWN_ASK
+    if target_missing:
+        ask = "要继续这条空操作吗？"
+    else:
+        ask = _ASK_BY_ACTION.get(action, _UNKNOWN_ASK) if known else _UNKNOWN_ASK
     return {"does": does, "worst": worst, "ask": ask}
 
 
@@ -2026,7 +2240,8 @@ def explain_request(*, tool_name: str, tool_summary: str,
                     advice_state: str = ADVICE_STATE_FALLBACK,
                     agent: str = AGENT_CLAUDE_CODE,
                     uncertainty_reasons: tuple[str, ...] = (),
-                    analysis: Any | None = None) -> dict[str, str]:
+                    analysis: Any | None = None,
+                    target_missing: bool | None = None) -> dict[str, str]:
     """「这是什么」按钮的落点：解释，只说事实，不猜意图。
 
     主卡的正文只有四行（规格 P3），所以**会话 id、工作目录、超时说明、
@@ -2050,7 +2265,17 @@ def explain_request(*, tool_name: str, tool_summary: str,
     # 所以这儿合一：有一个就用它。``full_command`` 的定位是"给显示的那份"，
     # 拿它当事实来源不比拿 command 差。
     command = command or full_command
+    full_command = full_command or command
     who = agent_display(agent)
+    file_fact = file_facts(command) if command else ""
+    if target_missing is None:
+        target_missing = rule == "delete" and "目标不存在" in file_fact
+    elif target_missing is False and file_fact == "目标不存在":
+        file_fact = ""
+    opaque_target = _target_is_opaque(analysis)
+    if opaque_target:
+        target_missing = False
+        file_fact = ""
 
     if rule == "delete":
         # 2026-11-24 真机验收 §5.1/§5.2：原文「这是一次删除文件的操作，属于高风险。」
@@ -2062,7 +2287,7 @@ def explain_request(*, tool_name: str, tool_summary: str,
         # 「未识别的命令」，比"属于高风险"信息更少。调用方不传 command
         # 是正常路径（``tool_summary`` 就够建卡了）。
         summary = fact_line(command=command, working_directory=working_directory,
-                            file_facts=file_facts(command)) if command else ""
+                            file_facts=file_fact) if command else ""
         verdict = (summary if summary and "未识别" not in summary
                    else "这是一次删除文件的操作，属于高风险。")
         extra = "当前请求正在等待你确认。"
@@ -2107,6 +2332,7 @@ def explain_request(*, tool_name: str, tool_summary: str,
         "location": location,
         "note": ("以上是插件能讲准的事实。看不出来的地方不会替你猜——"
                  "要不要放行由你定。"),
+        "target_missing": "yes" if target_missing else "",
     }
     # ── 三句人话（2026-11-29） ──
     # 只加键不改既有键：这个输出结构有 6 个测试文件盯着，删键会连带改一堆
@@ -2123,15 +2349,37 @@ def explain_request(*, tool_name: str, tool_summary: str,
         command=command, action=(primary.action if primary else ""),
         target=(primary.targets[0] if primary and primary.targets else ""),
         qualifiers=qualifiers,
-        file_fact=file_facts(command) if command else "",
+        file_fact=file_fact,
     )
     explanation.update(lines)
-    # 「为什么拦你」：就是 verdict 括号里那几条，单独一行才能跳读。
-    # 2026-11-29 真机：`不递归` 和 `8.1 KiB` 曾和「工作目录之外」并列在这行里，
-    # 一条抬高风险、一条让人安心，混着读自相矛盾（用户原话"看不懂"）。
-    # 拆成两行：抬高的进 why，安心的进 also（没有就不出这一行）。
-    reassuring = [q for q in qualifiers if _is_reassuring(q)]
-    lifted = [q for q in qualifiers if q not in reassuring]
+    everything = (all_action_phrases_from_analysis(analysis)
+                  if analysis is not None
+                  else all_action_phrases(command, working_directory))
+    multi_action = len(everything) > 1
+    preview_flags = _git_clean_dry_run_flags(command) if multi_action else None
+    has_preview_segment = bool(preview_flags and any(preview_flags))
+    if multi_action:
+        if preview_flags and len(preview_flags) == len(everything):
+            everything = [
+                "预览 Git clean 会清理的未跟踪和被忽略文件"
+                if preview and "Git" in text and ("删除" in text or "清理" in text)
+                else text
+                for text, preview in zip(everything, preview_flags)
+            ]
+        else:
+            has_preview_segment = False
+        explanation["does"] = "这条命令包含多个动作：" + "；".join(
+            text.lstrip("⚠️ ") for text in everything)
+    # 目标不存在时不再展示“工作目录外 / 递归 / 不可恢复”这组反证：
+    # 它们描述的是“如果目标存在会怎样”，与当前事实并列只会制造矛盾。
+    reassuring = [] if target_missing else [
+        q for q in qualifiers
+        if _is_reassuring(q) and q.strip() not in {"0 B", "0 字节"}
+    ]
+    lifted = [] if target_missing else [
+        q for q in qualifiers
+        if q not in reassuring and q.strip() not in {"0 B", "0 字节"}
+    ]
     explanation["why"] = "；".join(lifted)
     explanation["also"] = "；".join(reassuring)
     if uncertainty_reasons:
@@ -2141,17 +2389,27 @@ def explain_request(*, tool_name: str, tool_summary: str,
         )
     # **最要紧的事实放第一行**（Opus 5.5 第 1 条）。这次就是
     # 「这个目录现在不存在，真跑也删不掉东西」——它比"要删什么"更该先被看到。
-    explanation["bottom_line"] = _bottom_line(
-        file_facts(command) if command else "", qualifiers)
-    # 主卡没显示的那一截。**只补没看过的那部分**，不重复印全文——
-    # 尤其是 ``&&`` 后面接的，那正是用户真看不到的（Opus 5.5 第 4 条）。
-    # 切片按 ``command_length`` 的口径：它压平空白后计数，HUD 显示的前
-    # 80 字也是压平文本，所以这里同样压平再切，两边才对得上。
-    if command:
-        flat = " ".join(command.split())
-        if len(flat) > COMMAND_DISPLAY_MAX:
-            explanation["tail"] = flat[COMMAND_DISPLAY_MAX:]
-    # 完整命令原文（A 批 A1）：主卡只显示前 80 字，**全文在这里**。
+    explanation["bottom_line"] = _bottom_line(file_fact, qualifiers)
+    if _is_git_clean_dry_run(command, analysis):
+        explanation["dry_run"] = "yes"
+        explanation["bottom_line"] = "只预览，不删除。"
+        explanation["does"] = "列出 Git clean 会清理的未跟踪和被忽略文件。"
+        explanation["ask"] = "要继续查看这份预览吗？"
+        explanation["why"] = ""
+        explanation["also"] = ""
+    elif opaque_target:
+        explanation["bottom_line"] = "目标路径不确定，需要确认具体对象。"
+        explanation["why"] = "删除目标含变量或命令替换，插件无法确认它实际指向哪里。"
+        explanation["ask"] = "你知道这个目标最终指向哪里吗？"
+        explanation["also"] = ""
+    if multi_action:
+        explanation["bottom_line"] = (
+            "这条命令包含多个动作，不能只当作预览。" if has_preview_segment
+            else "这条命令包含多个动作，需要逐项确认。")
+        explanation["ask"] = (
+            "请逐项确认预览和后面的真实操作。" if has_preview_segment
+            else "请逐项确认每个动作。")
+    # 完整命令原文（A 批 A1）：主卡只显示前 80 字，全文在这里。
     # 等宽块 + 保留换行：多行脚本要照着原样读才判断得准。
     if full_command.strip():
         explanation["full_command"] = full_command
@@ -2167,9 +2425,6 @@ def explain_request(*, tool_name: str, tool_summary: str,
     # **剩下的在这里一条不少地列全**。主卡装不下不等于可以不知道——
     # 那是"没被描述的动作被默认批准"的另一种形式。
     if command.strip():
-        everything = (all_action_phrases_from_analysis(analysis)
-                      if analysis is not None
-                      else all_action_phrases(command, working_directory))
         if len(everything) > MAX_CARD_ACTIONS:
             explanation["all_actions"] = "；".join(
                 text.lstrip("⚠️ ") for text in everything)
@@ -2199,14 +2454,15 @@ def explain_request(*, tool_name: str, tool_summary: str,
     #   3. 第三态（「无法判断」）不显示：它没告诉用户任何新东西。
     # **闸门必须在渲染边界**：这个函数是纯函数，别的调用方漏了检查，
     # 一个没有依据的"建议允许"照样会印到卡上。
-    if (advice_state == ADVICE_STATE_READY
+    if (not target_missing
+            and advice_state == ADVICE_STATE_READY
             and conclusion in CONCLUSIONS
             and conclusion != CONCLUSION_UNSURE
             and not (command and command_length(command) > COMMAND_DISPLAY_MAX)):
         explanation["conclusion"] = f"模型的判断：{conclusion}"
-    if model_reason:
+    if model_reason and not target_missing:
         explanation["model_reason"] = f"模型给的理由：{model_reason}"
-    if basis:
+    if basis and not target_missing:
         explanation["basis"] = f"依据：{basis}"
     return explanation
 
@@ -2236,89 +2492,150 @@ def build_explain_html(explanation: dict[str, str]) -> str:
     **字典里的键一个没删**——删键会连带改 6 个测试文件里无关的断言。
     """
     parts = [f"<strong>{_escape(explanation['title'])}</strong>"]
-    # 第一行：最要紧的事实。**``worst`` 是它的备胎**——没有决定性事实时
-    # （例如工作目录内的可恢复删除）才轮到 worst 说话。两者不会同时出现
-    # 语义重复：bottom_line 命中时 worst 也是同一件事的另一种说法。
+    target_missing = explanation.get("target_missing") == "yes"
+    dry_run = explanation.get("dry_run") == "yes"
+    rule_conclusion = str(explanation.get("rule_conclusion") or "")
+    context_used = explanation.get("context_used") == "yes"
+    model_recommendation = str(explanation.get("review_model_recommendation") or "")
+    if context_used and not explanation.get("review_task_evidence"):
+        model_recommendation = ""
+    if dry_run:
+        display_conclusion = "可继续：只预览，不删除"
+    elif target_missing:
+        display_conclusion = "提交时目标不存在"
+    elif "目标路径不确定" in str(explanation.get("bottom_line") or ""):
+        display_conclusion = "先确认：目标路径不确定"
+    elif model_recommendation == "deny" and rule_conclusion == "建议拒绝":
+        display_conclusion = "建议拒绝：规则与模型一致"
+    elif model_recommendation == "allow" and rule_conclusion == "建议拒绝":
+        display_conclusion = "需你确认：规则与模型冲突"
+    elif model_recommendation == "deny" and rule_conclusion in {"可继续", "谨慎确认"}:
+        display_conclusion = "需你确认：规则与模型冲突"
+    elif rule_conclusion:
+        display_conclusion = f"本地规则：{rule_conclusion}"
+    else:
+        display_conclusion = ""
+    if display_conclusion:
+        parts.append(f'<p class="verdict"><strong>{_escape(display_conclusion)}</strong></p>')
     lead = explanation.get("bottom_line") or explanation.get("worst")
     if lead:
         parts.append(f"<p class=\"lead\">{_escape(lead)}</p>")
-    parts.append(f"<p>{_escape(explanation['does'])}</p>")
-    if explanation.get("why"):
-        parts.append(
-            f"<p class=\"why\">为什么拦你：{_escape(explanation['why'])}</p>")
-    # 让人安心的那几项（"不递归"、文件大小）。**单独一行、弱化**——
-    # 混在"为什么拦你"里读起来自相矛盾（真机那条把"不递归"和
-    # "工作目录之外"并列，用户原话"看不懂"）。
-    if explanation.get("also"):
-        parts.append(
-            f"<p class=\"also\">另外：{_escape(explanation['also'])}</p>")
-    # 你只需要想什么。单独一段 + 最显眼——这句答完用户就能决定了。
+    if not target_missing:
+        parts.append(f"<p>{_escape(explanation['does'])}</p>")
+        if explanation.get("why"):
+            parts.append(
+                f"<p class=\"why\">为什么拦你：{_escape(explanation['why'])}</p>")
+        if explanation.get("also"):
+            parts.append(
+                f"<p class=\"also\">另外：{_escape(explanation['also'])}</p>")
     parts.append(f"<p class=\"ask\">{_escape(explanation['ask'])}</p>")
-    # 模型的判断**排在 ask 之后、细节之前**。2026-11-29 从 details 里挪出来：
-    # 折在折叠块里等于几乎看不到，而它可能恰恰是用户最想看的那句。
-    # 仍然排在"你自己要判断什么"之后——0.6.24 的理由（"结论是别人的判断，
-    # 不该排在用户自己的依据前面"）不变，只是不再藏起来。
-    if explanation.get("conclusion"):
+    if not target_missing and explanation.get("conclusion"):
         parts.append(
             f"<p class=\"verdict\">{_escape(explanation['conclusion'])}</p>")
 
+    def review_value(key: str) -> str:
+        value = str(explanation.get(key) or "").strip()
+        if not value:
+            return ""
+        placeholders = (
+            "无法核对", "模型未给出对齐结论", "已提供用户当前任务",
+            "仅基于命令与本地事实", "是否还要保留，只有你能判断",
+        )
+        return "" if any(marker in value for marker in placeholders) else value
+
+    # 主区只保留能改变判断的内容：任务必要性 + 模型意见 + 本地规则结论。
+    # “它在做什么”与 does 重复；“无法判断”和占位句没有信息量，整段不渲染。
     review_rows: list[tuple[str, str]] = []
-    for key, label in (
-        ("review_summary", "它在做什么"),
-        ("review_necessity", "是否必要"),
-        ("review_origin", "怎么来的"),
-        ("review_retention", "还要保留吗"),
-        ("prompt_alignment", "与初始任务"),
-        ("uncertainty_note", "解析完整性"),
-    ):
-        value = explanation.get(key)
-        if value:
-            review_rows.append((label, value))
-    recommendation = explanation.get("review_recommendation", "")
-    recommendation_label = {
-        "allow": "建议允许", "deny": "建议拒绝", "unsure": "无法判断",
-    }.get(recommendation, "")
-    if recommendation_label:
-        review_rows.append(("模型建议", recommendation_label))
-    if explanation.get("review_reason"):
-        review_rows.append(("理由", explanation["review_reason"]))
-    if explanation.get("review_note"):
-        review_rows.append(("复核说明", explanation["review_note"]))
+    extra_review_rows: list[tuple[str, str]] = []
+    model_label = ""
+    if not target_missing:
+        context_used = explanation.get("context_used") == "yes"
+        task_evidence = review_value("review_task_evidence")
+        evidence_missing = context_used and not task_evidence
+        if task_evidence:
+            review_rows.append(("任务依据", task_evidence))
+        elif context_used:
+            bits = []
+            if explanation.get("context_user_task"):
+                bits.append(f"用户：{explanation['context_user_task']}")
+            if explanation.get("context_agent_lead"):
+                bits.append(f"Agent：{explanation['context_agent_lead']}")
+            if bits:
+                review_rows.append(("上下文摘录", "；".join(bits)))
+        if not evidence_missing:
+            alignment = review_value("prompt_alignment")
+            if alignment:
+                review_rows.append(("任务匹配", alignment))
+            necessity = review_value("review_necessity")
+            if necessity:
+                review_rows.append(("是否必要", necessity))
+            model_recommendation = explanation.get("review_model_recommendation", "")
+            model_label = {
+                "allow": "可继续", "deny": "建议拒绝",
+            }.get(model_recommendation, "")
+            recommendation = explanation.get("review_recommendation", "")
+            recommendation_label = {
+                "allow": "建议允许", "deny": "建议拒绝",
+            }.get(recommendation, "")
+            reason = review_value("review_reason")
+            rule_reason = review_value("review_rule_reason")
+            alternative = review_value("review_alternative")
+            dry_run = explanation.get("dry_run") == "yes"
+            if model_label:
+                if dry_run:
+                    review_rows.append(("模型意见", model_label))
+                elif recommendation_label:
+                    review_rows.append(("模型建议", recommendation_label))
+                    if reason:
+                        review_rows.append(("理由", reason))
+                else:
+                    review_rows.append(("模型意见", model_label))
+                    if rule_reason:
+                        review_rows.append(("本地规则", rule_reason))
+            if alternative:
+                review_rows.append(("更安全做法", alternative))
+            for key, label in (
+                ("review_origin", "怎么来的"),
+                ("review_retention", "还要保留吗"),
+                ("uncertainty_note", "解析完整性"),
+                ("review_note", "复核完整性"),
+            ):
+                value = review_value(key)
+                if value:
+                    extra_review_rows.append((label, value))
     if review_rows:
         rows = "".join(
             f'<p><span class="label">{_escape(label)}：</span>'
             f'{_escape(value)}</p>'
             for label, value in review_rows
         )
-        heading = ("模型复核（仅供参考，不代决）"
-                   if explanation.get("review_summary") else "复核范围")
+        heading = "模型复核" if model_label else "任务匹配"
         parts.append(f'<div class="review"><strong>{heading}</strong>'
                      + rows + "</div>")
 
+    # 细节只留用户可能需要核对的事实，不再复述通用审批语义或模型套话。
     detail: list[str] = []
-    if explanation.get("tail"):
-        # 主卡没显示的那一截。**只印没看过的那部分**，不重复全文——
-        # 尤其是 ``&&`` 后面接的，那正是用户真看不到的。
+    full_command = str(explanation.get("full_command") or "")
+    if full_command and command_length(full_command) > COMMAND_DISPLAY_MAX:
         detail.append(
-            f"<p class=\"tail\">上面没显示的部分：</p>"
-            f"<pre class=\"cmd\">{_escape(explanation['tail'])}</pre>")
+            '<p class="tail">完整命令：</p>'
+            f'<pre class="cmd">{_escape(full_command)}</pre>')
     if explanation.get("all_actions"):
         detail.append(
             f"<p>这条命令里还有这些动作："
             f"{_escape(explanation['all_actions'])}</p>")
-    if explanation.get("model_note"):
-        detail.append(f"<p class=\"src\">{_escape(explanation['model_note'])}</p>")
-    if explanation.get("model_reason"):
-        detail.append(
-            f"<p><strong>{_escape(explanation['model_reason'])}</strong></p>")
-    if explanation.get("basis"):
-        detail.append(f"<p class=\"hint\">{_escape(explanation['basis'])}</p>")
-    if explanation.get("timeout"):
-        detail.append(f"<p>{_escape(explanation['timeout'])}</p>")
+    if explanation.get("location"):
+        detail.append(f"<p class=\"src\">{_escape(explanation['location'])}</p>")
+    if extra_review_rows:
+        rows = "".join(
+            f'<p><span class="label">{_escape(label)}：</span>'
+            f'{_escape(value)}</p>'
+            for label, value in extra_review_rows
+        )
+        detail.append(f'<div class="review"><strong>补充</strong>{rows}</div>')
     if detail:
         parts.append("<details><summary>细节</summary>" + "".join(detail)
                      + "</details>")
-    parts.append(f"<p class=\"hint\">{_escape(explanation['note'])}</p>")
     return "<section>" + "".join(parts) + "</section>"
 
 
@@ -2773,12 +3090,16 @@ class ApprovalGateway:
         # 判定只跑一次，分类与统一事实快照一起保存；非命令工具保持默认低风险。
         if request.full_command:
             classified = classify_command(
-                request.full_command, request.working_directory)
+                request.full_command, request.working_directory,
+                argv=request.command_argv)
             record.severity = classified.severity
             record.rule = classified.rule
             record.action_class = classified.action_class
             record.risk_tier = classified.tier
             record.analysis = classified.analysis
+            record.target_missing = (
+                classified.rule == RULE_DELETE
+                and single_target_missing(request.full_command))
         with self._lock:
             self._records[record.key] = record
             self._prune_locked()

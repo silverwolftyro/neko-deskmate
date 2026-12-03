@@ -91,7 +91,7 @@ def test_events_registered() -> None:
         "model_test",
         "pending_list", "audit_list",
         "settings_set_roots", "settings_set_speak", "speak_test",
-        "settings_set_broadcast_review",
+        "settings_set_broadcast_review", "settings_set_explain_context",
         # 跑完/出事/在等的语音开关（2026-11-28）。它以前只在 toml 里，
         # 用户够不着——而它管的正是最侵入的那种输出。
         "settings_set_voice",

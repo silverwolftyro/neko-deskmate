@@ -86,6 +86,7 @@ from .approval import (
     DECIDED_BY_AI,
     DECIDED_BY_USER,
     DEFAULT_WARNING_FIRST_N,
+    RULE_DISCARD,
     VERBOSITIES,
     VERBOSITY_STANDARD,
     ApprovalGateway,
@@ -115,9 +116,11 @@ from .broadcast import (
     _light_key,
     broadcast_notice,
     describe_actor,
+    redact,
     render_text,
     speak,
 )
+from .cc_intent import read_cc_intent
 from .codex_hooksetup import (
     CC_RELAY_SCRIPT_NAME,
     CODEX_RELAY_SCRIPT_NAME,
@@ -402,6 +405,12 @@ def code_fingerprint(plugin_dir: Any) -> str:
 def _escape(text: str) -> str:
     """通用 HTML 转义。工具参数是 Agent 产的，不能当可信 HTML 直接拼。"""
     return _html.escape(str(text), quote=True)
+
+
+class ExplainContextUpdate(BaseModel):
+    """复核上下文开关的严格输入契约。"""
+
+    enabled: bool = Field(default=False, strict=True)
 
 
 class StatusReply(BaseModel):
@@ -715,6 +724,32 @@ def _verbosity_of(config: dict[str, Any]) -> str:
     raw = str(_approval_section(config).get("explain_verbosity")
               or VERBOSITY_STANDARD).strip().lower()
     return raw if raw in VERBOSITIES else VERBOSITY_STANDARD
+
+
+def _explain_context_enabled(config: dict[str, Any]) -> bool:
+    """复核是否附带 Claude Code 对话上下文。默认关，关闭时完全不读文件。"""
+    return _to_bool(_approval_section(config).get("explain_include_context"), False)
+
+
+def _rule_conclusion(rule: str, severity: str, action_class: str) -> str:
+    """说明卡与主卡共用同一套高风险口径。"""
+    if (rule == RULE_DISCARD or severity == "critical"
+            or action_class == "irreversible"):
+        return "建议拒绝"
+    if severity == "warn":
+        return "谨慎确认"
+    return "可继续"
+
+
+def _task_evidence_supported(evidence: str, intent: dict[str, str]) -> bool:
+    """任务证据必须是上下文中的逐字片段，不能只共享一个短前缀。"""
+    text = "".join(str(evidence or "").split()).lower()
+    if len(text) < 8:
+        return False
+    return any(
+        text in "".join(str(intent.get(key) or "").split()).lower()
+        for key in ("user_task", "agent_lead")
+    )
 
 
 def _advisor_from_config(config: dict[str, Any]) -> ModelAdvisor:
@@ -2478,6 +2513,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
             timeout_seconds=self._approval.timeout_seconds,
             uncertainty_reasons=pending.uncertainty_reasons,
             analysis=pending.analysis,
+            target_missing=pending.target_missing,
         )
         try:
             card = await self.ctx.create_card(
@@ -2608,9 +2644,17 @@ class AgentDeskmatePlugin(NekoPluginBase):
 
     async def _explanation_review(self, pending: Any) -> dict[str, str]:
         """「这是什么」的按需模型复核；只解释，绝不参与审批回填。"""
+        context_enabled = _explain_context_enabled(
+            getattr(self, "_last_config", {}) or {})
+        cache_key = (
+            "context" if context_enabled else "no-context",
+            pending.request.transcript_path if context_enabled else "",
+        )
         cached = getattr(pending, "explain_review", None)
-        if cached is not None:
+        if (cached is not None
+                and getattr(pending, "explain_review_key", None) == cache_key):
             return cached
+        intent = None
         advisor = self._advisor
         if advisor is None or not advisor.enabled:
             result = {"state": STATE_DISABLED,
@@ -2624,6 +2668,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 result = {"state": STATE_NO_KEY,
                           "note": "未配 key，无法做语义复核；仍可查看规则事实。"}
             else:
+                intent = None
+                if (pending.request.agent == AGENT_CLAUDE_CODE
+                        and context_enabled):
+                    intent = await asyncio.to_thread(
+                        read_cc_intent, pending.request.transcript_path)
                 loop = asyncio.get_running_loop()
                 try:
                     if self._advice_pool is not None:
@@ -2638,6 +2687,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
                                 action_class=pending.action_class,
                                 facts=local_facts_for(pending),
                                 uncertainty_reasons=pending.uncertainty_reasons,
+                                intent=intent,
                             ),
                         )
                     else:
@@ -2650,8 +2700,12 @@ class AgentDeskmatePlugin(NekoPluginBase):
                             action_class=pending.action_class,
                             facts=local_facts_for(pending),
                             uncertainty_reasons=pending.uncertainty_reasons,
+                            intent=intent,
                         )
                     result = review.as_dict()
+                    if (intent and result.get("task_evidence")
+                            and not _task_evidence_supported(result["task_evidence"], intent)):
+                        result["task_evidence"] = ""
                     if review.state != STATE_OK:
                         result["note"] = (
                             "模型复核失败，只展示规则层能讲准的事实。"
@@ -2665,10 +2719,17 @@ class AgentDeskmatePlugin(NekoPluginBase):
                                         type(exc).__name__, exc)
                     result = {"state": STATE_ERROR,
                               "note": "模型复核失败，只展示规则层事实。"}
+        result["context_used"] = "yes" if intent else "no"
+        if intent:
+            result["context_user_task"] = redact(
+                " ".join(str(intent.get("user_task") or "").split())[:180])
+            result["context_agent_lead"] = redact(
+                " ".join(str(intent.get("agent_lead") or "").split())[:180])
         pending.explain_review = result
-        self.logger.info("解释复核请求 {}：state={} model={}",
+        pending.explain_review_key = cache_key
+        self.logger.info("解释复核请求 {}：state={} model={} context={}",
                          pending.request.request_id, result.get("state", ""),
-                         result.get("model", ""))
+                         result.get("model", ""), result["context_used"])
         return result
 
     async def _settle_approval_card(self, pending: Any) -> None:
@@ -3083,17 +3144,34 @@ class AgentDeskmatePlugin(NekoPluginBase):
             upstream=pending.request.upstream,
             uncertainty_reasons=pending.uncertainty_reasons,
             analysis=pending.analysis,
+            target_missing=pending.target_missing,
         )
-        explanation["prompt_alignment"] = (
-            "无法核对：审批记录没有保存初始 prompt，不能据此判断是否偏离原任务。"
-        )
-        review = await self._explanation_review(pending)
+        # 目标不存在时本地事实已经足够，停止调用模型：让模型去解释一条
+        # 空操作，只会生成“可能用于探针”这类没有证据的废话。
+        if explanation.get("target_missing") == "yes":
+            review: dict[str, str] = {}
+        else:
+            review = await self._explanation_review(pending)
         explanation["review_summary"] = review.get("summary", "")
+        explanation["context_used"] = review.get("context_used", "no")
+        explanation["review_task_evidence"] = review.get("task_evidence", "")
         explanation["review_necessity"] = review.get("necessity", "")
+        explanation["review_alternative"] = review.get("alternative", "")
+        explanation["context_user_task"] = review.get("context_user_task", "")
+        explanation["context_agent_lead"] = review.get("context_agent_lead", "")
+        if review.get("context_used") == "yes":
+            alignment = review.get("alignment")
+            if alignment:
+                explanation["prompt_alignment"] = alignment
+        else:
+            # 没有对话上下文时，这两行不再用“无法核对 / 无法判断”占位。
+            explanation["review_necessity"] = ""
+            explanation.pop("prompt_alignment", None)
         explanation["review_origin"] = review.get("origin", "")
         explanation["review_retention"] = review.get("retention", "")
         explanation["review_reason"] = review.get("reason", "")
         recommendation = review.get("recommendation", "")
+        explanation["review_model_recommendation"] = recommendation
         if recommendation in {"allow", "deny", "unsure"}:
             safe, conflict = safe_conclusion(
                 recommendation, risk=pending.severity,
@@ -3103,19 +3181,22 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 "unsure" if conflict or getattr(pending, "uncertain", False)
                 else recommendation
             )
+            rule_reasons: list[str] = []
             if conflict:
-                explanation["review_reason"] = (
-                    explanation["review_reason"]
-                    + "；本地规则为高风险，未采纳模型的允许建议。"
-                ).strip("；")
+                rule_reasons.append("本地规则为高风险，未采纳模型的允许建议。")
             if getattr(pending, "uncertain", False):
-                explanation["review_reason"] = (
-                    explanation["review_reason"]
-                    + "；命令解析不确定，未采纳模型的允许建议。"
-                ).strip("；")
+                rule_reasons.append(
+                    "命令解析不确定，未采纳模型的允许建议。"
+                    if recommendation == "allow"
+                    else "命令解析不确定，模型建议仅供复核。"
+                )
+            if rule_reasons:
+                explanation["review_rule_reason"] = "；".join(rule_reasons)
         explanation["review_note"] = review.get("note") or (
             "仅基于命令与本地事实；是否还要保留，只有你能判断。"
         )
+        explanation["rule_conclusion"] = _rule_conclusion(
+            pending.rule, pending.severity, pending.action_class)
         await self._show_explain_card(pending, explanation)
         return Ok(explanation)
 
@@ -3325,6 +3406,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
             },
             authorized_scopes=scopes,
             explain_verbosity=str(approval_cfg.get("explain_verbosity") or "brief"),
+            explain_include_context=_explain_context_enabled(
+                getattr(self, "_last_config", {}) or {}),
             warning_emphasis=str(approval_cfg.get("warning_emphasis") or "first_n"),
             warning_first_n=int(approval_cfg.get("warning_first_n") or 3),
             speak=_to_bool(approval_cfg.get("broadcast_speak"), False),
@@ -3512,6 +3595,53 @@ class AgentDeskmatePlugin(NekoPluginBase):
                         + ("跑完 / 出事 / 在等会让猫娘念出来。"
                            if want else "这三类只出文字，角色不开口。"
                                         "（普通播报的复述另有一个开关。）")),
+        })
+
+    @ui.action(id="settings_set_explain_context",
+               label=tr("entry.settings_set_explain_context.name",
+                        default="保存复核上下文设置"))
+    @plugin_entry(
+        id="settings_set_explain_context",
+        name=tr("entry.settings_set_explain_context.name",
+                default="保存复核上下文设置"),
+        description=tr(
+            "entry.settings_set_explain_context.description",
+            default="仅 Claude Code：开启后，复核时会把你最近一条真实消息和 agent "
+                    "调用前的一段说明（各至多 500 字）发给复核模型，不保存。"
+                    "关闭时插件完全不读转录文件。",
+        ),
+        params=ExplainContextUpdate,
+    )
+    async def settings_set_explain_context(
+            self, params: ExplainContextUpdate | bool = False,
+            _ctx: dict | None = None):
+        """写 ``[agent_deskmate.approval].explain_include_context``。"""
+        want = params.enabled if isinstance(params, ExplainContextUpdate) \
+            else _to_bool(params, False)
+        try:
+            await self.config.set("agent_deskmate.approval.explain_include_context",
+                                  want, timeout=5.0)
+        except Exception as exc:
+            self.logger.error("写复核上下文开关失败：{}", type(exc).__name__)
+            return Err(SdkError("保存失败：{}".format(type(exc).__name__)))
+        # config.set 不触发宿 config_change；复核现读 self._last_config，必须当场同步。
+        config = getattr(self, "_last_config", {}) or {}
+        approval = config.get("approval")
+        if not isinstance(approval, dict):
+            approval = {}
+            config["approval"] = approval
+        approval["explain_include_context"] = want
+        self._last_config = config
+        self.logger.info("复核附带对话上下文已改为：{}", "开启" if want else "关闭")
+        return Ok({
+            "enabled": want,
+            "message": tr(
+                "entry.settings_set_explain_context.saved_on" if want
+                else "entry.settings_set_explain_context.saved_off",
+                default="已保存。下一次点「这是什么」生效；开启时会发送最近消息与"
+                        "agent 调用前说明，不保存。" if want else
+                        "已保存。插件完全不读 Claude Code 转录文件。",
+            ),
         })
 
     @ui.action(id="settings_set_broadcast_review",
