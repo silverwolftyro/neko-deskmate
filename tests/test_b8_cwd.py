@@ -117,8 +117,9 @@ def test_the_real_machine_case_no_longer_contradicts_itself() -> None:
                                                             "recoverable")
     # 播报侧（转录缺 cwd）：范围未知 → warn，不是 critical
     assert _broadcast_severity(command, cwd=None) == "warn"
-    # 任务书原例：两侧都是 notice，自洽
-    assert _broadcast_severity("rm -rf ./_b2nm/node_modules", cwd=None) == "notice"
+    # 任务书原例：缺 cwd 时不再猜它一定在工作区内，落范围未知 warn；
+    # 带 cwd 且在工作区内时仍是 notice。
+    assert _broadcast_severity("rm -rf ./_b2nm/node_modules", cwd=None) == "warn"
     assert assess_risk("Bash", {"command": "rm -rf ./_b2nm/node_modules"},
                        WD)[0] == "notice"
 

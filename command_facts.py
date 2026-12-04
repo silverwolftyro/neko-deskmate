@@ -1455,6 +1455,8 @@ def _is_temp_path(target: str) -> bool:
     raw = _shell_path_text(target)
     if not raw:
         return False
+    if _GLOB_CHARS_RE.search(raw):
+        return False
     if any(part == ".." for part in re.split(r"[\\/]+", raw)):
         return False
     normalised = _norm(raw)
@@ -1691,11 +1693,14 @@ def _literal_assignments(command: str) -> tuple[dict[str, str], frozenset[str]]:
         for raw, _norm in segment:
             if not is_assignment(raw):
                 continue
-            name, _, value = raw.partition("=")
+            name, append, value = raw.partition("+=")
+            is_append = bool(append)
+            if not is_append:
+                name, _, value = raw.partition("=")
             name = name.strip()
             if not name:
                 continue
-            if name in seen:
+            if is_append or name in seen:
                 uncertain.add(name)
                 out.pop(name, None)
             seen.add(name)
@@ -1938,8 +1943,12 @@ def _tier_of_one(target: str, working_directory: str | None) -> str:
     if _is_home_path(target) and not (_is_home_cache(target)
                                       and is_recoverable_target(target)):
         return TIER_EXTREME
+    # 标记目录只在会话工作区内享受降档；工作区外的 /opt/x/build、
+    # 其他用户家目录或 UNC 路径不能仅凭名字被当成可恢复。
     if is_recoverable_target(target):
-        return TIER_RECOVERABLE
+        if working_directory and _under(target, working_directory):
+            return TIER_RECOVERABLE
+        return TIER_SCOPE_UNKNOWN if not working_directory else TIER_EXTREME
     if not working_directory:
         # B8：**拿不到工作目录 ≠ 最坏**。老实现这里返回极高危，于是转录里
         # 每条缺 cwd 的删除都顶【严重】，而审批卡片（hook payload 带 cwd）

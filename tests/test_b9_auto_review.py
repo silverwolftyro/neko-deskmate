@@ -433,14 +433,21 @@ def test_non_recoverable_delete_never_enters_model_auto_review() -> None:
     (r"rm -rf build/\.\./src", "warn", "normal"),
     (r"rm -rf build/.\./src", "warn", "normal"),
     ("rm -rf build/.?/x", "warn", "normal"),
+    ("rm -rf build/{..,x}/src", "warn", "normal"),
+    ("rm -rf /tmp/{..,x}/etc", "critical", "extreme"),
     ("D=/; rm -rf $D; D=build", "critical", "extreme"),
     ("D=build; D=src; rm -rf $D", "critical", "extreme"),
+    ('D=build; D+=/..; rm -rf "$D"', "critical", "extreme"),
     ("rm -rf ~/build/..", "critical", "extreme"),
     ("rm -rf $HOME/build/..", "critical", "extreme"),
     ("rm -rf /usr/lib/node_modules", "critical", "extreme"),
     ("rm -rf /etc/build", "critical", "extreme"),
+    ("rm -rf /opt/x/build", "critical", "extreme"),
+    ("rm -rf /home/other/dist", "critical", "extreme"),
     (r"rm -rf C:\Windows\build", "critical", "extreme"),
     (r"rm -rf C:\Windows\Temp", "critical", "extreme"),
+    (r"rm -rf C:\Users\other\build", "critical", "extreme"),
+    (r"rm -rf \\server\share\node_modules", "critical", "extreme"),
     ("rmdir /s build/../src", "warn", "normal"),
     (r"Remove-Item -Recurse C:\Windows\build", "critical", "extreme"),
 ])
@@ -457,27 +464,40 @@ def test_a2349_quoted_escaped_and_system_targets_are_not_recoverable(
     assert eligible is False, why
 
 
-@pytest.mark.parametrize("target", [
-    "build",
-    r"D:\pkg\build",
-    r"\\server\share\node_modules",
-    "/usr-local/build",
-    r"C:\Windows-local\build",
-    "~/.npm",
-    "~/.cache",
-    "~/.m2",
-    "~/.gradle",
-    "~/.nuget",
+@pytest.mark.parametrize("target,working_directory", [
+    ("build", WD),
+    (r"D:\pkg\build", r"D:\pkg"),
+    (r"\\server\share\node_modules", r"\\server\share"),
+    ("/usr-local/build", "/usr-local"),
+    (r"C:\Windows-local\build", r"C:\Windows-local"),
+    ("~/.npm", WD),
+    ("~/.cache", WD),
+    ("~/.m2", WD),
+    ("~/.gradle", WD),
+    ("~/.nuget", WD),
 ])
-def test_a2349_legitimate_recoverable_targets_stay_low_tier(target: str) -> None:
-    """修复不能误伤普通项目目录、UNC 与既有家目录缓存例外。"""
-    result = classify_command(f'rm -rf -- "{target}"', WD)
+def test_a2349_legitimate_recoverable_targets_stay_low_tier(
+        target: str, working_directory: str) -> None:
+    """A2356：标记目录只在工作区内降档；UNC 也必须同 share。"""
+    result = classify_command(f'rm -rf -- "{target}"', working_directory)
     assert (result.severity, result.tier) == ("notice", "recoverable")
+
+
+def test_marker_directory_without_cwd_is_not_recoverable() -> None:
+    """A2356：没有工作目录时无法证明标记目录在授权范围内。"""
+    result = classify_command("rm -rf build", None)
+    assert result.tier != "recoverable"
 
 
 @pytest.mark.parametrize("command", [
     "rm -rf build/'..'/src",
+    "rm -rf build/{..,x}/src",
+    "rm -rf /tmp/{..,x}/etc",
+    'D=build; D+=/..; rm -rf "$D"',
     "rm -rf /usr/lib/node_modules",
+    "rm -rf /opt/x/build",
+    "rm -rf /home/other/dist",
+    r"rm -rf C:\Users\other\build",
     "rmdir /s build/../src",
     r"Remove-Item -Recurse C:\Windows\build",
 ])

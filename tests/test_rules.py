@@ -103,7 +103,11 @@ def test_delete_help_flag_is_exempt() -> None:
 
 
 def test_evaluate_delete_returns_hit() -> None:
-    hit = evaluate_delete("rm -rf build/", agent="claude-code", session="s1", ts="2026-11-21T00:00:00+00:00")
+    hit = evaluate_delete(
+        "rm -rf build/", agent="claude-code", session="s1",
+        ts="2026-11-21T00:00:00+00:00",
+        source=_source(command="rm -rf build/", working_directory=r"D:\demo\proj"),
+    )
     assert hit is not None
     assert hit.rule == RULE_DELETE
     # B2 之后严重度按**目标档位**定：`build/` 是可重建的构建产物目录，
@@ -503,8 +507,11 @@ def test_a_critical_segment_is_never_merged() -> None:
 
 def test_merging_takes_the_worst_severity() -> None:
     """合成后取最坏的档——不会因为另外几个是 notice 就降。"""
-    hits = evaluate_delete_segments("rm -rf build; rm -rf src", agent="a",
-                                    session="s")
+    hits = evaluate_delete_segments(
+        "rm -rf build; rm -rf src", agent="a", session="s",
+        source=_source(command="rm -rf build; rm -rf src",
+                       working_directory=r"D:\demo\proj"),
+    )
     assert {h.severity for h in hits} == {"notice", "warn"}
     merged = merge_multi_delete(hits)
     assert len(merged) == 1

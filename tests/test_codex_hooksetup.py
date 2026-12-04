@@ -132,6 +132,54 @@ def test_generated_codex_command_fails_open(
     assert json.loads(proc.stdout.decode("utf-8")) == {}
 
 
+def test_generated_codex_command_selfcheck_from_unrelated_cwd(tmp_path: Path) -> None:
+    """A2356：生成命令必须能从任意 cwd import 同目录 relay。"""
+    data = tmp_path / "data"
+    data.mkdir()
+    source = Path(codex_hooksetup.__file__).parent
+    for name in (CC_RELAY_SCRIPT_NAME, CODEX_RELAY_SCRIPT_NAME):
+        shutil.copy2(source / name, data / name)
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    handler = build_config(
+        script=data / CODEX_RELAY_SCRIPT_NAME, port=PORT,
+    )["hooks"][CODEX_HOOK_EVENT][0]["hooks"][0]
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONIOENCODING"}
+    proc = subprocess.run(
+        handler["commandWindows"] + " --selfcheck",
+        shell=True, executable=os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe"),
+        cwd=unrelated, input=b"{}", capture_output=True, timeout=15, env=env, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    payload = json.loads(proc.stdout.decode("utf-8"))
+    assert payload["ok"] is True
+    assert payload["agent"] == "codex"
+    assert Path(payload["relay"]).resolve() == (data / CC_RELAY_SCRIPT_NAME).resolve()
+
+
+def test_generated_codex_command_normal_path_fails_open_from_unrelated_cwd(
+        tmp_path: Path) -> None:
+    """正常路径也不能因为 cwd 变化静默丢失；死端口回退为空对象。"""
+    data = tmp_path / "data"
+    data.mkdir()
+    source = Path(codex_hooksetup.__file__).parent
+    for name in (CC_RELAY_SCRIPT_NAME, CODEX_RELAY_SCRIPT_NAME):
+        shutil.copy2(source / name, data / name)
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    handler = build_config(
+        script=data / CODEX_RELAY_SCRIPT_NAME, port=1,
+    )["hooks"][CODEX_HOOK_EVENT][0]["hooks"][0]
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONIOENCODING"}
+    proc = subprocess.run(
+        handler["commandWindows"], shell=True,
+        executable=os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe"),
+        cwd=unrelated, input=b"{}", capture_output=True, timeout=15, env=env, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    assert json.loads(proc.stdout.decode("utf-8")) == {}
+
+
 def test_legacy_direct_codex_command_is_still_recognised(tmp_path: Path) -> None:
     """升级替换不能只认新 runner 形状；旧装配也要能被卸载/替换。"""
     path = tmp_path / "hooks.json"

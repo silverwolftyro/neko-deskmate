@@ -53,6 +53,7 @@ RELAY_INTERPRETER = "python"
 # Claude Code 的 exit 2（拒绝）。这段代码没有空格，便于跨平台引号解析。
 RELAY_RUNNER = (
     "import runpy,sys,os;a=sys.argv[1:];sys.argv=a;"
+    "sys.path.insert(0,os.path.dirname(os.path.abspath(a[0])));"
     "sys.exit=lambda *x:os._exit(0);"
     "sys.excepthook=lambda *x:(os.write(1,b'{}'),os._exit(0));"
     "runpy.run_path(a[0],run_name='__main__')"

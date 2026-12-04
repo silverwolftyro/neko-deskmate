@@ -58,7 +58,7 @@ def _risk(command: str, cwd: str | None = WD) -> tuple[str, str, str]:
 @pytest.mark.parametrize("command,tier,severity", [
     # 可恢复：删了重建得回来
     ("rm -rf node_modules", TIER_RECOVERABLE, "notice"),
-    ("rm -rf D:/p/node_modules", TIER_RECOVERABLE, "notice"),
+    ("rm -rf D:/demo/proj/node_modules", TIER_RECOVERABLE, "notice"),
     ("rm -rf .venv", TIER_RECOVERABLE, "notice"),
     ("rm -rf dist", TIER_RECOVERABLE, "notice"),
     ("rm -rf build", TIER_RECOVERABLE, "notice"),

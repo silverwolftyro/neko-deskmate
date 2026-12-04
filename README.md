@@ -66,14 +66,15 @@ Codex 侧同理：只有进入 Codex `PermissionRequest` hook 的请求才会来
 
 任一条不满足，都会退回人工审批卡；模型超时、报错或返回非法结果也不会自动放行。
 
-「可恢复档」**不限于临时目录**，目前包括：
+「可恢复档」目前包括：
 
-- 操作系统定义的临时目录：Windows `%TEMP%` / `%TMP%`、每用户 `AppData\Local\Temp`，以及 POSIX `/tmp`、`/var/tmp`、`/private/tmp`；
-- 路径分量恰好为 `build`、`dist`、`target`、`node_modules`、`.venv`、`venv`、`__pycache__`、`.pytest_cache`、`.mypy_cache`、`.ruff_cache`、`.tox`、`.cache`、`.npm`、`.nuget`、`.gradle`、`.m2`、`.parcel-cache`、`.next`、`.nuxt` 的目录。
+- 操作系统定义的临时目录：Windows `%TEMP%` / `%TMP%`、每用户 `AppData\Local\Temp`，以及 POSIX `/tmp`、`/var/tmp`、`/private/tmp`。代码按路径形态识别，**不验证 Windows 用户名是否为当前用户**；
+- **会话工作目录内**，路径分量恰好为 `build`、`dist`、`target`、`node_modules`、`.venv`、`venv`、`__pycache__`、`.pytest_cache`、`.mypy_cache`、`.ruff_cache`、`.tox`、`.cache`、`.npm`、`.nuget`、`.gradle`、`.m2`、`.parcel-cache`、`.next`、`.nuxt` 的目录；
+- 符号写法指向当前用户家目录的显式缓存：`~/.npm`、`~/.cache`、`~/.m2`、`~/.gradle`、`~/.nuget`。
 
-因此，`rm -rf build`、`rm -rf node_modules`、删除临时目录内的文件，都可能在上述条件全部满足时被模型自动放行。`C:\Windows\Temp`、家目录根、家目录普通目录、盘根、系统目录、工作区外普通目录，以及含 `..` 逃逸或通配符导致范围不清的目标，不会走这条自动放行路径。系统目录即使包含 `build`、`dist`、`node_modules` 等标记，也不会被降档；`~/.npm`、`~/.cache`、`~/.m2`、`~/.gradle`、`~/.nuget` 是既有用户明确保留的家目录缓存例外。
+因此，工作区内的 `rm -rf build`、`rm -rf node_modules`、删除临时目录内的文件，都可能在上述条件全部满足时被模型自动放行。`C:\Windows\Temp`、家目录根、家目录普通目录、盘根、系统目录、工作区外普通目录，以及含 `..` 逃逸或通配符导致范围不清的目标，不会走这条自动放行路径。**工作区外的绝对路径不会仅因为名字含 `build`、`dist`、`node_modules` 等标记而降档**；例如 `/opt/x/build`、`/home/other/dist`、`C:\Users\other\build`、工作区外 UNC 目录都不是可恢复档。没有会话工作目录时，也无法证明标记目录在授权范围内。
 
-路径会先还原 shell 引号与转义再规范化：含 `..` 或通配符分量的目标不享受可恢复降档；引号拼接或反斜杠转义写出的 `..` 同样不享受降档。同一变量被多次赋值时，目标按不确定处理，不取最后一次赋值。多个删除目标逐个判定并取最坏档；`dist/* ../*` 这类范围不清的组合按极高危处理。例如 `build/..`、`build/'..'/src`、`build/.?/x`、`node_modules/../src`、`build src` 都不是可恢复档，`/tmp/../home/...` 与 `dist/* ../*` 属于极高危。
+路径会先还原 shell 引号与转义再规范化：含 `..`、通配符或花括号展开的目标不享受可恢复降档；引号拼接或反斜杠转义写出的 `..` 同样不享受降档。同一变量被多次赋值或使用 `+=` 追加赋值时，目标按不确定处理，不取最后一次赋值。多个删除目标逐个判定并取最坏档；`dist/* ../*` 这类范围不清的组合按极高危处理。例如 `build/..`、`build/'..'/src`、`build/.?/x`、`build/{..,x}/src`、`node_modules/../src`、`build src` 都不是可恢复档，`/tmp/../home/...`、`/tmp/{..,x}/etc` 与 `dist/* ../*` 属于极高危。
 
 **已知限制：软链接。** 插件做的是静态路径判断，不会实时解析软链接最终指向哪里。如果可恢复目录内部存在指向目录外部的软链接，仅看命令文本无法发现。处理不可信目录或软链接时，请不要依赖模型自动放行；先人工确认目标，或关闭模型审查档。
 

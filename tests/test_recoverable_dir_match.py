@@ -21,18 +21,13 @@
 一个完整分量），``rebuild-notes`` 不算（没有分量等于 ``build``）。
 含 ``..`` 的一律不认——``..`` 自己是一个分量，它不等于任何标记。
 
-## 刻意没做：containment 前置
+## A2356：containment 前置
 
-深审建议"先做 containment，只有工作区内或已知家目录缓存才降档"。
-**没做**，因为它会把 ``rm -rf ~/.npm`` / ``~/.cache`` / ``~/.m2``
-从 recoverable 抬到 EXTREME（``_is_home_or_root`` 现在排在 recoverable 前面），
-而那正是 0.6.22 以来一直在治的红字贬值。
-
-现在的立场是：**"可恢复"是目标的属性，不是位置的属性。**
-一个 ``node_modules`` 放在哪儿都重建得回来；而 B2 的"工作区外 → extreme"
-本意是给**认不出来**的目标兜底，不是给认得出来的目标升档。
-副作用记在案：``rm -rf D:/other/build``（别人项目的构建目录）仍是 notice。
-要改的话，正确形状是给家目录缓存开一个显式例外，不是全局把 containment 提前。
+深审建议“先做 containment，只有工作区内或已知家目录缓存才降档”。
+0.6.111 采纳这一条：``build`` / ``node_modules`` 等标记目录只有在会话
+工作区内才享受可恢复档；OS 临时目录与符号家目录缓存走显式例外。
+工作区外的 ``D:/other/build``、``/opt/x/build``、其他用户家目录不再仅因
+名字像构建产物而降档。
 """
 
 from __future__ import annotations
@@ -86,9 +81,21 @@ def _tier(target: str, cwd: str | None = CWD) -> str:
     "D:\\proj\\build\\",             # 尾反斜杠同上（raw 串不能以 \ 收尾）
     r"d:\PROJ\NODE_MODULES",         # 大小写不敏感
 ])
-def test_real_artifact_directories_stay_recoverable(target: str) -> None:
+def test_marker_paths_are_recognized(target: str) -> None:
     assert is_recoverable_target(target) is True, target
-    assert _tier(target) == TIER_RECOVERABLE, target
+
+
+@pytest.mark.parametrize("target,cwd", [
+    ("node_modules", CWD),
+    ("D:/work/proj/node_modules", CWD),
+    ("D:/p/node_modules", r"D:\p"),
+    (r"D:\pkg\node_modules\a", r"D:\pkg"),
+    ("D:\\proj\\build\\", r"D:\proj"),
+    (r"d:\PROJ\NODE_MODULES", r"D:\PROJ"),
+])
+def test_marker_directories_inside_the_workspace_are_recoverable(
+        target: str, cwd: str) -> None:
+    assert _tier(target, cwd) == TIER_RECOVERABLE, target
 
 
 # ── 2. C 条的三个症状 ─────────────────────────────────────────────────
@@ -161,29 +168,21 @@ def test_a_dotdot_that_resolves_back_inside_loses_the_downgrade() -> None:
     assert _tier("build/../dist") == TIER_NORMAL
 
 
-def test_an_artifact_directory_outside_the_workspace_stays_recoverable() -> None:
-    """``D:/other/build`` 仍是 notice——**这是刻意的立场，不是漏改**。
-
-    "可恢复"是目标的属性，不是位置的属性：一个 node_modules 放在哪儿
-    都重建得回来。B2 的"工作区外 → extreme"本意是给认不出来目标兜底。
-    要改成位置优先，得先给 ``~/.npm`` / ``~/.cache`` / ``~/.m2`` 开显式例外，
-    否则它们会被 ``_is_home_or_root`` 抬到 EXTREME——那是红字贬值。
-    """
+def test_an_artifact_directory_outside_the_workspace_is_extreme() -> None:
+    """A2356：标记名字不能让工作区外目录享受自动放行档。"""
     assert is_recoverable_target("D:/other/build") is True
-    assert _tier("D:/other/build") == TIER_RECOVERABLE
+    assert _tier("D:/other/build") == TIER_EXTREME
+    assert _tier("/opt/x/build") == TIER_EXTREME
+    assert _tier("/home/other/dist") == TIER_EXTREME
+    assert _tier(r"C:\Users\other\build") == TIER_EXTREME
 
 
 # ── 4. 拿不到工作目录时不猜 ────────────────────────────────────────────
 
 def test_without_a_working_directory_the_tier_is_scope_unknown() -> None:
-    """B8：知道要删什么、不知道在不在工作区外 → scope_unknown，不猜最坏。
-
-    **可恢复目标不受影响**：``node_modules`` 重建得回来这件事不需要知道
-    工作目录（与"可恢复是目标的属性"同一条立场）。拿不到 cwd 时
-    只有那些要靠位置说话的目标落到 scope_unknown。
-    """
-    assert _tier("build", None) == TIER_RECOVERABLE
-    assert _tier("node_modules", None) == TIER_RECOVERABLE
+    """A2356：没有 cwd 时无法证明标记目录在工作区内，不能降档。"""
+    assert _tier("build", None) == TIER_SCOPE_UNKNOWN
+    assert _tier("node_modules", None) == TIER_SCOPE_UNKNOWN
     assert _tier("build/../../..", None) == TIER_SCOPE_UNKNOWN
     assert _tier("src", None) == TIER_SCOPE_UNKNOWN
     # 家目录根不靠 cwd 也判得出来
@@ -234,16 +233,11 @@ def test_an_escaping_delete_gets_no_allow_rule() -> None:
                     working_directory=CWD) is None
 
 
-# ── 7. 深路径与家目录缓存：C 条那三点不许把合法的降档弄丢 ────────────
+# ── 7. 深路径与家目录缓存：标记识别不能误伤合法目录 ────────────────
 #
-# 2026-11-28 用户定调 C 条的范围：「不用整个前置。报告原话是『在工作区内，
-# 或属于已知家目录缓存才降档』，~/.npm、~/.cache 走显式白名单照样是低档。
-# 真正要改的只有三点：先归一化、带 .. 的不认、按路径分量精确匹配，别用子串。
-# 这样 build/../.. 和 rebuild-notes 堵上了，红字也不会涨。」
-#
-# 这一节钉的是**那三点的另一面**：判据改窄了，不能顺手把
-# ``D:\pkg\node_modules\a`` 这种合法深路径一起弄丢——那是误报，
-# 而误报会训练用户无脑点确认，最后闸门真的失效。
+# 2026-12-05 A2356：标记识别与最终档位分开。``is_recoverable_target``
+# 仍按路径分量精确匹配；最终是否降档由 ``_tier_of_one`` 再检查工作区、
+# 临时目录与符号家目录缓存例外。
 
 #: 标记在中间某一级的深路径。子串那版靠"路径里出现这些名字"蒙对了，
 #: 改成分量判定之后它必须**仍然**对。
@@ -255,16 +249,14 @@ DEEP_RECOVERABLE = [
     "D:\\pkg\\.venv\\lib\\site-packages",
 ]
 
-#: 家目录缓存。它们在家目录底下，而 ``_is_home_or_root`` 对 ``~\`` 开头
-#: 一律给 EXTREME——现在落在 recoverable 档，是因为分量匹配排在 home/root
-#: **之前**。这个顺序是刻意的，也正是"红字不会涨"那句话成立的原因。
+#: 符号家目录缓存。它们走显式例外，不依赖会话工作区。
 HOME_CACHES = ["~/.npm", "~/.cache", "~/.m2", "~/.gradle", "~/.nuget"]
 
 
 @pytest.mark.parametrize("target", DEEP_RECOVERABLE)
 def test_a_marker_in_the_middle_of_a_deep_path_still_counts(target: str) -> None:
     assert is_recoverable_target(target) is True, target
-    assert _tier(target) == TIER_RECOVERABLE, target
+    assert _tier(r"D:\pkg\node_modules\a", r"D:\pkg") == TIER_RECOVERABLE
 
 
 @pytest.mark.parametrize("target", HOME_CACHES)

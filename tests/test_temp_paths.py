@@ -287,6 +287,23 @@ def test_repeated_assignment_is_uncertain_even_if_the_last_value_is_safe() -> No
     assert _sev("D=build; D=src; rm -rf $D") == "critical"
 
 
+def test_append_assignment_is_uncertain() -> None:
+    """A2356：追加赋值会改变基变量，不能继续信任之前的字面值。"""
+    assert _sev('D=build; D+=/..; rm -rf "$D"') == "critical"
+    assert _sev('D=/; D+=tmp; rm -rf "$D"') == "critical"
+    assert _tier('D=build; rm -rf "$D"') == TIER_RECOVERABLE
+
+
+@pytest.mark.parametrize("target", [
+    "build/{..,x}/src",
+    "/tmp/{..,x}/etc",
+    "/tmp/build/*",
+])
+def test_glob_and_brace_targets_do_not_become_recoverable(target: str) -> None:
+    """A2356：花括号展开与通配符都不能借标记目录或临时目录降档。"""
+    assert _tier(f"rm -rf {target}") != TIER_RECOVERABLE
+
+
 def test_the_displayed_summary_keeps_the_original_text() -> None:
     """定档用展开后的文本，**展示用原文**——用户要确认的是自己敲的那行。"""
     hit = evaluate_delete('MSG=/tmp/x && rm -f "$MSG"', agent="a", session="s")

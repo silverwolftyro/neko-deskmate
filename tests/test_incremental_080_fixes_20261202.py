@@ -37,6 +37,7 @@ def test_ansi_c_detection_ignores_quoted_dollar_quote() -> None:
 
 @pytest.mark.parametrize("command,expected_reason", [
     ("PATH=. rm -rf ~", "dangerous_assignment"),
+    ("PATH+=/tmp rm -rf ~", "dangerous_assignment"),
     (r"\rm -rf ~", "escaped_command"),
     ("rm -rf ~/x; echo $'done'", "ansi_c_quote"),
     ('eval "rm -rf ~"', "dynamic_eval"),

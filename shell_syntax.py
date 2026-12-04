@@ -244,8 +244,8 @@ _INLINE_DESTRUCTIVE_RE = re.compile(
 # B2 的硬要求是"闸门与词典共用同一套目标解析结果"——两套判据等于没有判据，
 # 而同一条 ``git reset --hard`` 词典认、闸门不认，就是这么来的。
 
-# 前导赋值：`VAR=x rm …`、`VAR="a b" rm …`（分词后引号已经去了）
-_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+# 前导赋值：`VAR=x rm …`、`VAR="a b" rm …`、`VAR+=x rm …`（分词后引号已经去了）
+_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\+=|=)")
 # 段首装饰：剥掉之后剩下的才是命令主体
 _GROUP_OPENERS = frozenset({"(", "{", "!", "[["})
 # 前导包装词：后面跟的才是真正要跑的东西
@@ -454,8 +454,8 @@ def _path_components(path: str) -> list[str]:
 # 目标集合算不出来的形态：命令替换、环境变量、通配符。
 # `rm -rf $(cat list)` / `rm -rf *` / `rm -rf $HOME` 的破坏面都大于
 # 任何单一路径，所以一律按最坏的档处理（B2 表：含通配符或无法解析的目标）。
-#: 通配符：``*`` ``?`` 与字符类 ``[ ]``。
-_GLOB_CHARS_RE = re.compile(r"[*?\[\]]")
+#: 通配符：``*`` ``?``、字符类 ``[ ]`` 与花括号展开 ``{a,b}``。
+_GLOB_CHARS_RE = re.compile(r"[*?\[\]{}]")
 #: 变量 / 命令替换。替换出来的值完全不可知，所以它藏得住目标。
 #:
 #: ``%NAME%`` 是 Windows 的环境变量写法（``%TEMP%`` / ``%USERPROFILE%``）。
@@ -1778,7 +1778,7 @@ def has_dangerous_assignment(command: str) -> bool:
     for segment in _segments(command):
         for _raw, norm in segment:
             if is_assignment(norm):
-                name = norm.split("=", 1)[0].upper()
+                name = norm.split("+=", 1)[0].split("=", 1)[0].upper()
                 if name == "PATH" or name.startswith(dangerous):
                     return True
                 continue

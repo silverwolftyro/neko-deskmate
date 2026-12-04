@@ -223,7 +223,8 @@ model = "deepseek-chat"
 # 模型分类可能出错，错误放行需你承担后果——所以它默认关，
 # 且必须单独签字（approval_authorize 里的第三项），不是改个 true 就能用。
 # 删除类只有 tier=recoverable 才进入审查；warn/normal、极高危、含通配符
-# 分量、含 `..`、同一变量多次赋值导致目标不确定的删除都直接交人工确认。
+# 或花括号展开分量、含 `..`、同一变量多次赋值或 `+=` 追加赋值导致目标不确定、
+# 以及工作区外的标记目录删除都直接交人工确认。
 [agent_deskmate.auto_review]
 enabled = false
 # 下面四项留空表示复用 [agent_deskmate.model] 里的同一套连接信息。
