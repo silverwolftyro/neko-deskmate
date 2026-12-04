@@ -2432,16 +2432,34 @@ def build_explain_html(explanation: dict[str, str]) -> str:
     单跳进程链那种零信息量的噪音，要么是把 126 字让人再读一遍。
     **字典里的键一个没删**——删键会连带改 6 个测试文件里无关的断言。
     """
-    parts = [f"<strong>{_escape(explanation['title'])}</strong>"]
+    # 说明卡由「这是什么」按钮触发，正文不再重复无信息量的标题。
+    parts: list[str] = []
     target_missing = explanation.get("target_missing") == "yes"
     dry_run = explanation.get("dry_run") == "yes"
     rule_conclusion = str(explanation.get("rule_conclusion") or "")
     context_used = explanation.get("context_used") == "yes"
     model_recommendation = str(explanation.get("review_model_recommendation") or "")
-    if context_used and not explanation.get("review_task_evidence"):
+    if (context_used and not explanation.get("review_task_evidence")
+            and not dry_run):
         model_recommendation = ""
+
+    def review_value(key: str) -> str:
+        value = str(explanation.get(key) or "").strip()
+        if not value:
+            return ""
+        placeholders = (
+            "无法核对", "模型未给出对齐结论", "已提供用户当前任务",
+            "仅基于命令与本地事实", "是否还要保留，只有你能判断",
+        )
+        return "" if any(marker in value for marker in placeholders) else value
+
     if dry_run:
-        display_conclusion = "可继续：只预览，不删除"
+        reason = review_value("review_necessity") or review_value("prompt_alignment")
+        if len(reason) > 60:
+            reason = reason[:59] + "…"
+        source = "模型" if model_recommendation == "allow" else "本地事实"
+        detail = f"只预览，不删除；{reason}" if reason else "只预览，不删除"
+        display_conclusion = f"可继续（{source}，{detail}）"
     elif target_missing:
         display_conclusion = "提交时目标不存在"
     elif "目标路径不确定" in str(explanation.get("bottom_line") or ""):
@@ -2459,7 +2477,7 @@ def build_explain_html(explanation: dict[str, str]) -> str:
     if display_conclusion:
         parts.append(f'<p class="verdict"><strong>{_escape(display_conclusion)}</strong></p>')
     lead = explanation.get("bottom_line") or explanation.get("worst")
-    if lead:
+    if lead and not dry_run:
         parts.append(f"<p class=\"lead\">{_escape(lead)}</p>")
     if not target_missing:
         parts.append(f"<p>{_escape(explanation['does'])}</p>")
@@ -2469,27 +2487,18 @@ def build_explain_html(explanation: dict[str, str]) -> str:
         if explanation.get("also"):
             parts.append(
                 f"<p class=\"also\">另外：{_escape(explanation['also'])}</p>")
-    parts.append(f"<p class=\"ask\">{_escape(explanation['ask'])}</p>")
+    if not dry_run:
+        parts.append(f"<p class=\"ask\">{_escape(explanation['ask'])}</p>")
     if not target_missing and explanation.get("conclusion"):
         parts.append(
             f"<p class=\"verdict\">{_escape(explanation['conclusion'])}</p>")
-
-    def review_value(key: str) -> str:
-        value = str(explanation.get(key) or "").strip()
-        if not value:
-            return ""
-        placeholders = (
-            "无法核对", "模型未给出对齐结论", "已提供用户当前任务",
-            "仅基于命令与本地事实", "是否还要保留，只有你能判断",
-        )
-        return "" if any(marker in value for marker in placeholders) else value
 
     # 主区只保留能改变判断的内容：任务必要性 + 模型意见 + 本地规则结论。
     # “它在做什么”与 does 重复；“无法判断”和占位句没有信息量，整段不渲染。
     review_rows: list[tuple[str, str]] = []
     extra_review_rows: list[tuple[str, str]] = []
     model_label = ""
-    if not target_missing:
+    if not target_missing and not dry_run:
         context_used = explanation.get("context_used") == "yes"
         task_evidence = review_value("review_task_evidence")
         evidence_missing = context_used and not task_evidence

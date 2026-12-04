@@ -12,7 +12,7 @@ from plugin.plugins.agent_deskmate.approval import (
 )
 from plugin.plugins.agent_deskmate.command_cards import card_action_split_from_analysis, scope_line
 from plugin.plugins.agent_deskmate.commands import analyze_command, translate
-from plugin.plugins.agent_deskmate.model_advice import build_explanation_prompt
+from plugin.plugins.agent_deskmate.model_advice import EXPLAIN_SYSTEM_PROMPT, build_explanation_prompt
 from plugin.plugins.agent_deskmate.rules import evaluate_delete_segments
 
 
@@ -41,8 +41,11 @@ def test_git_clean_dry_run_is_explained_as_preview_not_delete() -> None:
     markup = build_explain_html(explanation)
     assert "为什么拦你" not in markup
     assert "本地规则" not in markup
-    assert "模型意见" in markup
-    assert "可继续" in markup
+    assert "模型意见" not in markup
+    assert "可继续（模型，只预览，不删除；用户要求先 dry-run 查看未跟踪文件。）" in markup
+    assert markup.count("只预览，不删除") == 1
+    assert "这是什么" not in markup
+    assert explanation["ask"] not in markup
 
 
 def test_git_clean_dry_run_main_card_is_neutral() -> None:
@@ -168,8 +171,8 @@ def test_explain_html_hides_unsure_and_generic_noise() -> None:
         "basis": "依据：工具 PowerShell。",
     })
     markup = build_explain_html(explanation)
-    assert "是否必要" in markup
-    assert "用户要求先 dry-run" in markup
+    assert "可继续（本地事实，只预览，不删除；用户要求先 dry-run 查看未跟踪文件。）" in markup
+    assert "是否必要" not in markup
     assert "无法判断" not in markup
     assert "复核说明" not in markup
     assert "与初始任务" not in markup
@@ -608,6 +611,7 @@ def test_git_clean_dry_run_fact_reaches_broadcast_and_model() -> None:
         facts="", dry_run=hit.dry_run,
     )
     assert '"dry_run": true' in prompt
+    assert "dry_run 是本地解析出的布尔事实" in EXPLAIN_SYSTEM_PROMPT
 
 
 def test_compound_git_clean_does_not_gain_whole_command_dry_run_fact() -> None:
@@ -616,3 +620,26 @@ def test_compound_git_clean_does_not_gain_whole_command_dry_run_fact() -> None:
     hits = evaluate_delete_segments("git clean -fdx -n; rm -rf build")
     assert hits[0].dry_run is True
     assert any(hit.dry_run is False for hit in hits)
+
+
+def test_dry_run_explain_card_is_one_sourced_verdict_without_duplicate_rows() -> None:
+    explanation = {
+        "title": "这是什么",
+        "does": "列出 Git clean 会清理的未跟踪和被忽略文件。",
+        "bottom_line": "只预览，不删除。",
+        "ask": "要继续查看这份预览吗？",
+        "dry_run": "yes",
+        "context_used": "yes",
+        "context_user_task": "检查未跟踪文件并先做只读预览",
+        "context_agent_lead": "本轮只做 dry-run 预览",
+        "review_necessity": "必需：-n 为只读预览，正是用户要求的先做只读预览步骤。",
+        "prompt_alignment": "一致",
+        "review_model_recommendation": "allow",
+    }
+    markup = build_explain_html(explanation)
+    assert "可继续（模型，只预览，不删除；必需：-n 为只读预览，正是用户要求的先做只读预览步骤。）" in markup
+    assert markup.count("只预览，不删除") == 1
+    assert "这是什么" not in markup
+    assert "要继续查看这份预览吗" not in markup
+    assert "任务匹配" not in markup
+    assert "模型复核" not in markup

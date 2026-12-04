@@ -17,6 +17,13 @@ from plugin.plugins.agent_deskmate.cc_intent import read_cc_intent
 from plugin.plugins.agent_deskmate.model_advice import STATE_OK, ExplanationReview
 
 
+@pytest.fixture(autouse=True)
+def _allow_tmp_transcripts(tmp_path, monkeypatch) -> None:
+    import plugin.plugins.agent_deskmate.cc_intent as cc_intent
+
+    monkeypatch.setattr(cc_intent, "CLAUDE_ROOT", tmp_path)
+
+
 def _line(kind: str, content: list[dict], **extra) -> str:
     return json.dumps({"type": kind, "message": {"role": kind, "content": content}, **extra},
                       ensure_ascii=False)
@@ -457,3 +464,34 @@ def test_read_cc_intent_without_real_user_message_returns_none(tmp_path) -> None
                             {"type": "tool_use", "id": "t1", "name": "Bash"}]),
     ])
     assert read_cc_intent(str(path), tool_use_id="t1") is None
+
+
+def test_read_cc_intent_rejects_non_jsonl_path(tmp_path) -> None:
+    path = tmp_path / "transcript.txt"
+    _write(path, [_line("user", [{"type": "text", "text": "检查当前命令输出"}])])
+    assert read_cc_intent(str(path)) is None
+
+
+def test_read_cc_intent_rejects_path_outside_claude_root(tmp_path, monkeypatch) -> None:
+    import plugin.plugins.agent_deskmate.cc_intent as cc_intent
+
+    root = tmp_path / ".claude"
+    root.mkdir()
+    monkeypatch.setattr(cc_intent, "CLAUDE_ROOT", root)
+    outside = tmp_path / "outside.jsonl"
+    _write(outside, [_line("user", [{"type": "text", "text": "检查当前命令输出"}])])
+    assert read_cc_intent(str(outside)) is None
+    assert read_cc_intent(str(root / ".." / "outside.jsonl")) is None
+
+
+def test_read_cc_intent_accepts_jsonl_under_claude_root(tmp_path, monkeypatch) -> None:
+    import plugin.plugins.agent_deskmate.cc_intent as cc_intent
+
+    root = tmp_path / ".claude"
+    root.mkdir()
+    monkeypatch.setattr(cc_intent, "CLAUDE_ROOT", root)
+    path = root / "transcript.jsonl"
+    _write(path, [_line("user", [{"type": "text", "text": "检查当前命令输出"}])])
+    assert read_cc_intent(str(path)) == {
+        "user_task": "检查当前命令输出", "agent_lead": "",
+    }

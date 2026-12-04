@@ -15,6 +15,7 @@ from typing import Any
 LOG = logging.getLogger(__name__)
 TAIL_BYTES = 256 * 1024
 DEFAULT_TIMEOUT_SECONDS = 1.0
+CLAUDE_ROOT = Path.home() / ".claude"
 
 
 def _clip(text: str, max_chars: int) -> str:
@@ -90,9 +91,23 @@ def _latest_user_task(lines: list[dict[str, Any]]) -> str:
     return ""
 
 
+def _validated_transcript_path(transcript_path: str) -> Path | None:
+    """只接受 `~/.claude` 内的 `.jsonl` 文件；解析符号链接后仍须在根内。"""
+    try:
+        root = CLAUDE_ROOT.resolve()
+        path = Path(transcript_path).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if path.suffix.lower() != ".jsonl" or not path.is_relative_to(root):
+        return None
+    return path if path.is_file() else None
+
+
 def _read_intent(transcript_path: str, max_chars: int, *,
                  tool_use_id: str = "", command: str = "") -> dict[str, str] | None:
-    path = Path(transcript_path)
+    path = _validated_transcript_path(transcript_path)
+    if path is None:
+        return None
     with path.open("rb") as handle:
         handle.seek(0, 2)
         size = handle.tell()
@@ -177,6 +192,8 @@ def read_cc_intent(transcript_path: str, max_chars: int = 500, *,
     日志只记错误类型，不记录路径或任何对话内容。
     """
     if not transcript_path or max_chars < 1:
+        return None
+    if _validated_transcript_path(transcript_path) is None:
         return None
     result: queue.Queue[dict[str, str] | None] = queue.Queue(maxsize=1)
 
