@@ -36,6 +36,7 @@ from .commands import (
     _expand_literals,
     _git_args,
     _literal_assignments,
+    analyze_command,
     basename,
     command_length,
     credible_delete_segment,
@@ -48,6 +49,7 @@ from .commands import (
     severity_for_tier,
     simple_commands,
 )
+from .dry_run import is_git_clean_dry_run
 from .events import (
     AttributionFields,
     UnifiedEvent,
@@ -192,6 +194,7 @@ class RuleHit(AttributionFields):
     # 而截在中间的 `--exclude=…` 恰好是判断"值不值得说"的关键。
     # 默认空串：失败类 / 下派类没有命令。
     command: str = Field(default="", description="完整命令原文；非命令类规则为空")
+    dry_run: bool = Field(default=False, description="是否仅为 Git clean 只读预览")
     # 解析不确定性只约束自动放行，不约束播报；命中规则仍要让人看见。
     uncertain: bool = Field(default=False, description="命令是否存在解析不确定性")
     uncertainty_reasons: tuple[str, ...] = Field(
@@ -334,7 +337,9 @@ def evaluate_delete_segments(command: str, *, agent: str = "", session: str = ""
         reasons = tuple(dict.fromkeys((*global_reasons, *local_reasons)))
         if reasons and severity != SEVERITY_CRITICAL:
             severity = SEVERITY_WARN
-        summary = f"删除文件：{_clip(segment)}"
+        dry_run = is_git_clean_dry_run(segment, analyze_command(segment))
+        summary = (f"预览 Git clean（只预览，不删除）：{_clip(segment)}" if dry_run
+                   else f"删除文件：{_clip(segment)}")
         if reasons:
             summary += "；解析不确定，按保守规则播报"
         if tier == TIER_SCOPE_UNKNOWN:
@@ -355,6 +360,7 @@ def evaluate_delete_segments(command: str, *, agent: str = "", session: str = ""
                           f"|{index}|{_fingerprint(segment)}"),
             command_length=command_length(command),
             command=command,
+            dry_run=dry_run,
             uncertain=bool(reasons),
             uncertainty_reasons=reasons,
             **_attribution_of(source),

@@ -290,7 +290,7 @@ def test_facts_carry_no_verdict() -> None:
     facts = translate("rm -rf /")
     assert set(vars(facts)) == {"action", "consequence", "targets",
                                "known", "irreversible", "scope",
-                               "raw_targets"}
+                               "raw_targets", "raw_command"}
 
 
 def test_irreversible_is_a_fact_not_a_verdict() -> None:

@@ -181,7 +181,8 @@ def test_switch_on_reads_once_and_passes_intent_to_model(tmp_path, monkeypatch) 
     _write(path, [
         _line("user", [{"type": "text", "text": "检查未跟踪文件"}]),
         _line("assistant", [{"type": "text", "text": "先 dry-run 预览"},
-                            {"type": "tool_use", "id": "t1", "name": "Bash"}]),
+                            {"type": "tool_use", "id": "t1", "name": "Bash",
+                             "input": {"command": "git clean -fdx --dry-run"}}]),
     ])
     real_read = module.read_cc_intent
     calls = 0
@@ -383,7 +384,7 @@ def test_explanation_cache_is_keyed_by_context_mode(tmp_path, monkeypatch) -> No
 
     reads = 0
 
-    def read_intent(_path):
+    def read_intent(_path, **_kwargs):
         nonlocal reads
         reads += 1
         return {"user_task": "检查当前命令输出", "agent_lead": "先运行 echo"}
@@ -394,3 +395,65 @@ def test_explanation_cache_is_keyed_by_context_mode(tmp_path, monkeypatch) -> No
     assert reads == 1
     assert second["context_used"] == "yes"
     assert second["task_evidence"] == "检查当前命令输出"
+
+
+def test_read_cc_intent_uses_current_tool_use_id_not_completed_call(tmp_path) -> None:
+    path = tmp_path / "transcript.jsonl"
+    _write(path, [
+        _line("user", [{"type": "text", "text": "检查当前命令输出"}]),
+        _line("assistant", [{"type": "text", "text": "上一轮说明"},
+                            {"type": "tool_use", "id": "t1", "name": "Bash",
+                             "input": {"command": "old"}}]),
+        _line("user", [{"type": "tool_result", "tool_use_id": "t1",
+                        "content": "旧工具结果"}]),
+        _line("assistant", [{"type": "text", "text": "本轮调用前说明"},
+                            {"type": "tool_use", "id": "t2", "name": "Bash",
+                             "input": {"command": "current"}}]),
+    ])
+    assert read_cc_intent(str(path), tool_use_id="t2") == {
+        "user_task": "检查当前命令输出",
+        "agent_lead": "本轮调用前说明",
+    }
+
+
+def test_read_cc_intent_does_not_cross_tool_result_for_agent_lead(tmp_path) -> None:
+    path = tmp_path / "transcript.jsonl"
+    _write(path, [
+        _line("user", [{"type": "text", "text": "检查当前命令输出"}]),
+        _line("assistant", [{"type": "text", "text": "上一轮说明"},
+                            {"type": "tool_use", "id": "t1", "name": "Bash",
+                             "input": {"command": "old"}}]),
+        _line("user", [{"type": "tool_result", "tool_use_id": "t1",
+                        "content": "旧工具结果"}]),
+    ])
+    assert read_cc_intent(str(path), tool_use_id="missing") == {
+        "user_task": "检查当前命令输出",
+        "agent_lead": "",
+    }
+
+
+def test_read_cc_intent_matches_command_when_tool_id_is_unavailable(tmp_path) -> None:
+    path = tmp_path / "transcript.jsonl"
+    _write(path, [
+        _line("user", [{"type": "text", "text": "检查当前命令输出"}]),
+        _line("assistant", [{"type": "text", "text": "上一轮说明"},
+                            {"type": "tool_use", "id": "t1", "name": "Bash",
+                             "input": {"command": "old"}}]),
+        _line("user", [{"type": "tool_result", "tool_use_id": "t1",
+                        "content": "旧工具结果"}]),
+        _line("assistant", [{"type": "text", "text": "当前命令说明"},
+                            {"type": "tool_use", "id": "t2", "name": "Bash",
+                             "input": {"command": "current"}}]),
+    ])
+    result = read_cc_intent(str(path), command="current")
+    assert result is not None
+    assert result["agent_lead"] == "当前命令说明"
+
+
+def test_read_cc_intent_without_real_user_message_returns_none(tmp_path) -> None:
+    path = tmp_path / "transcript.jsonl"
+    _write(path, [
+        _line("assistant", [{"type": "text", "text": "只有调用说明"},
+                            {"type": "tool_use", "id": "t1", "name": "Bash"}]),
+    ])
+    assert read_cc_intent(str(path), tool_use_id="t1") is None

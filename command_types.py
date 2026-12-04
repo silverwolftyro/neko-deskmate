@@ -99,6 +99,8 @@ class CommandFacts:
     #: **「这个目标现在不存在，真跑起来也删不掉东西」**，而文件明明在。
     #: 那不是排版问题，是在一张高危审批卡上给用户假安慰。
     raw_targets: tuple[str, ...] = ()
+    #: 未经展示截断的原始命令段。安全过滤必须看全文，不能看 80 字摘要。
+    raw_command: str = ""
 
 
 @dataclass(frozen=True)
@@ -111,6 +113,8 @@ class CommandAnalysis:
     tier: str = TIER_UNKNOWN
     certain: bool = True
     reasons: tuple[str, ...] = ()
+    #: 整条命令是否为无副作用的 Git clean 预览。仅描述执行方式。
+    dry_run: bool = False
 
     @property
     def has_delete(self) -> bool:

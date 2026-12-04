@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ntpath
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from .command_types import (
@@ -21,6 +21,7 @@ from .command_types import (
     CommandFacts,
     _Rule,
 )
+from .dry_run import is_git_clean_dry_run
 from .shell_syntax import (
     _CODE_INTERPRETERS,
     _DELETE_PARAM,
@@ -736,7 +737,7 @@ def translate_segments(command: str, *,
                 index)
 
     pairs.sort(key=sort_key)
-    return [fact for _, _, fact in pairs]
+    return [replace(fact, raw_command=text) for _, text, fact in pairs]
 
 
 def _without_command_substitutions(text: str) -> str:
@@ -1492,7 +1493,7 @@ def analyze_command(command: str, working_directory: str | None = None) -> Comma
         if match_delete_token(segment))
     tier = (delete_tier_for_command(command, working_directory)
             if delete_segments else tier_for_command(command, working_directory))
-    return CommandAnalysis(
+    analysis = CommandAnalysis(
         actions=tuple(translate_segments(
             command, working_directory=working_directory)),
         discard_actions=tuple(discard_facts(command)),
@@ -1501,6 +1502,7 @@ def analyze_command(command: str, working_directory: str | None = None) -> Comma
         certain=not reasons,
         reasons=reasons,
     )
+    return replace(analysis, dry_run=is_git_clean_dry_run(command, analysis))
 
 
 def severity_for_tier(tier: str) -> str:

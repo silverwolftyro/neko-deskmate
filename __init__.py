@@ -923,7 +923,10 @@ def _facts_for_hit(hit: RuleHit) -> str:
     record = SimpleNamespace(request=SimpleNamespace(
         full_command=hit.command or "", working_directory=hit.working_directory or ""))
     try:
-        return local_facts_for(record)
+        facts = local_facts_for(record)
+        if hit.dry_run:
+            facts = (facts + "；" if facts else "") + "执行方式：Git clean dry-run，只预览，不删除"
+        return facts
     except Exception as exc:            # noqa: BLE001 —— 事实说不清就别给
         return f"（本地事实取不到：{type(exc).__name__}）"
 
@@ -2580,7 +2583,9 @@ class AgentDeskmatePlugin(NekoPluginBase):
                     tool_name=request.tool_name,
                     command=command,
                     cwd=request.working_directory or "",
-                    risk=pending.severity,
+                    risk=(f"{pending.severity}；执行方式：dry-run，只预览，不删除"
+                          if getattr(pending.analysis, "dry_run", False)
+                          else pending.severity),
                 ))
         except Exception as exc:  # noqa: BLE001  建议失败不能炸掉建卡
             self.logger.warning("模型建议调用异常（{}）：{}", type(exc).__name__, exc)
@@ -2672,7 +2677,9 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 if (pending.request.agent == AGENT_CLAUDE_CODE
                         and context_enabled):
                     intent = await asyncio.to_thread(
-                        read_cc_intent, pending.request.transcript_path)
+                        read_cc_intent, pending.request.transcript_path,
+                        tool_use_id=pending.request.tool_use_id,
+                        command=_command_of(pending.request))
                 loop = asyncio.get_running_loop()
                 try:
                     if self._advice_pool is not None:
@@ -2687,6 +2694,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
                                 action_class=pending.action_class,
                                 facts=local_facts_for(pending),
                                 uncertainty_reasons=pending.uncertainty_reasons,
+                                dry_run=bool(getattr(pending.analysis, "dry_run", False)),
                                 intent=intent,
                             ),
                         )
@@ -2700,6 +2708,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
                             action_class=pending.action_class,
                             facts=local_facts_for(pending),
                             uncertainty_reasons=pending.uncertainty_reasons,
+                            dry_run=bool(getattr(pending.analysis, "dry_run", False)),
                             intent=intent,
                         )
                     result = review.as_dict()

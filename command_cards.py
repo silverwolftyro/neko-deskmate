@@ -45,7 +45,10 @@ def _is_shell_noise(fact: CommandFacts) -> bool:
     prefix = "未识别的命令："
     if not text.startswith(prefix):
         return False
-    if any(token in text for token in ("|", ">", "<", ";", "&", "$(", "`")):
+    # fact.action 是展示摘要，可能只保留前 80 字。噪音判断是安全件，
+    # 必须检查完整命令段，否则长 printf 后面的重定向/管道会被漏掉。
+    safety_text = str(fact.raw_command or text)
+    if any(token in safety_text for token in ("|", ">", "<", ";", "&", "$(", "`")):
         # 管道、重定向、复合控制或命令替换都可能带来额外动作；不能只凭
         # 第一个单词是 printf/echo 就把整段当安全噪音。
         return False

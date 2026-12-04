@@ -1,6 +1,8 @@
 """Compact explanation-card regressions from the 2026-12-03 real-machine review."""
 from __future__ import annotations
 
+from html.parser import HTMLParser
+
 from plugin.plugins.agent_deskmate.approval import (
     build_card_html,
     build_explain_html,
@@ -10,6 +12,8 @@ from plugin.plugins.agent_deskmate.approval import (
 )
 from plugin.plugins.agent_deskmate.command_cards import card_action_split_from_analysis, scope_line
 from plugin.plugins.agent_deskmate.commands import analyze_command, translate
+from plugin.plugins.agent_deskmate.model_advice import build_explanation_prompt
+from plugin.plugins.agent_deskmate.rules import evaluate_delete_segments
 
 
 def test_git_clean_dry_run_is_explained_as_preview_not_delete() -> None:
@@ -538,3 +542,77 @@ def test_long_command_falls_back_to_command_when_full_command_is_omitted() -> No
     assert explanation["full_command"] == command
     assert command in build_explain_html(explanation)
 
+
+
+class _BalancedHTML(HTMLParser):
+    void = {"br", "hr", "img", "input", "meta", "link"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stack: list[str] = []
+
+    def handle_starttag(self, tag, attrs) -> None:
+        if tag not in self.void:
+            self.stack.append(tag)
+
+    def handle_endtag(self, tag) -> None:
+        assert self.stack and self.stack[-1] == tag, (tag, self.stack)
+        self.stack.pop()
+
+
+def test_uncertain_target_notice_html_is_balanced() -> None:
+    command = "rm -rf -- \"$(printf '%s' 'D:/missing')\""
+    markup = build_card_html(
+        subject="claude-code", tool_summary=f"Bash: {command}",
+        session_id="s1", working_directory="D:/repo", command=command,
+        rule="delete", risk="critical", action_class="irreversible",
+        analysis=analyze_command(command),
+    )
+    parser = _BalancedHTML()
+    parser.feed(markup)
+    assert parser.stack == []
+    assert "目标路径不确定" in markup
+
+
+def test_uncertain_parse_notice_html_is_balanced() -> None:
+    command = "rm -rf build"
+    markup = build_card_html(
+        subject="claude-code", tool_summary=f"Bash: {command}",
+        session_id="s1", working_directory="D:/repo", command=command,
+        rule="delete", risk="warn", action_class="recoverable",
+        analysis=analyze_command(command), uncertainty_reasons=("probe",),
+    )
+    parser = _BalancedHTML()
+    parser.feed(markup)
+    assert parser.stack == []
+    assert "命令解析不确定" in markup
+
+
+def test_long_printf_redirection_is_not_shell_noise() -> None:
+    command = "printf '%s' '" + "x" * 120 + "' > D:/important.txt"
+    known, unknown = card_action_split_from_analysis(analyze_command(command))
+    assert unknown >= 1
+    assert known == []
+
+
+def test_git_clean_dry_run_fact_reaches_broadcast_and_model() -> None:
+    command = "git clean -fdx -n"
+    analysis = analyze_command(command)
+    assert analysis.dry_run is True
+    hit = evaluate_delete_segments(command, analysis=analysis)[0]
+    assert hit.dry_run is True
+    assert "只预览，不删除" in hit.summary
+    prompt = build_explanation_prompt(
+        tool_name="Bash", command=command, cwd="D:/repo",
+        severity=hit.severity, rule=hit.rule, action_class="irreversible",
+        facts="", dry_run=hit.dry_run,
+    )
+    assert '"dry_run": true' in prompt
+
+
+def test_compound_git_clean_does_not_gain_whole_command_dry_run_fact() -> None:
+    analysis = analyze_command("git clean -fdx -n; rm -rf build")
+    assert analysis.dry_run is False
+    hits = evaluate_delete_segments("git clean -fdx -n; rm -rf build")
+    assert hits[0].dry_run is True
+    assert any(hit.dry_run is False for hit in hits)

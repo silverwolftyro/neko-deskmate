@@ -126,6 +126,12 @@ from .commands import (
     translate,
     translate_segments,
 )
+from .dry_run import (
+    git_clean_dry_run_flags as _git_clean_dry_run_flags,
+)
+from .dry_run import (
+    is_git_clean_dry_run as _is_git_clean_dry_run,
+)
 from .events import AGENT_CLAUDE_CODE
 from .rules import l2_readonly_allowed, match_delete
 from .warncount import WarningCounter
@@ -792,7 +798,8 @@ class ApprovalRequest(BaseModel):
     session_id: str = Field(default="", description="Claude Code 的 session_id")
     request_id: str = Field(description="我们生成的请求 id")
     tool_name: str = Field(default="", description="要执行的工具名")
-    # Claude Code 那次调用的 tool_use_id。**只用来和转录里的 tool_result 配对**，
+    # Claude Code 那次调用的 tool_use_id。用于转录 tool_result 配对与定位
+    # 当前 tool_use，避免复核上下文借用已完成调用的说明。
     # 不当请求 id（见类 docstring：那个 id 在父子代理间会重复，而我们可能同时
     # 挂多个请求）。P1c 靠它把"审批没放行 → 紧随其后的 is_error"认成自伤失败。
     # hook 负载没带就留空——留空有降级路径，猜一个会把无关的失败一起静音。
@@ -1757,14 +1764,14 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
                      f'{whole_style}">'
                      '提交时目标不存在。</div>')
     elif opaque_target or uncertain:
+        notice_text = ("目标路径不确定，先确认具体对象。" if opaque_target
+                       else "命令解析不确定，先确认命令。")
         warn_html = (f'<div class="notice" style="{flat_style};'
                      'padding:7px 9px;border-radius:7px;'
                      'background:var(--neko-hud-subtle-bg,rgba(0,0,0,.05));'
                      'border:1px solid var(--neko-popup-border-color,#e5e7eb);'
                      'color:var(--neko-popup-text-sub,#52525b);'
-                     f'{whole_style}">'
-                     '目标路径不确定，先确认具体对象。' if opaque_target else
-                     '命令解析不确定，先确认命令。')
+                     f'{whole_style}">{notice_text}</div>')
     elif warn_kind == "banner":
         warn_html = (f'<div class="risk" style="{flat_style};'
                      'padding:7px 9px;border-radius:7px;'
@@ -2111,72 +2118,6 @@ def _target_is_opaque(analysis: Any | None) -> bool:
         for fact in analysis.actions
         for target in (fact.raw_targets or fact.targets)
     )
-
-
-def _git_clean_body_is_dry_run(body: list[tuple[str, str]] | tuple) -> bool:
-    """单个 git clean 段是否带 ``--`` 前的 dry-run 标记。"""
-    if not body or basename(body[0]) != "git":
-        return False
-    index = 1
-    global_with_value = {
-        "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path",
-    }
-    global_flags = {
-        "--no-pager", "--paginate", "-p", "--bare", "--no-replace-objects",
-    }
-    while index < len(body):
-        word = body[index]
-        if word in global_with_value:
-            index += 2
-            continue
-        if word in global_flags or any(
-            word.startswith(prefix) for prefix in
-            ("-C", "-c", "--git-dir=", "--work-tree=", "--namespace=", "--exec-path=")
-        ):
-            index += 1
-            continue
-        break
-    if index >= len(body) or body[index] != "clean":
-        return False
-    args = body[index + 1:]
-    if "--" in args:
-        args = args[:args.index("--")]
-    index = 0
-    while index < len(args):
-        word = args[index]
-        if word in {"-e", "--exclude"}:
-            index += 2
-            continue
-        if word.startswith("--exclude=") or (word.startswith("-e") and len(word) > 2):
-            index += 1
-            continue
-        if (word == "--dry-run"
-                or (word.startswith("-") and not word.startswith("--") and "n" in word[1:])):
-            return True
-        index += 1
-    return False
-
-
-def _git_clean_dry_run_flags(command: str) -> list[bool] | None:
-    """按段返回 Git clean 预览标记；有替换/重定向/管道时弃权。"""
-    if has_redirect(command) or any(char in command for char in "$`|<>\r\n"):
-        return None
-    return [_git_clean_body_is_dry_run(body) for body in simple_commands(command)]
-
-
-def _is_git_clean_dry_run(command: str, analysis: Any | None) -> bool:
-    """整条命令恰好是一个无副作用的 ``git clean --dry-run`` 才是预览。
-
-    不能因为任意一段带 dry-run 就把复合命令整体降成预览：后面的删除、
-    命令替换或重定向仍会执行。解析不确定时一律不给出只读结论。
-    """
-    if analysis is not None and not analysis.certain:
-        return False
-    if len(simple_commands(command)) != 1:
-        return False
-    if has_redirect(command) or any(char in command for char in "$`|<>;\r\n"):
-        return False
-    return _git_clean_body_is_dry_run(simple_commands(command)[0])
 
 
 def plain_lines(*, command: str, action: str, target: str,
