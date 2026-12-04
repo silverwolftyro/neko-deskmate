@@ -274,6 +274,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     "installing_codex",
     false,
   )
+  const [uninstallingCodex, setUninstallingCodex] = useState(false)
 
   const loadCodexStatus = async () => {
     if (!hasAction("codex_hook_status")) return
@@ -363,6 +364,44 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       toast.error(installErrorText(err, running))
     } finally {
       setInstallingCodex(false)
+    }
+  }
+
+  const onUninstallCodex = async () => {
+    const ok = await confirm({
+      title: t("panel.codex.uninstall_title", {
+        defaultValue: "Uninstall Codex approval hook",
+      }),
+      message: t("panel.codex.uninstall_confirm", {
+        defaultValue:
+          "Only Deskmate's hook and its matching trust record will be removed. "
+          + "Other hooks and settings stay unchanged. Backups are made before "
+          + "changes, and you must restart Codex.",
+      }),
+      confirmLabel: t("panel.codex.uninstall", { defaultValue: "Uninstall" }),
+    })
+    if (!ok) return
+    setUninstallingCodex(true)
+    try {
+      const res: any = await props.api.call(
+        "codex_hook_uninstall",
+        {},
+        { userInitiated: true },
+      )
+      await props.api.refresh()
+      await loadCodexStatus()
+      const msg =
+        res && typeof res === "object" && "message" in res
+          ? String(res.message)
+          : t("panel.codex.uninstalled", {
+              defaultValue:
+                "Deskmate's Codex approval hook was uninstalled. Restart Codex.",
+            })
+      toast.success(msg)
+    } catch (err: any) {
+      toast.error(String(err && err.message ? err.message : err))
+    } finally {
+      setUninstallingCodex(false)
     }
   }
 
@@ -583,7 +622,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
         <Button
           tone="primary"
           onClick={onInstallCodex}
-          disabled={!running || installingCodex}
+          disabled={!running || installingCodex || uninstallingCodex}
         >
           {installingCodex
             ? t("panel.codex.installing", { defaultValue: "装配中…" })
@@ -681,6 +720,16 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
               path: String(codexStatus.config_file),
             })}
           </Text>
+        ) : null}
+        {hasAction("codex_hook_uninstall") && codexStatus.config_file ? (
+          <Button
+            onClick={onUninstallCodex}
+            disabled={!running || uninstallingCodex || installingCodex}
+          >
+            {uninstallingCodex
+              ? t("panel.codex.uninstalling", { defaultValue: "Uninstalling…" })
+              : t("panel.codex.uninstall", { defaultValue: "Uninstall" })}
+          </Button>
         ) : null}
         {/* Untrusted must stay on screen rather than live one second inside
             the success toast. The condition is the exact probed `trust`:

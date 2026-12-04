@@ -190,9 +190,19 @@ def relay_command(relay_path: Any, port: int) -> str:
     标记是识别用的唯一凭据：卸载与重复装配都靠它认"这是我的"，
     不按端口认（端口会变），也不按脚本路径认（插件可能被搬到别处）。
     """
-    fallback = "|| exit /b 0" if os.name == "nt" else "|| exit 0"
-    return (f'{RELAY_INTERPRETER} -c "{RELAY_RUNNER}" "{Path(relay_path)}" '
-            f"{int(port)} --marker {RELAY_MARKER} {fallback}")
+    return relay_command_for(RELAY_INTERPRETER, str(Path(relay_path)), port)
+
+
+def relay_command_for(interpreter: str, script: str, port: int) -> str:
+    """Claude Code 与 Codex 共用的 fail-open hook 命令。
+
+    ``script`` 由调用方按目标平台预先转好正斜杠或反斜杠；这里不再用
+    ``Path`` 重写，否则 POSIX 的 ``command`` 在 Windows 上也会变成反斜杠。
+    失败兜底全部在 ``RELAY_RUNNER`` 的 Python 层完成，不依赖 shell 的
+    ``||``——Git Bash 与 cmd 对退出语义不同，不能把正确性押在壳上。
+    """
+    return (f'{interpreter} -c "{RELAY_RUNNER}" "{script}" '
+            f"{int(port)} --marker {RELAY_MARKER}")
 
 
 def _split_command_tokens(text: str) -> list[str]:
@@ -247,7 +257,7 @@ def parse_relay_command(command: Any) -> dict[str, Any]:
     tokens = _split_command_tokens(body.strip())
     if not tokens:
         return {"script": None, "port": None}
-    tokens = tokens[1:] if tokens[0] == RELAY_INTERPRETER else tokens
+    tokens = tokens[1:] if tokens[0] in {RELAY_INTERPRETER, "python3"} else tokens
     if not tokens:
         return {"script": None, "port": None}
     if tokens[0] == "-c":

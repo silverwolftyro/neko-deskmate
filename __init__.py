@@ -130,6 +130,7 @@ from .codex_hooksetup import (
     grant_trust,
     installed_codex_relay_path,
     trust_state,
+    uninstall_config,
     write_config,
 )
 from .codex_hooksetup import (
@@ -1268,9 +1269,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # 宿主复用插件实例时，不继承上一轮关闭前的积压任务与 Hub 流水。
         self._reset_watch_state()
         self._started_at = time.time()
+        build = await asyncio.to_thread(code_fingerprint, self.plugin_dir)
         self.logger.info(
             "同桌猫启动 plugin_id={} source={} stage={} 代码={}",
-            self.plugin_id, SOURCE, STAGE, code_fingerprint(self.plugin_dir),
+            self.plugin_id, SOURCE, STAGE, build,
         )
         config = await self._plugin_config()
         self._last_config = config
@@ -3072,6 +3074,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
         """
         if self._approval is None:
             return Err(SdkError("审批服务未运行"))
+        if not isinstance(_ctx, dict) or not str(_ctx.get("card_id") or "").strip():
+            return Err(SdkError("审批决定必须来自卡片（缺少 card_id），已拒绝执行"))
         outcome = self._approval.resolve(request_id, decision, decided_by=DECIDED_BY_USER)
         if outcome == "resolved" and decision == APPROVE_ALLOW:
             # 只在真的解决了之后记。``grant_rule`` 自己还会再判一次类别，
@@ -3815,8 +3819,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
         if self._approval is None:
             return Err(SdkError("审批服务未运行，先启动插件再装 hook"))
         port = self._approval.port
-        result = install_hook(
-            self.plugin_dir, port,
+        result = await asyncio.to_thread(
+            install_hook, self.plugin_dir, port,
             settings=settings_path(),
             backup_dir=self.data_path("hook-backups"),
             data_dir=self.data_path(),
@@ -3850,7 +3854,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
     )
     async def hook_uninstall(self, **_):
         """卸载。同样只动 settings.json，先备份再写。"""
-        result = uninstall_hook(
+        result = await asyncio.to_thread(
+            uninstall_hook,
             settings=settings_path(),
             backup_dir=self.data_path("hook-backups"),
         )
@@ -3914,17 +3919,19 @@ class AgentDeskmatePlugin(NekoPluginBase):
             source = self.plugin_dir / name
             if not source.is_file():
                 return Err(SdkError(f"插件目录里没有中继脚本：{source}"))
-            ok, why = sync_relay(source, target.with_name(name))
+            ok, why = await asyncio.to_thread(sync_relay, source, target.with_name(name))
             if not ok:
                 self.logger.error("中继副本同步失败（{}）：{}", name, why)
                 return Err(SdkError(str(why or f"中继脚本 {name} 同步失败")))
-        ok, why = relay_selfcheck(target)
+        ok, why = await asyncio.to_thread(relay_selfcheck, target)
         if not ok:
             self.logger.error("Codex 中继自检不过：{}", why)
             return Err(SdkError(str(why or "中继脚本自检失败")))
         config = codex_hooks_path()
-        result = write_config(config, build_config(script=target, port=port),
-                              backup_dir=self.data_path("hook-backups"))
+        result = await asyncio.to_thread(
+            write_config, config, build_config(script=target, port=port),
+            backup_dir=self.data_path("hook-backups"),
+        )
         if not result.get("ok"):
             self.logger.error("Codex hook 装配失败：{}", result.get("reason"))
             return Err(SdkError(str(result.get("reason") or "装配失败")))
@@ -3935,13 +3942,14 @@ class AgentDeskmatePlugin(NekoPluginBase):
         trust_result = None
         if kwargs.get("trust") is True:
             toml = config.parent / "config.toml"
-            if trust_state(result["config_file"], toml_path=toml) == "trusted":
+            if await asyncio.to_thread(trust_state, result["config_file"], toml_path=toml) == "trusted":
                 # 已经授信且内容没变：别重写用户的全局配置，也别骗人说
                 # "需要重启"——当前进程早就拿着有效授信。
                 trust_result = {"ok": True, "config_file": str(toml),
                                 "backup": None, "requires_restart": False}
             else:
-                trust_result = grant_trust(
+                trust_result = await asyncio.to_thread(
+                    grant_trust,
                     result["config_file"],
                     toml_path=toml,
                     backup_dir=self.data_path("hook-backups"),
@@ -3953,8 +3961,9 @@ class AgentDeskmatePlugin(NekoPluginBase):
                                  trust_result["key"],
                                  trust_result.get("backup") or "无（原本没有该文件）")
 
-        trust = trust_state(result["config_file"],
-                            toml_path=config.parent / "config.toml")
+        trust = await asyncio.to_thread(
+            trust_state, result["config_file"], toml_path=config.parent / "config.toml",
+        )
         if trust == "trusted":
             message = "已装配并授信。Codex 需要审批的动作会先来问你。"
             if (trust_result or {}).get("requires_restart"):
@@ -3990,12 +3999,49 @@ class AgentDeskmatePlugin(NekoPluginBase):
         """只读体检。面板是消费者，修的事归 `codex_hook_install`。"""
         if self._approval is None:
             return Err(SdkError("审批服务未运行"))
-        result = codex_hook_status_of(
+        result = await asyncio.to_thread(
+            codex_hook_status_of,
             config_path=codex_hooks_path(),
             data_dir=self.data_path(),
             plugin_dir=self.plugin_dir,
         )
         return Ok(result)
+
+    @ui.action(id="codex_hook_uninstall",
+               label=tr("entry.codex_hook_uninstall.name", default="卸载 Codex 审批 hook"))
+    @plugin_entry(
+        id="codex_hook_uninstall",
+        name=tr("entry.codex_hook_uninstall.name", default="卸载 Codex 审批 hook"),
+        description=tr(
+            "entry.codex_hook_uninstall.description",
+            default="从 Codex 的 ~/.codex/hooks.json 摘掉同桌猫的审批中继，并清理"
+                    "对应授信记录；其他 hook 与配置不动，写入前先备份。",
+        ),
+    )
+    async def codex_hook_uninstall(self, **_):
+        """卸载 Codex hook 与对应授信；只动我们自己的记录。"""
+        config = codex_hooks_path()
+        result = await asyncio.to_thread(
+            uninstall_config,
+            config,
+            toml_path=config.parent / "config.toml",
+            backup_dir=self.data_path("hook-backups"),
+        )
+        if not result.get("ok"):
+            self.logger.error("Codex hook 卸载失败：{}", result.get("reason"))
+            return Err(SdkError(str(result.get("reason") or "卸载失败")))
+        self.logger.info("Codex hook 已卸载（{}，移除 {} 条，授信移除 {}）",
+                         result["config_file"], result.get("removed", 0),
+                         result.get("trust_removed", False))
+        return Ok({
+            "installed": False,
+            "config_file": result["config_file"],
+            "backup": result.get("backup"),
+            "trust_backup": result.get("trust_backup"),
+            "removed": result.get("removed", 0),
+            "trust_removed": result.get("trust_removed", False),
+            "message": "已摘掉同桌猫的 Codex hook 与对应授信记录。重启 Codex 后生效。",
+        })
 
     # ── 5b：模型建议 + 测试连接 ────────────────────────────────────────────
 
@@ -4064,12 +4110,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
            那条只挡住了"传了但不合法"，没挡住"什么都没传"。
            现在空 ``scopes`` 一律报错：**要授权就得说清授什么**。
            卡片路不受影响，它的按钮总是带显式 ``scopes``。
-        2. ``confirm=True`` 时**不校验这次调用来自哪里**。``@ui.action``
-           意味着任何能调到入口的地方都能直接签字，而 ``_ctx['card_id']``
-           是 SDK 规定的"从卡片进来"的凭据。**没有硬拒**——这台宿主上
-           卡片调用是否百分之百带 ``card_id`` 我没能证死，而堵错了的代价是
-           授权功能整个不能用，比现状糟。改成**打警告**：真出过一次
-           非卡片签字，日志里会留下"这次不是从卡片上授权的"。
+        2. ``confirm=True`` 时**必须校验这次调用来自卡片**。``_ctx['card_id']``
+           是 SDK 规定的"从卡片进来"的凭据；缺少它时直接拒绝签字，不能只
+           打警告后继续授权。Hub 视图 ID 与聊天卡 ID 可以不同，因此只校验
+           凭据存在，不做字符串相等比较。
         """
         if self._approval is None:
             return Err(SdkError("审批服务未运行"))
@@ -4110,16 +4154,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 "scopes": list(wanted),
             })
 
-        # 签字前的最后一道痕迹：这次是不是从卡片上来的。
-        # ``_ctx['card_id']`` 是 SDK 规定的"从卡片进来"的凭据
-        # （``context.get_card`` 的 docstring 原话）。没有它有两种可能：
-        # 宿主这次没带（那我不能因此拒绝，堵错了授权就整个不能用），
-        # 或者有人没经过卡片直接调了入口。**两者都该在日志里留痕**——
-        # 「静默的扩权等于没有扩权」的反面：静默的签字查不出来。
-        if not (_ctx and _ctx.get("card_id")):
-            self.logger.warning(
-                "授权签字不是从卡片上来的（_ctx 里没有 card_id）："
-                "scopes={} ——若这不是宿主漏带，就是有人绕过了授权卡", ",".join(wanted))
+        # 签字前的最后一道墙：必须来自卡片。``_ctx['card_id']`` 由宿主
+        # 可信注入；只校验存在，不与 pending.card_id 比较（Hub 视图 ID 不同）。
+        if not isinstance(_ctx, dict) or not str(_ctx.get("card_id") or "").strip():
+            return Err(SdkError("授权签字必须来自卡片（缺少 card_id），已拒绝执行"))
 
         try:
             record = self._approval.grant_authorization(wanted)
@@ -4161,6 +4199,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
         这句话容易读反，所以 i18n 文案里刻意写清了"观测在后台轮询中"。
         """
         uptime = round(time.time() - self._started_at, 1) if self._started_at is not None else None
+        build = await asyncio.to_thread(code_fingerprint, self.plugin_dir)
+        hook = await asyncio.to_thread(self._hook_status)
         return StatusReply(
             status="running" if self._started_at is not None else "stopped",
             plugin_id=self.plugin_id,
@@ -4171,8 +4211,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
             approval=self._approval.stats() if self._approval is not None else {"running": 0},
             authorization=(self._approval.authorization_snapshot()
                            if self._approval is not None else None),
-            build=code_fingerprint(self.plugin_dir),
-            hook=self._hook_status(),
+            build=build,
+            hook=hook,
             model=self._model_status(),
         )
 

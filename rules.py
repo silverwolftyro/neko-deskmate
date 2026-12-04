@@ -324,7 +324,7 @@ def evaluate_delete_segments(command: str, *, agent: str = "", session: str = ""
     不是我们替它展开后的那一行。
     """
     working_dir = _working_dir_of(source)
-    assignments = _literal_assignments(command)
+    assignments, uncertain_names = _literal_assignments(command)
     global_reasons = (tuple(analysis.reasons) if analysis is not None
                       else uncertainty_reasons)
     segments = (analysis.delete_segments if analysis is not None
@@ -336,7 +336,8 @@ def evaluate_delete_segments(command: str, *, agent: str = "", session: str = ""
         matched = match_delete(segment)
         if matched is None:
             continue
-        tier = delete_tier(_expand_literals(segment, assignments), working_dir)
+        tier = delete_tier(_expand_literals(segment, assignments, uncertain_names),
+                            working_dir)
         severity = severity_for_tier(tier)
         local_reasons = parse_uncertainty(
             segment, allow_internal_markers=True)

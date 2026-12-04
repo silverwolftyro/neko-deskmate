@@ -131,8 +131,9 @@ failure_confirm_seconds = 120
 #      授权并承担后果），确认记录写进审计（时间、范围、授权版本）。
 #      插件没有任何方法能在运行期自行打开授权。
 #   3. 高风险永远呈现——critical / 删除类 / 危险写：卡片标红 + 等人，
-#      任何阈值都不进自动分支；L2 只 auto-allow 低风险（notice 及以下），
-#      **永不 auto-deny**。
+#      **L2 的任何阈值都不进自动分支**；L2 只 auto-allow 低风险（notice 及以下），
+#      **永不 auto-deny**。删除类只有本地明确判为可恢复档时，才可能进入下面
+#      独立的 B9 实验审查档；那不是 L2，也不会放宽 L2 规则。
 #   L2 的时机是**事件发生那一刻**，不等 570 秒；自动放行后发一条 blind 通知
 #   + 写一条含授权人/规则/模型/理由的审计。
 [agent_deskmate.approval]
@@ -221,6 +222,8 @@ model = "deepseek-chat"
 # 给出风险分类；**只有它判「低风险且允许」时才替你放行**，其余一律仍然问你。
 # 模型分类可能出错，错误放行需你承担后果——所以它默认关，
 # 且必须单独签字（approval_authorize 里的第三项），不是改个 true 就能用。
+# 删除类只有 tier=recoverable 才进入审查；warn/normal、极高危、含通配符
+# 分量、含 `..`、同一变量多次赋值导致目标不确定的删除都直接交人工确认。
 [agent_deskmate.auto_review]
 enabled = false
 # 下面四项留空表示复用 [agent_deskmate.model] 里的同一套连接信息。

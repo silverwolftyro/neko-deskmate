@@ -388,6 +388,55 @@ _RECOVERABLE_MARKERS = (
 #: 路径分隔符。Windows 与 POSIX 两种都认——目标是从命令原文里抠出来的，
 #: 用户在哪种 shell 里敲的我们就看到哪种。
 _PATH_SPLIT_RE = re.compile(r"[\\/]+")
+_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def _shell_path_text(path: str) -> str:
+    """还原 shell 路径里的引号与转义，但不破坏 Windows 分隔符。
+
+    shell 允许把引号放在路径中间：``bu''ild/'..'/src`` 与普通写法等价。
+    只按分隔符切原文会漏掉这种 ``..``，从而错误保留可恢复降档。
+    POSIX 形态的路径还要还原反斜杠转义；Windows 盘符、UNC 与纯反斜杠
+    形态则把反斜杠保留为分隔符，不能套用 POSIX 的转义规则。
+    """
+    text = str(path or "").strip()
+    if not text:
+        return ""
+    windows_style = bool(
+        _DRIVE_PATH_RE.match(text)
+        or text.startswith(("\\\\", "//"))
+        or ("\\" in text and "/" not in text)
+    )
+    out: list[str] = []
+    quote = ""
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == quote:
+                quote = ""
+                index += 1
+                continue
+            if (char == "\\" and quote == '"' and not windows_style
+                    and index + 1 < len(text)
+                    and text[index + 1] in {'$', '`', '"', "\\", "\n"}):
+                out.append(text[index + 1])
+                index += 2
+                continue
+            out.append(char)
+            index += 1
+            continue
+        if char in "'\"":
+            quote = char
+            index += 1
+            continue
+        if char == "\\" and not windows_style and index + 1 < len(text):
+            out.append(text[index + 1])
+            index += 2
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
 
 
 def _path_components(path: str) -> list[str]:
@@ -397,7 +446,7 @@ def _path_components(path: str) -> list[str]:
     那时候正确的答案是"这不是可恢复的"，不是"折完看起来像个缓存目录"。
     分量判定在折叠**之前**看原文，所以逃逸的路径根本到不了"可恢复"这一格。
     """
-    text = str(path or "").strip().lower()
+    text = _shell_path_text(path).lower()
     if not text:
         return []
     return [part for part in _PATH_SPLIT_RE.split(text)

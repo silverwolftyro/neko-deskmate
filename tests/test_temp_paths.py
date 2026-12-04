@@ -281,6 +281,12 @@ def test_variable_names_are_case_sensitive() -> None:
     assert _sev('MSG=/tmp/a && rm -rf "$msg"') == "critical"
 
 
+def test_repeated_assignment_is_uncertain_even_if_the_last_value_is_safe() -> None:
+    """A2351：后赋值可能改写删除时实际使用的值，不能只取最后一次。"""
+    assert _sev("D=/; rm -rf $D; D=build") == "critical"
+    assert _sev("D=build; D=src; rm -rf $D") == "critical"
+
+
 def test_the_displayed_summary_keeps_the_original_text() -> None:
     """定档用展开后的文本，**展示用原文**——用户要确认的是自己敲的那行。"""
     hit = evaluate_delete('MSG=/tmp/x && rm -f "$MSG"', agent="a", session="s")

@@ -262,6 +262,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     "installing_codex",
     false,
   )
+  const [uninstallingCodex, setUninstallingCodex] = useState(false)
 
   const loadCodexStatus = async () => {
     if (!hasAction("codex_hook_status")) return
@@ -349,6 +350,43 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       setInstallingCodex(false)
     }
   }
+
+  const onUninstallCodex = async () => {
+    const ok = await confirm({
+      title: t("panel.codex.uninstall_title", {
+        defaultValue: "卸载 Codex 审批 hook",
+      }),
+      message: t("panel.codex.uninstall_confirm", {
+        defaultValue:
+          "只会移除同桌猫的 hook 和与之匹配的授信记录；其他 hook 和设置都会保留。"
+          + "修改前会备份，重启 Codex 后生效。",
+      }),
+      confirmLabel: t("panel.codex.uninstall", { defaultValue: "卸载" }),
+    })
+    if (!ok) return
+    setUninstallingCodex(true)
+    try {
+      const res: any = await props.api.call(
+        "codex_hook_uninstall",
+        {},
+        { userInitiated: true },
+      )
+      await props.api.refresh()
+      await loadCodexStatus()
+      const msg =
+        res && typeof res === "object" && "message" in res
+          ? String(res.message)
+          : t("panel.codex.uninstalled", {
+              defaultValue: "已卸载同桌猫的 Codex 审批 hook，请重启 Codex。",
+            })
+      toast.success(msg)
+    } catch (err: any) {
+      toast.error(String(err && err.message ? err.message : err))
+    } finally {
+      setUninstallingCodex(false)
+    }
+  }
+
   const onSaveRoots = async () => {
     const list = rootsDraft
       .split("\n")
@@ -562,7 +600,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
         <Button
           tone="primary"
           onClick={onInstallCodex}
-          disabled={!running || installingCodex}
+          disabled={!running || installingCodex || uninstallingCodex}
         >
           {installingCodex
             ? t("panel.codex.installing", { defaultValue: "装配中…" })
@@ -667,6 +705,16 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
               path: String(codexStatus.config_file),
             })}
           </Text>
+        ) : null}
+        {hasAction("codex_hook_uninstall") && codexStatus.config_file ? (
+          <Button
+            onClick={onUninstallCodex}
+            disabled={!running || uninstallingCodex || installingCodex}
+          >
+            {uninstallingCodex
+              ? t("panel.codex.uninstalling", { defaultValue: "卸载中…" })
+              : t("panel.codex.uninstall", { defaultValue: "卸载" })}
+          </Button>
         ) : null}
         {/* 未授信必须留在屏幕上，不能只在装配成功的那枚 toast 里亮一秒。
             **判据是精确探测出来的 `trust`**：key 存在但 hash 不同也算未授信。

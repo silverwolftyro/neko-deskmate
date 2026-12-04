@@ -8,9 +8,8 @@
 2. ``confirm=True`` 时不校验调用来自哪里，而 docstring 声称
    "只能由用户在卡片上点按钮触发"。
 
-第 1 条硬修（空 scopes → 报错）；第 2 条改成打警告——
-这台宿主上卡片调用是否百分之百带 ``card_id`` 没能证死，
-堵错了的代价是授权功能整个不能用，比现状糟。
+第 1 条硬修（空 scopes → 报错）；第 2 条在 A2351 收紧为硬拒——
+签字必须来自带 ``card_id`` 的卡片上下文，不能只打警告后继续授权。
 """
 
 from __future__ import annotations
@@ -62,7 +61,23 @@ class _Approval:
         return {"text": "授权文案", "headline": "标题"}
 
 
-def _plugin(approval: _Approval, logger: _Logger) -> AgentDeskmatePlugin:
+class _Card:
+    def __init__(self) -> None:
+        self.updated = False
+
+    async def update(self, **_):
+        self.updated = True
+
+
+class _Ctx:
+    def __init__(self) -> None:
+        self.card = _Card()
+
+    def get_card(self, _card_id: str, **_):
+        return self.card
+
+
+def _plugin(approval: _Approval, logger: _Logger, ctx=None) -> AgentDeskmatePlugin:
     """**不过构造器**：只装配这个方法碰得到的属性。
 
     走真构造器要 ctx / config / SDK 句柄一大套，而这个入口在走到
@@ -71,7 +86,7 @@ def _plugin(approval: _Approval, logger: _Logger) -> AgentDeskmatePlugin:
     host = AgentDeskmatePlugin.__new__(AgentDeskmatePlugin)
     host._approval = approval
     host.logger = logger
-    host.ctx = None          # 空 scopes 那条在碰 ctx 之前就返回了
+    host.ctx = ctx
     return host
 
 
@@ -98,24 +113,21 @@ def test_an_all_invalid_scopes_string_is_still_not_a_grant_all() -> None:
     assert isinstance(result, Err), result
     assert approval.granted is None
 
-def test_explicit_scopes_still_grant() -> None:
-    """卡片路不受影响：它的按钮总是带显式 scopes。"""
+def test_explicit_scopes_still_grant_from_a_card() -> None:
+    """卡片路不受影响：它的按钮总是带显式 scopes 与宿主注入的 card_id。"""
     approval, log = _Approval(), _Logger()
-    result = asyncio.run(_plugin(approval, log).approval_authorize(
-        scopes="auto_decide", confirm=True))
+    ctx = _Ctx()
+    result = asyncio.run(_plugin(approval, log, ctx).approval_authorize(
+        scopes="auto_decide", confirm=True, _ctx={"card_id": "card-1"}))
     assert isinstance(result, Ok), result
     assert approval.granted == ("auto_decide",)
+    assert ctx.card.updated is True
 
 
-def test_a_signature_without_a_card_leaves_a_trace() -> None:
-    """``confirm=True`` 而不是从卡片上来的 → 日志里必须留痕。
-
-    没硬拒：这台宿主上卡片调用是否百分之百带 ``card_id`` 没能证死，
-    堵错了授权就整个不能用。但**静默的签字查不出来**，所以至少要喊一声。
-    """
+def test_a_signature_without_a_card_is_rejected() -> None:
+    """A2351：没有 card_id 不能签字，也不能只留一条 warning。"""
     approval, log = _Approval(), _Logger()
     result = asyncio.run(_plugin(approval, log).approval_authorize(
         scopes="auto_decide", confirm=True))
-    assert isinstance(result, Ok), result
-    warned = [line for line in log.lines if "不是从卡片上来的" in line]
-    assert warned, f"非卡片签字没有留下任何痕迹：{log.lines}"
+    assert isinstance(result, Err), result
+    assert approval.granted is None

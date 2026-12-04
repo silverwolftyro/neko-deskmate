@@ -53,7 +53,14 @@ try:  # Python 3.11+ 才有；宿主是 3.11，但别为这个把插件搞成 im
 except ModuleNotFoundError:  # pragma: no cover - 老版本 Python 上没有
     tomllib = None  # type: ignore[assignment]
 
-from .hooksetup import RELAY_MARKER, atomic_write_bytes, atomic_write_json, selfcheck
+from .hooksetup import (
+    RELAY_MARKER,
+    atomic_write_bytes,
+    atomic_write_json,
+    parse_relay_command,
+    relay_command_for,
+    selfcheck,
+)
 
 #: 中继脚本在插件目录里的名字。与 `hook_relay.py` 并列——两者同目录，
 #: 所以壳里那句 `import hook_relay` 才解析得到。
@@ -103,9 +110,8 @@ def _command_for(script: Path, port: int) -> tuple[str, str]:
     **两个都返回**：上游 `command` 必填，见模块 docstring。
     路径用绝对路径——hook 触发时的 cwd 是 codex 的工作目录，不是插件目录。
     """
-    marker = f" --marker {RELAY_MARKER}"
-    posix = f'{POSIX_INTERPRETER} "{script.as_posix()}" {int(port)}{marker}'
-    windows = f'python "{script}" {int(port)}{marker}'
+    posix = relay_command_for(POSIX_INTERPRETER, script.as_posix(), port)
+    windows = relay_command_for("python", str(script), port)
     return posix, windows
 
 
@@ -172,31 +178,13 @@ def _iter_our_commands(config: Any) -> list[tuple[str, Path]]:
 def _script_of(command: str) -> Path:
     """从一条 command 里取出脚本路径。取不到抛 ValueError——**不猜**。
 
-    形状与 `hooksetup.parse_relay_command` 同构：先丢掉 `--marker` 及其后的内容，
-    再丢掉开头的解释器，剩下的第一段按引号配对取出。
+    复用 Claude Code 的解析器，旧直接命令形状与 ``python -c`` fail-open
+    形状都能认；解析不出路径仍是"装了但装歪了"，不能退化成没装。
     """
-    parts = command.split()
-    kept: list[str] = []
-    skip_next = False
-    for item in parts:
-        if skip_next:
-            skip_next = False
-            continue
-        if item == "--marker":
-            skip_next = True
-            continue
-        kept.append(item)
-    if not kept:
-        raise ValueError("command 里没有可解析的段")
-    head = kept[0]
-    if head.startswith('"'):
-        closing = command.find('"', command.find(head) + 1)
-        if closing < 0:
-            raise ValueError("command 里的引号不配对")
-        return Path(command[command.find(head) + 1:closing])
-    if len(kept) < 2:
-        raise ValueError("command 里只有解释器，没有脚本路径")
-    return Path(kept[1].strip('"'))
+    script = parse_relay_command(command).get("script")
+    if not script:
+        raise ValueError("command 里没有可解析的脚本路径")
+    return Path(script)
 
 
 def _reject_json_constant(value: str) -> None:
@@ -529,6 +517,45 @@ def _toml_key(key: str) -> str:
     return json.dumps(key, ensure_ascii=False)
 
 
+def _trust_header_key(line: str) -> str | None:
+    """解析 ``[hooks.state.'<key>']`` 表头；不是该形状返回 None。"""
+    match = re.match(
+        r'^\s*\[\s*hooks\.state\.(?:\'([^\']*)\'|"((?:\\.|[^"\\])*)")\s*\]\s*(?:#.*)?$',
+        line.rstrip("\r\n"),
+    )
+    if not match:
+        return None
+    if match.group(1) is not None:
+        return match.group(1)
+    try:
+        return json.loads('"' + match.group(2) + '"')
+    except ValueError:
+        return None
+
+
+def _remove_trust_toml(text: str, key: str) -> tuple[str, bool]:
+    """移除我们那张授信表，其他配置与注释保留。"""
+    lines = text.splitlines(keepends=True)
+    kept: list[str] = []
+    skipping = False
+    removed = False
+    for line in lines:
+        found = _trust_header_key(line)
+        if found == key:
+            skipping = True
+            removed = True
+            continue
+        if skipping and re.match(r"^\s*\[", line.rstrip("\r\n")):
+            skipping = False
+        if skipping:
+            # 注释可能属于后面的表，不能连同授信表一起删掉。
+            if line.lstrip().startswith("#"):
+                kept.append(line)
+            continue
+        kept.append(line)
+    return "".join(kept), removed
+
+
 def _patch_trust_toml(text: str, key: str, trusted_hash: str) -> str:
     """只改我们那一条授信记录，别的配置与注释原样保留。
 
@@ -538,20 +565,8 @@ def _patch_trust_toml(text: str, key: str, trusted_hash: str) -> str:
     """
     newline = "\r\n" if "\r\n" in text else "\n"
     lines = text.splitlines(keepends=True)
-    header_re = re.compile(
-        r'^\s*\[\s*hooks\.state\.(?:\'([^\']*)\'|"((?:\\.|[^"\\])*)")\s*\]\s*(?:#.*)?$')
     for index, line in enumerate(lines):
-        bare = line.rstrip("\r\n")
-        match = header_re.match(bare)
-        if not match:
-            continue
-        if match.group(1) is not None:
-            found_key = match.group(1)
-        else:
-            try:
-                found_key = json.loads('"' + match.group(2) + '"')
-            except ValueError:
-                continue
+        found_key = _trust_header_key(line)
         if found_key != key:
             continue
         end = index + 1
@@ -645,6 +660,151 @@ def grant_trust(config_path: Any, *, toml_path: Any = None,
     return {"ok": True, "config_file": str(config), "backup": backup,
             "key": key, "trusted_hash": trusted_hash,
             "requires_restart": True}
+
+
+def _without_our_handlers(config: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """返回去掉我们 handler 的配置与移除数量；外来事件/group 原样保留。"""
+    cleaned = copy.deepcopy(config)
+    hooks = cleaned.get("hooks")
+    if not isinstance(hooks, dict):
+        return cleaned, 0
+    removed = 0
+    for event in list(hooks):
+        groups = hooks[event]
+        if not isinstance(groups, list):
+            continue
+        kept_groups: list[Any] = []
+        event_removed = 0
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                kept_groups.append(group)
+                continue
+            handlers = group["hooks"]
+            foreign = [handler for handler in handlers if not _handler_is_ours(handler)]
+            event_removed += len(handlers) - len(foreign)
+            removed += len(handlers) - len(foreign)
+            if not foreign:
+                continue
+            if len(foreign) == len(handlers):
+                kept_groups.append(group)
+            else:
+                new_group = copy.deepcopy(group)
+                new_group["hooks"] = foreign
+                kept_groups.append(new_group)
+        if kept_groups:
+            hooks[event] = kept_groups
+        elif event_removed:
+            del hooks[event]
+    if not hooks:
+        cleaned.pop("hooks", None)
+    return cleaned, removed
+
+
+def uninstall_config(config_path: Any, *, toml_path: Any = None,
+                     backup_dir: Any = None) -> dict[str, Any]:
+    """卸载 Codex 审批 hook，并移除这条 hook 对应的授信记录。
+
+    只认 ``RELAY_MARKER``，不按路径认；别人的 hook 与授信表不动。两份
+    全局配置都先备份。任何一份无法解析时拒绝覆盖，避免把用户配置写坏。
+    """
+    path = Path(config_path)
+    config_toml = Path(toml_path) if toml_path is not None else codex_home() / "config.toml"
+    if not path.is_file():
+        return {"ok": True, "action": "uninstall", "config_file": str(path),
+                "removed": 0, "trust_removed": False,
+                "note": "本来就没装，什么都不用做"}
+    if path.is_symlink():
+        return {"ok": False, "action": "uninstall", "config_file": str(path),
+                "removed": 0, "trust_removed": False,
+                "reason": "hooks.json 是符号链接，拒绝替换；请先改为普通文件"}
+    if path.stat().st_nlink > 1:
+        return {"ok": False, "action": "uninstall", "config_file": str(path),
+                "removed": 0, "trust_removed": False,
+                "reason": "hooks.json 有多个硬链接，拒绝原子替换；请先解除硬链接"}
+    try:
+        original_bytes = path.read_bytes()
+        loaded = _strict_json_loads(original_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        return {"ok": False, "action": "uninstall", "config_file": str(path),
+                "removed": 0, "trust_removed": False,
+                "reason": f"现有 {path} 不是合法 JSON，拒绝覆盖（{exc}）"}
+    if not isinstance(loaded, dict):
+        return {"ok": False, "action": "uninstall", "config_file": str(path),
+                "removed": 0, "trust_removed": False,
+                "reason": f"现有 {path} 不是 JSON 对象，拒绝覆盖"}
+
+    cleaned, removed = _without_our_handlers(loaded)
+    try:
+        key = hook_trust_key(path)
+    except (OSError, ValueError):
+        key = None
+
+    toml_original: bytes | None = None
+    new_toml: bytes | None = None
+    trust_removed = False
+    if key and config_toml.is_file():
+        try:
+            toml_original = config_toml.read_bytes()
+            old_text = toml_original.decode("utf-8")
+            if tomllib is None:
+                raise ValueError("当前 Python 没有 tomllib，无法安全清理授信记录")
+            tomllib.loads(old_text)
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            return {"ok": False, "action": "uninstall", "config_file": str(path),
+                    "removed": 0, "trust_removed": False,
+                    "reason": f"config.toml 不是合法 TOML，拒绝覆盖：{exc}"}
+        patched, trust_removed = _remove_trust_toml(old_text, key)
+        try:
+            tomllib.loads(patched)
+        except ValueError as exc:
+            return {"ok": False, "action": "uninstall", "config_file": str(path),
+                    "removed": 0, "trust_removed": False,
+                    "reason": f"移除授信表后的 TOML 验证不过：{exc}"}
+        if trust_removed:
+            new_toml = patched.encode("utf-8")
+
+    if removed == 0 and not trust_removed:
+        return {"ok": True, "action": "uninstall", "config_file": str(path),
+                "removed": 0, "trust_removed": False,
+                "note": "没找到我们装的 hook 或授信记录"}
+
+    hooks_backup = None
+    if removed and backup_dir is not None:
+        hooks_backup = _backup(path, Path(backup_dir), original_bytes)
+        if hooks_backup is None:
+            return {"ok": False, "action": "uninstall", "config_file": str(path),
+                    "removed": 0, "trust_removed": False,
+                    "reason": "备份失败，拒绝修改 hooks.json"}
+    trust_backup = None
+    if new_toml is not None and backup_dir is not None:
+        trust_backup = _backup_bytes(config_toml, Path(backup_dir))
+        if trust_backup is None:
+            return {"ok": False, "action": "uninstall", "config_file": str(path),
+                    "removed": 0, "trust_removed": False,
+                    "reason": "备份失败，拒绝修改 config.toml"}
+
+    if removed:
+        try:
+            atomic_write_json(path, cleaned, expected_bytes=original_bytes)
+        except (OSError, UnicodeEncodeError) as exc:
+            return {"ok": False, "action": "uninstall", "config_file": str(path),
+                    "removed": 0, "trust_removed": False, "backup": hooks_backup,
+                    "reason": f"写不进 {path}（{type(exc).__name__}）：{exc}"}
+    if new_toml is not None:
+        try:
+            atomic_write_bytes(config_toml, new_toml, expected_bytes=toml_original)
+        except OSError as exc:
+            return {"ok": False, "action": "uninstall", "config_file": str(path),
+                    "removed": removed, "trust_removed": False,
+                    "backup": hooks_backup, "trust_backup": trust_backup,
+                    "reason": f"hook 已移除，但授信表写不进（{type(exc).__name__}）：{exc}"}
+    return {
+        "ok": True, "action": "uninstall", "config_file": str(path),
+        "removed": removed, "trust_removed": trust_removed,
+        "backup": hooks_backup, "trust_backup": trust_backup,
+        "trust_config_file": str(config_toml) if trust_removed else None,
+        "note": "已摘掉同桌猫的 Codex hook 与对应授信记录",
+    }
 
 
 def status(*, config_path: Any, data_dir: Any,

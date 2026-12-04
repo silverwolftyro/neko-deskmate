@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -38,6 +40,7 @@ from plugin.plugins.agent_deskmate.codex_hooksetup import (
     read_config,
     status,
     trust_state,
+    uninstall_config,
     write_config,
 )
 from plugin.plugins.agent_deskmate.hooksetup import RELAY_MARKER
@@ -63,6 +66,10 @@ def test_both_command_fields_are_written() -> None:
     assert "\\" in handler["commandWindows"]
     assert handler["commandWindows"].startswith("python ")
     assert handler["command"].startswith("python3 ")
+    assert " -c " in handler["commandWindows"]
+    assert " -c " in handler["command"]
+    assert "||" not in handler["commandWindows"]
+    assert "||" not in handler["command"]
 
 
 def test_the_config_carries_the_marker_and_the_port() -> None:
@@ -83,6 +90,133 @@ def test_the_failure_policy_is_continue_not_block() -> None:
     assert handler["onFailure"] == "continue"
     # 超时必须 ≥ 插件的到期时间（570s），否则我们还没到期宿主先断
     assert handler["timeout"] >= 570
+
+
+def test_generated_commands_round_trip_a_script_path_with_spaces(
+        tmp_path: Path) -> None:
+    script = tmp_path / "my plugins" / "codex_hook_relay.py"
+    config = build_config(script=script, port=PORT)
+    handler = config["hooks"][CODEX_HOOK_EVENT][0]["hooks"][0]
+    path = tmp_path / "hooks.json"
+    _write_config(path, config)
+    assert codex_relay_script(path) == script
+    for field in ("command", "commandWindows"):
+        assert str(script) in handler[field] or script.as_posix() in handler[field]
+
+
+@pytest.mark.parametrize("broken", ["missing", "syntax"])
+@pytest.mark.parametrize("shell", ["cmd", "bash"])
+def test_generated_codex_command_fails_open(
+        tmp_path: Path, broken: str, shell: str) -> None:
+    """脚本缺失或语法错误在 cmd 与 Git Bash 下都必须退出 0、输出空对象。"""
+    script = tmp_path / ("missing.py" if broken == "missing" else "broken.py")
+    if broken == "syntax":
+        script.write_text("def broken(:\n", encoding="utf-8")
+    handler = build_config(script=script, port=PORT)["hooks"][CODEX_HOOK_EVENT][0]["hooks"][0]
+    command = handler["commandWindows"]
+    if shell == "cmd":
+        proc = subprocess.run(
+            command, shell=True,
+            executable=os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe"),
+            input=b"{}", capture_output=True, timeout=15, check=False,
+        )
+    else:
+        bash = shutil.which("bash")
+        if not bash:
+            pytest.skip("Git Bash 不在 PATH")
+        proc = subprocess.run(
+            [bash, "--noprofile", "--norc", "-c", command],
+            input=b"{}", capture_output=True, timeout=15, check=False,
+        )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    assert json.loads(proc.stdout.decode("utf-8")) == {}
+
+
+def test_legacy_direct_codex_command_is_still_recognised(tmp_path: Path) -> None:
+    """升级替换不能只认新 runner 形状；旧装配也要能被卸载/替换。"""
+    path = tmp_path / "hooks.json"
+    _write_config(path, {"hooks": {CODEX_HOOK_EVENT: [
+        {"matcher": "*", "hooks": [{
+            "type": "command",
+            "command": f'python3 "{SCRIPT.as_posix()}" {PORT} --marker {RELAY_MARKER}',
+            "commandWindows": f'python "{SCRIPT}" {PORT} --marker {RELAY_MARKER}',
+        }]},
+    ]}})
+    assert codex_relay_script(path) == SCRIPT
+
+
+def test_uninstall_removes_only_our_handler_and_trust_record(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "codex"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    hooks = home / "hooks.json"
+    ours = build_config(script=SCRIPT, port=PORT)["hooks"][CODEX_HOOK_EVENT][0]
+    foreign = {"type": "command", "command": "echo foreign"}
+    mixed = {"matcher": "*", "hooks": [foreign, ours["hooks"][0]]}
+    _write_config(hooks, {"hooks": {CODEX_HOOK_EVENT: [mixed]}})
+    _config(home, body=(
+        "# keep this comment\n[tui]\nwhatever = 1\n"
+        "[hooks.state.'C:/foreign/hooks.json:permission_request:0:0']\n"
+        'trusted_hash = "sha256:foreign"\n'))
+    assert grant_trust(hooks)["ok"] is True
+    key = hook_trust_key(hooks)
+
+    result = uninstall_config(hooks, backup_dir=tmp_path / "backups")
+
+    assert result["ok"] is True, result
+    assert result["removed"] == 1
+    assert result["trust_removed"] is True
+    data = json.loads(hooks.read_text(encoding="utf-8"))
+    handlers = data["hooks"][CODEX_HOOK_EVENT][0]["hooks"]
+    assert handlers == [foreign]
+    toml = (home / "config.toml").read_text(encoding="utf-8")
+    assert key not in toml
+    assert "sha256:foreign" in toml
+    assert "# keep this comment" in toml
+    assert "[tui]" in toml
+    assert Path(result["backup"]).is_file()
+    assert Path(result["trust_backup"]).is_file()
+
+    again = uninstall_config(hooks, backup_dir=tmp_path / "backups")
+    assert again["ok"] is True
+    assert again["removed"] == 0
+
+
+def test_uninstall_drops_empty_hooks_object(tmp_path: Path) -> None:
+    hooks = tmp_path / "hooks.json"
+    _write_config(hooks, build_config(script=SCRIPT, port=PORT))
+    result = uninstall_config(hooks)
+    assert result["ok"] is True
+    assert json.loads(hooks.read_text(encoding="utf-8")) == {}
+
+
+def test_uninstall_refuses_invalid_toml_without_touching_hooks(tmp_path: Path) -> None:
+    hooks = tmp_path / "hooks.json"
+    toml = tmp_path / "config.toml"
+    _write_config(hooks, build_config(script=SCRIPT, port=PORT))
+    original = hooks.read_bytes()
+    toml.write_text("[hooks.state\n这不是 toml", encoding="utf-8")
+    result = uninstall_config(hooks, toml_path=toml)
+    assert result["ok"] is False
+    assert "不是合法 TOML" in result["reason"]
+    assert hooks.read_bytes() == original
+
+
+def test_uninstall_preserves_unrelated_empty_events(tmp_path: Path) -> None:
+    hooks = tmp_path / "hooks.json"
+    config = build_config(script=SCRIPT, port=PORT)
+    config["hooks"]["SessionStart"] = []
+    _write_config(hooks, config)
+    result = uninstall_config(hooks)
+    assert result["ok"] is True
+    data = json.loads(hooks.read_text(encoding="utf-8"))
+    assert data["hooks"]["SessionStart"] == []
+
+
+def test_uninstall_missing_file_is_a_noop(tmp_path: Path) -> None:
+    result = uninstall_config(tmp_path / "missing.json")
+    assert result["ok"] is True
+    assert result["removed"] == 0
 
 
 def test_the_matcher_is_star_not_shell() -> None:

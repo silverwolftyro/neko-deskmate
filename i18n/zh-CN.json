@@ -11,6 +11,8 @@
   "entry.codex_hook_install.name": "装配并授信 Codex 审批 hook",
   "entry.codex_hook_status.description": "只看不写：Codex 的审批 hook 装没装、中继脚本在不在、版本一致不一致。",
   "entry.codex_hook_status.name": "Codex 审批 hook 状态",
+  "entry.codex_hook_uninstall.description": "从 Codex 的 ~/.codex/hooks.json 摘掉同桌猫的审批中继，并清理对应授信记录；其他 hook 与配置不动，写入前先备份。",
+  "entry.codex_hook_uninstall.name": "卸载 Codex 审批 hook",
   "entry.dump_events.description": "读一次观测源，返回最近 N 条统一事件，用于确认解析是否正确。",
   "entry.dump_events.name": "导出最近事件",
   "entry.hook_install.description": "把审批中继装进 Claude Code 的 ~/.claude/settings.json。装的是 command hook：插件没启动时中继输出空对象，Claude Code 回退原生权限弹窗，不会卡住你。返回里带改了哪个文件和备份在哪。",

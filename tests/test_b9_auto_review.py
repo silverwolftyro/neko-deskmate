@@ -425,13 +425,124 @@ def test_non_recoverable_delete_never_enters_model_auto_review() -> None:
     assert "不可恢复" in why or "极高危" in why
 
 
+@pytest.mark.parametrize("command,severity,tier", [
+    ("rm -rf build/'..'/src", "warn", "normal"),
+    ('rm -rf build/".."/src', "warn", "normal"),
+    ("rm -rf bu''ild/'..'/src", "warn", "normal"),
+    ('rm -rf /tmp/".."/etc/x', "critical", "extreme"),
+    (r"rm -rf build/\.\./src", "warn", "normal"),
+    (r"rm -rf build/.\./src", "warn", "normal"),
+    ("rm -rf build/.?/x", "warn", "normal"),
+    ("D=/; rm -rf $D; D=build", "critical", "extreme"),
+    ("D=build; D=src; rm -rf $D", "critical", "extreme"),
+    ("rm -rf ~/build/..", "critical", "extreme"),
+    ("rm -rf $HOME/build/..", "critical", "extreme"),
+    ("rm -rf /usr/lib/node_modules", "critical", "extreme"),
+    ("rm -rf /etc/build", "critical", "extreme"),
+    (r"rm -rf C:\Windows\build", "critical", "extreme"),
+    (r"rm -rf C:\Windows\Temp", "critical", "extreme"),
+    ("rmdir /s build/../src", "warn", "normal"),
+    (r"Remove-Item -Recurse C:\Windows\build", "critical", "extreme"),
+])
+def test_a2349_quoted_escaped_and_system_targets_are_not_recoverable(
+        command: str, severity: str, tier: str) -> None:
+    """A2349：引号/转义不能藏住 `..`，系统目录不能享受标记降档。"""
+    result = classify_command(command, WD)
+    assert (result.severity, result.tier) == (severity, tier)
+    eligible, why = auto_review_gate(
+        severity=result.severity, rule=result.rule, risk_tier=result.tier,
+        enabled=True, authorized_scopes=(AUTH_SCOPE_REVIEW,),
+        command=command, action_class=result.action_class,
+    )
+    assert eligible is False, why
+
+
+@pytest.mark.parametrize("target", [
+    "build",
+    r"D:\pkg\build",
+    r"\\server\share\node_modules",
+    "/usr-local/build",
+    r"C:\Windows-local\build",
+    "~/.npm",
+    "~/.cache",
+    "~/.m2",
+    "~/.gradle",
+    "~/.nuget",
+])
+def test_a2349_legitimate_recoverable_targets_stay_low_tier(target: str) -> None:
+    """修复不能误伤普通项目目录、UNC 与既有家目录缓存例外。"""
+    result = classify_command(f'rm -rf -- "{target}"', WD)
+    assert (result.severity, result.tier) == ("notice", "recoverable")
+
+
+@pytest.mark.parametrize("command", [
+    "rm -rf build/'..'/src",
+    "rm -rf /usr/lib/node_modules",
+    "rmdir /s build/../src",
+    r"Remove-Item -Recurse C:\Windows\build",
+])
+def test_a2349_gateway_never_asks_the_model_about_non_recoverable_deletes(
+        command: str, tmp_path: Path) -> None:
+    from plugin.plugins.agent_deskmate.auto_review import Review
+
+    reviewer = _FakeReviewer(Review(OUTCOME_AUTO_ALLOW, risk=RISK_LOW,
+                                    decision=DECISION_ALLOW, reason="ok"))
+    gateway = _gateway(reviewer, tmp_path)
+    try:
+        result = classify_command(command, WD)
+        pending = _record(command, severity=result.severity, rule=result.rule,
+                          action_class=result.action_class, risk_tier=result.tier)
+        assert gateway._maybe_auto_allow(pending) is False  # noqa: SLF001
+        assert reviewer.calls == []
+        assert pending.decision is None
+    finally:
+        gateway.stop()
+
+
+def test_a2349_delete_gate_also_works_without_the_rule_label(tmp_path: Path) -> None:
+    """命令事实是删除时，即使上游漏填 rule 也不能送审。"""
+    from plugin.plugins.agent_deskmate.auto_review import Review
+
+    reviewer = _FakeReviewer(Review(OUTCOME_AUTO_ALLOW, risk=RISK_LOW,
+                                    decision=DECISION_ALLOW, reason="ok"))
+    gateway = _gateway(reviewer, tmp_path)
+    try:
+        pending = _record("rm -rf src", rule="", risk_tier="normal")
+        assert gateway._maybe_auto_allow(pending) is False  # noqa: SLF001
+        assert reviewer.calls == []
+    finally:
+        gateway.stop()
+
+
+@pytest.mark.parametrize("command", [
+    "rm -rf build",
+    "rmdir build",
+    r"Remove-Item -Recurse .\build",
+])
+def test_a2349_recoverable_delete_is_the_only_delete_sent_to_review(
+        command: str, tmp_path: Path) -> None:
+    from plugin.plugins.agent_deskmate.auto_review import Review
+
+    reviewer = _FakeReviewer(Review(OUTCOME_AUTO_ALLOW, risk=RISK_LOW,
+                                    decision=DECISION_ALLOW, reason="ok"))
+    gateway = _gateway(reviewer, tmp_path)
+    try:
+        result = classify_command(command, WD)
+        pending = _record(command, severity=result.severity, rule=result.rule,
+                          action_class=result.action_class, risk_tier=result.tier)
+        assert gateway._maybe_auto_allow(pending) is True  # noqa: SLF001
+        assert len(reviewer.calls) == 1
+    finally:
+        gateway.stop()
+
+
 def test_the_gate_counts_raw_newlines_in_the_prompt_budget() -> None:
     """折叠空白会把长命令伪装成短命令，绕过 400 字审查预算。"""
-    command = "echo x\n" + " " * 390 + "rm -rf ~"
+    command = "echo x\n" + " " * 390 + "npm run build"
     assert len(" ".join(command.split())) < 400
     assert len(command) > 400
     eligible, why = auto_review_gate(
-        severity="warn", rule="delete", risk_tier="normal", enabled=True,
+        severity="warn", rule="", risk_tier="normal", enabled=True,
         authorized_scopes=(AUTH_SCOPE_REVIEW,), command=command)
     assert eligible is False
     assert "超过自动审查上限" in why
@@ -722,13 +833,15 @@ def test_the_prompt_only_gets_the_four_categories(tmp_path: Path) -> None:
                                     decision=DECISION_ALLOW, reason="ok"))
     gateway = _gateway(reviewer, tmp_path)
     try:
-        gateway._maybe_auto_allow(_record("rm -rf build"))  # noqa: SLF001
+        pending = _record("rm -rf build", severity="notice", rule="delete",
+                          risk_tier="recoverable")
+        gateway._maybe_auto_allow(pending)  # noqa: SLF001
         assert len(reviewer.calls) == 1
         call = reviewer.calls[0]
         assert set(call) == {"tool_name", "command", "cwd", "tier", "facts"}
         assert call["command"] == "rm -rf build"
         assert call["cwd"] == WD
-        assert call["tier"] == "normal"
+        assert call["tier"] == "recoverable"
         assert "build" in call["facts"]
     finally:
         gateway.stop()

@@ -103,6 +103,7 @@ from .commands import (
     INVALID_COMMAND,
     MAX_CARD_ACTIONS,
     TIER_EXTREME,
+    TIER_RECOVERABLE,
     TIER_UNKNOWN,
     action_phrase,
     all_action_phrases,
@@ -646,7 +647,7 @@ def auto_review_gate(*, severity: str, rule: str, risk_tier: str,
     - 这道是"本地说不准，让模型补一只眼"，所以**不要求白名单**——
       否则 B9 永远只会覆盖 `ls` 这类已经放行了的东西，白做。
 
-    但本地仍然留着四道否决权（B0 原则 6：模型可能错误放权，
+    但本地仍然留着五道否决权（B0 原则 6：模型可能错误放权，
     不靠模型自觉，靠结构限制）：
 
     1. 没开 / 没签字 → 不问；
@@ -654,7 +655,9 @@ def auto_review_gate(*, severity: str, rule: str, risk_tier: str,
     3. 极高危档位 → 不问（工作区外 / 家目录 / 盘根 / 系统目录 / 目标不可解析）；
     4. 词典认得的不可恢复动作（``discard``，如 ``git reset --hard``）→ 不问。
        这一类本地已经知道"找不回来"，让模型一句话就放行不合理。
-    5. **命令超过 ``REVIEW_MAX_COMMAND_CHARS`` 字 → 不问**（2026-11-28，深审 E 条）。
+    5. 删除类不是可恢复档 → 不问。``warn/normal`` 删除仍然可能删掉源码或
+       既有数据，不能靠模型一句 low+allow 就替用户放行。
+    6. **命令超过 ``REVIEW_MAX_COMMAND_CHARS`` 字 → 不问**（2026-11-28，深审 E 条）。
        prompt 里命令是头尾各 200 字、中间省略；超过 400 字，中间那段模型
        一个字都没见过，而那正是塞 ``git push -f`` / ``chmod`` / ``schtasks``
        的位置。本地只判删除目标与词典项，中间漏过，它判 low+allow 就放行。
@@ -678,6 +681,9 @@ def auto_review_gate(*, severity: str, rule: str, risk_tier: str,
         return False, "目标属极高危档位，任何配置不得自动放行"
     if rule == RULE_DISCARD:
         return False, "词典已认定它不可恢复，不让模型一句话放行"
+    if rule == RULE_DELETE or is_delete_command(command):
+        if risk_tier != TIER_RECOVERABLE:
+            return False, "删除类仅可恢复档可进自动审查，其余必须人工确认"
     if rule in SAFETY_RULES:
         return False, "敏感或系统安全动作不进自动审查"
     # 长度按**原文**算，不能走 command_length 的折叠空白口径：换行是 shell

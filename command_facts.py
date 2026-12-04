@@ -42,6 +42,7 @@ from .shell_syntax import (
     _CODE_INTERPRETERS,
     _DELETE_PARAM,
     _EXEC_PARAMS,
+    _GLOB_CHARS_RE,
     _INLINE_DESTRUCTIVE_RE,
     _MAX_SUBSTITUTION_DEPTH,
     _NAVIGATION_COMMANDS,
@@ -63,6 +64,7 @@ from .shell_syntax import (
     _normalise_pairs,
     _path_components,
     _segments,
+    _shell_path_text,
     _split_simple_commands,
     _split_windows_tokens,
     _strip_line_continuations,
@@ -1382,8 +1384,11 @@ def _is_system_path(target: str) -> bool:
     # 所以看不出问题。同命令赋值展开之后它就露出来了——**修一个洞
     # 会露出下一个洞，所以每个"更聪明"的改动都要往危险方向回归一遍**。
     lowered = _norm(target)
-    return any(lowered.startswith(prefix.replace("/", "\\"))
-               for prefix in _SYSTEM_DIRS)
+    return any(
+        lowered == prefix.replace("/", "\\")
+        or lowered.startswith(prefix.replace("/", "\\") + "\\")
+        for prefix in _SYSTEM_DIRS
+    )
 
 
 #: **系统临时目录**：删了不可惜的地方。
@@ -1447,7 +1452,7 @@ def _is_temp_path(target: str) -> bool:
     前缀那点信息全是假的。这种目标交给 ``_target_hides_scope``——它含 ``%VAR%``，
     会被判"藏住了作用域"，按最坏的猜。方向相反才是危险的。
     """
-    raw = str(target or "").strip()
+    raw = _shell_path_text(target)
     if not raw:
         return False
     if any(part == ".." for part in re.split(r"[\\/]+", raw)):
@@ -1480,7 +1485,7 @@ def _norm(path: str) -> str:
     这里要的是"反斜杠风格的那一套折叠规则"，而反斜杠风格正是我们刚统一出来的
     中间形态。按平台分流会得出两套答案，那正是本项目明令禁止的"两套判据"。
     """
-    text = str(path or "").replace("/", "\\")
+    text = _shell_path_text(path).replace("/", "\\")
     if not text:
         return ""
     return ntpath.normpath(text).replace("/", "\\").lower()
@@ -1507,7 +1512,8 @@ def _under(path: str, root: str) -> bool:
 
 
 def _is_absolute(target: str) -> bool:
-    return bool(re.match(r"^[A-Za-z]:[\\/]", target)) or target.startswith(("/", "\\"))
+    text = _shell_path_text(target)
+    return bool(re.match(r"^[A-Za-z]:[\\/]", text)) or text.startswith(("/", "\\"))
 
 def _segment_targets(segment: list[tuple[str, str]]) -> tuple[str, ...]:
     """一段（**已配对**）里的路径目标，保留原文大小写。
@@ -1638,12 +1644,12 @@ def delete_targets(command: str) -> tuple[str, ...]:
     ``D:/other/x.txt`` 不能变成 ``d:/other/x.txt``。
     """
     found: list[str] = []
-    assignments = _literal_assignments(command)
+    assignments, uncertain_names = _literal_assignments(command)
     for segment in _segments(command):
         if not _segment_has_delete(segment):
             continue
         for target in _segment_targets(segment):
-            found.append(_expand_literals(target, assignments))
+            found.append(_expand_literals(target, assignments, uncertain_names))
     return tuple(found)
 
 
@@ -1656,8 +1662,8 @@ _VAR_REF_RE = re.compile(
     r"|%(?P<pct>[A-Za-z_][A-Za-z0-9_]*)%")
 
 
-def _literal_assignments(command: str) -> dict[str, str]:
-    """同一条命令里的 ``VAR=字面值`` 赋值。**只收不含替换的值**。
+def _literal_assignments(command: str) -> tuple[dict[str, str], frozenset[str]]:
+    """同一条命令里的字面赋值，以及必须视为不确定的变量名。
 
     shell 脚本的惯用形状是"先赋值、再用"::
 
@@ -1669,7 +1675,9 @@ def _literal_assignments(command: str) -> dict[str, str]:
     脚本清理自己的临时文件。**"永不递减"的那一档被耗光了**——
     用户原话：「其中很大部分还是误报，根本就没必要报告的事情」。
 
-    赋值就在同一条命令里写着，读它不是猜。
+    赋值就在同一条命令里写着，读它不是猜。但同一变量赋值多次时，
+    后赋值可能改写前一次删除实际使用的值；这种顺序依赖不猜，统一按
+    不确定处理。
 
     **只收字面值**：值里含 ``$`` / 反引号 / ``%NAME%`` 的一律不收——
     那说明值本身要从别处取，我们不知道它是什么，按最坏的猜
@@ -1677,22 +1685,31 @@ def _literal_assignments(command: str) -> dict[str, str]:
     因此仍然落 EXTREME。
     """
     out: dict[str, str] = {}
+    seen: set[str] = set()
+    uncertain: set[str] = set()
     for segment in _segments(command):
         for raw, _norm in segment:
             if not is_assignment(raw):
                 continue
             name, _, value = raw.partition("=")
             name = name.strip()
-            value = value.strip().strip("\"'")
-            if not name or not value:
+            if not name:
                 continue
-            if _SUBSTITUTION_RE.search(value):
-                continue          # 值自身要替换 → 我们不知道它是什么
+            if name in seen:
+                uncertain.add(name)
+                out.pop(name, None)
+            seen.add(name)
+            if name in uncertain:
+                continue
+            value = value.strip().strip("\"'")
+            if not value or _SUBSTITUTION_RE.search(value):
+                continue
             out[name] = value
-    return out
+    return out, frozenset(uncertain)
 
 
-def _expand_literals(target: str, assignments: dict[str, str]) -> str:
+def _expand_literals(target: str, assignments: dict[str, str],
+                     uncertain_names: frozenset[str] = frozenset()) -> str:
     """把目标里的 ``$VAR`` / ``${VAR}`` / ``%VAR%`` 换成已知字面值。
 
     换不出来就**原样返回**——调用方随后会按"藏住了"判，方向是安全的
@@ -1702,11 +1719,13 @@ def _expand_literals(target: str, assignments: dict[str, str]) -> str:
     宽松匹配会把一条本来无害的命令（``$msg`` 展开成空）误判成已知路径，
     也可能把危险的误判成安全的——严格才是对的。
     """
-    if not assignments:
+    if not assignments and not uncertain_names:
         return target
 
     def _sub(match: "re.Match[str]") -> str:
         name = match.group("braced") or match.group("bare") or match.group("pct")
+        if name in uncertain_names:
+            return match.group(0)
         return assignments.get(name, match.group(0))
 
     return _VAR_REF_RE.sub(_sub, str(target or ""))
@@ -1853,43 +1872,74 @@ def is_recoverable_target(target: str) -> bool:
     第一条尤其糟：它**绕过了 0.6.4 的 `../` 逃逸修复**，而同一个文件里的
     ``_is_temp_path`` 明确拒绝带 `..` 的路径。两处对"逃逸"给出不同答案。
 
-    **含 `..` 的一律不认**：`..` 自己是一个分量，它不等于任何标记。
+    **含 `..` 或通配符的一律不认**：`..` 自己是一个分量，它不等于任何标记；
+    通配符分量则可能展开到标记目录之外，不能仅凭字面前缀降档。
     代价是 `build/../dist`（其实就等于 `dist`）也拿不到降档，落 warn。
     那是多报不是漏报，方向正确——而且写成这样的人大概正是不想让人看清它删什么。
     """
-    parts = _path_components(target)
+    text = _shell_path_text(target)
+    parts = _path_components(text)
     if not parts:
         return False
-    if ".." in parts:
+    if ".." in parts or _GLOB_CHARS_RE.search(text):
         return False
     return any(part in _RECOVERABLE_MARKERS for part in parts)
 
 
-def _is_home_or_root(target: str) -> bool:
-    """家目录 / 盘根。这些地方的破坏面没有边界。"""
-    text = str(target or "").strip().replace("/", "\\").rstrip("\\")
-    if not text:
-        return True
-    lowered = text.lower()
-    if lowered in ("~", "%userprofile%", "%home%", "%homepath%", "$home"):
-        return True
-    if lowered.startswith(("~\\", "%userprofile%\\", "%home%\\", "$home\\")):
-        return True
-    return bool(_DRIVE_ROOT_RE.match(text)) or text in ("\\", "/")
+_HOME_ROOTS = ("~", "%userprofile%", "%home%", "%homepath%", "$home")
+_HOME_CACHE_MARKERS = frozenset({".npm", ".cache", ".m2", ".gradle", ".nuget"})
+
+
+def _home_scope(target: str) -> tuple[bool, tuple[str, ...]]:
+    """``(是否家目录根, 家目录下的分量)``。"""
+    text = _shell_path_text(target).replace("/", "\\").rstrip("\\").lower()
+    for root in _HOME_ROOTS:
+        if text == root:
+            return True, ()
+        prefix = root + "\\"
+        if text.startswith(prefix):
+            parts = tuple(part for part in text[len(prefix):].split("\\") if part)
+            return False, parts
+    return False, ()
+
+
+def _is_home_root(target: str) -> bool:
+    return _home_scope(target)[0]
+
+
+def _is_home_path(target: str) -> bool:
+    root, parts = _home_scope(target)
+    return root or bool(parts)
+
+
+def _is_home_cache(target: str) -> bool:
+    """既有用户决策：家目录下的显式缓存仍可享受可恢复档。"""
+    root, parts = _home_scope(target)
+    return not root and bool(parts) and parts[0] in _HOME_CACHE_MARKERS
+
+
+def _is_drive_root(target: str) -> bool:
+    text = _shell_path_text(target).replace("/", "\\").rstrip("\\")
+    return bool(_DRIVE_ROOT_RE.match(text)) or text in ("\\", "")
 
 
 def _tier_of_one(target: str, working_directory: str | None) -> str:
     """单个目标的档位。"""
-    if is_recoverable_target(target):
-        return TIER_RECOVERABLE
-    # 临时目录排在 home/root 与 system **之前**：它要先于那两道拦下来，
-    # 否则 `%TEMP%` 会掉到 `_under` 里被判成"工作区内"（warn），
-    # 而它其实压根不在工作区——那是个错的宽松，不是对的宽松。
-    # `C:\Windows\Temp` 不受影响：它不在 `_TEMP_PATH_RE` 里，仍走 system 档。
+    # 系统目录与家目录根不享受任何可恢复降档。必须先于标记判断，
+    # 否则 `/usr/lib/node_modules`、`C:\Windows\build` 会被误当 notice。
+    if _is_home_root(target) or _is_drive_root(target) or _is_system_path(target):
+        return TIER_EXTREME
+    # 临时目录单独识别；系统目录已先行拦截，所以 `C:\Windows\Temp`
+    # 仍走 system 档，不会因为名字里有 Temp 被降档。
     if _is_temp_path(target):
         return TIER_RECOVERABLE
-    if _is_home_or_root(target) or _is_system_path(target):
+    # 家目录缓存是用户明确保留的低档例外；其他家目录路径不能因为
+    # 名字里有 build/dist 就降档。
+    if _is_home_path(target) and not (_is_home_cache(target)
+                                      and is_recoverable_target(target)):
         return TIER_EXTREME
+    if is_recoverable_target(target):
+        return TIER_RECOVERABLE
     if not working_directory:
         # B8：**拿不到工作目录 ≠ 最坏**。老实现这里返回极高危，于是转录里
         # 每条缺 cwd 的删除都顶【严重】，而审批卡片（hook payload 带 cwd）

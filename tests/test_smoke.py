@@ -87,7 +87,7 @@ def test_events_registered() -> None:
         # （`~/.codex/hooks.json` vs `~/.claude/settings.json`）、判据不同、
         # 而且 Codex 多一道授信——合成一个入口就是两套判据共用一个名字。
         # `codex_hook_status` 是只读体检，面板是消费者。
-        "codex_hook_install", "codex_hook_status",
+        "codex_hook_install", "codex_hook_status", "codex_hook_uninstall",
         "model_test",
         "pending_list", "audit_list",
         "settings_set_roots", "settings_set_speak", "speak_test",
@@ -110,6 +110,7 @@ def test_events_registered() -> None:
     assert registered["approval_authorize"].event_type == "plugin_entry"
     # hook 装配：5a 实测发现没人装 hook 是"卡片永远不来"的头号原因
     assert registered["hook_install"].event_type == "plugin_entry"
+    assert registered["codex_hook_uninstall"].event_type == "plugin_entry"
     assert registered["hook_uninstall"].event_type == "plugin_entry"
     # 5b：模型建议 + 测试连接
     assert registered["model_test"].event_type == "plugin_entry"

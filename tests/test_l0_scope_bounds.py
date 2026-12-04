@@ -82,21 +82,22 @@ def _record(command: str, cwd: str = WD) -> SimpleNamespace:
 # ── 误报：通配符不再毒化整条命令 ────────────────────────────────────────
 
 
-@pytest.mark.parametrize("command", [
-    "rm -rf build/*",
-    "rm -rf build/**",
-    "rm -rf D:/p/dist/*",
-    "rm -rf node_modules/.cache/*",
+@pytest.mark.parametrize("command,expected", [
+    ("rm -rf build/*", TIER_NORMAL),
+    ("rm -rf build/**", TIER_NORMAL),
+    ("rm -rf D:/p/dist/*", TIER_EXTREME),
+    ("rm -rf node_modules/.cache/*", TIER_NORMAL),
 ])
-def test_glob_with_a_literal_directory_prefix_is_bounded(command: str) -> None:
-    """通配符前面有字面目录 → 作用域被那个目录圈住，按它判档。
+def test_glob_with_a_literal_directory_prefix_is_bounded_but_not_recoverable(
+        command: str, expected: str) -> None:
+    """通配符前面有字面目录 → 作用域有界，但不能因此降为可恢复档。
 
-    ``build`` 本来就在可恢复词表上：``rm -rf build/*`` 与 ``rm -rf build``
-    删的是同一批东西，没有理由一个 notice 一个 critical。
+    A2351：``build/*`` 仍可能展开到构建目录之外的通配语义无法静态证明，
+    因此保留 warn/normal，并由 B9 删除门槛交人工确认。
     """
     assert target_unparseable(command) is False
-    assert _tier(command) == TIER_RECOVERABLE
-    assert _severity(command) == "notice"
+    assert _tier(command) == expected
+    assert _severity(command) == ("critical" if expected == TIER_EXTREME else "warn")
 
 
 def test_glob_inside_a_flag_value_does_not_poison_the_target() -> None:
@@ -242,25 +243,20 @@ def test_card_and_gate_agree_on_the_same_command(tmp_path) -> None:
 # ── 修复的收益：模型审查摸得到这些命令了 ────────────────────────────────
 
 
-@pytest.mark.parametrize("command", [
-    "rm -rf build/*",
-    'rm -rf build --exclude="*.log"',
-    "rm -rf dist && echo \"*\"",
+@pytest.mark.parametrize("command,expected", [
+    ("rm -rf build/*", False),
+    ('rm -rf build --exclude="*.log"', True),
+    ("rm -rf dist && echo \"*\"", True),
 ])
-def test_bounded_globs_no_longer_veto_the_model_review(command: str) -> None:
-    """档位不再是极高危 → ``auto_review_gate`` 第三道墙不再一票否决。
-
-    这条是这次改动**真正的收益**，也是它值得做的理由：改前一个 ``*``
-    同时废掉播报、L2 自动放行、B9 模型审查三条路，DSH 那套
-    "只让 low+allow 通过"的设计根本摸不到这些命令。
-    """
+def test_bounded_globs_only_leave_non_glob_deletes_eligible_for_review(
+        command: str, expected: bool) -> None:
+    """A2351：通配符目标不再享受可恢复降档，因此也不能进入 B9。"""
     severity, _, _ = assess_risk("Bash", {"command": command}, WD)
     tier = assess_tier("Bash", {"command": command}, WD)
-    assert tier != TIER_EXTREME
     ok, why = auto_review_gate(severity=severity, rule="delete", risk_tier=tier,
                                enabled=True,
                                authorized_scopes=("auto_review",))
-    assert ok is True, f"模型还是问都不问：{why}"
+    assert ok is expected, f"{command}: {why}"
 
 
 @pytest.mark.parametrize("command", ["rm -rf *", "rm -rf $HOME", "rm -rf ../.."])

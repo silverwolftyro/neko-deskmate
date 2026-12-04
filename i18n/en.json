@@ -11,6 +11,8 @@
   "entry.codex_hook_install.name": "Install and Trust Codex Approval Hook",
   "entry.codex_hook_status.description": "Read-only check: whether Codex's approval hook is installed, whether the relay script is present, and whether it matches this plugin version.",
   "entry.codex_hook_status.name": "Codex Approval Hook Status",
+  "entry.codex_hook_uninstall.description": "Removes the Deskmate approval relay from Codex's ~/.codex/hooks.json and deletes its matching trust record. Other hooks and settings stay untouched; both files are backed up first.",
+  "entry.codex_hook_uninstall.name": "Uninstall Codex Approval Hook",
   "entry.dump_events.description": "Reads the observation sources once and returns the most recent N unified events, to confirm the parsing is correct.",
   "entry.dump_events.name": "Dump Recent Events",
   "entry.hook_install.description": "Installs the approval relay into Claude Code's ~/.claude/settings.json as a command hook: when the plugin is not running the relay emits an empty object and Claude Code falls back to its native permission prompt. The reply names the file changed and where the backup is.",
