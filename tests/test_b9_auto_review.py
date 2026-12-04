@@ -31,6 +31,7 @@ from plugin.plugins.agent_deskmate.approval import (
     PendingApproval,
     auto_review_gate,
     build_authorize_html,
+    classify_command,
 )
 from plugin.plugins.agent_deskmate.auto_review import (
     DECISION_ALLOW,
@@ -355,6 +356,73 @@ def test_the_gate_opens_for_the_borderline_cases(severity: str,
                                      risk_tier=tier, enabled=True,
                                      authorized_scopes=(AUTH_SCOPE_REVIEW,))
     assert eligible is True, why
+
+
+@pytest.mark.parametrize("target", [
+    r"D:\demo\proj\build\x",
+    r"D:\demo\proj\node_modules\x",
+    r"%TEMP%\neko-probe",
+    "/tmp/neko-probe",
+])
+def test_recoverable_deletes_need_enabled_authorized_model_review(target: str) -> None:
+    """临时目录与 build/dist 等可恢复目录走同一条 B9 边界。
+
+    删除不在 L2 只读白名单；只有开启并单独授权模型审查后，本地门槛才打开。
+    最终是否放行仍由模型 low+allow 决定。
+    """
+    from plugin.plugins.agent_deskmate.rules import l2_readonly_allowed
+
+    command = f'rm -rf -- "{target}"'
+    result = classify_command(command, WD)
+    assert (result.severity, result.rule, result.tier) == ("notice", "delete", "recoverable")
+    assert l2_readonly_allowed(command) is False
+
+    eligible, why = auto_review_gate(
+        severity=result.severity, rule=result.rule, risk_tier=result.tier,
+        enabled=True, authorized_scopes=(AUTH_SCOPE_REVIEW,),
+        command=command, action_class=result.action_class,
+    )
+    assert eligible is True, why
+
+    disabled, _ = auto_review_gate(
+        severity=result.severity, rule=result.rule, risk_tier=result.tier,
+        enabled=False, authorized_scopes=(AUTH_SCOPE_REVIEW,),
+        command=command, action_class=result.action_class,
+    )
+    unsigned, _ = auto_review_gate(
+        severity=result.severity, rule=result.rule, risk_tier=result.tier,
+        enabled=True, authorized_scopes=(),
+        command=command, action_class=result.action_class,
+    )
+    assert disabled is False
+    assert unsigned is False
+
+
+@pytest.mark.parametrize("command,severity,tier", [
+    ("rm -rf build/..", "warn", "normal"),
+    ("rm -rf node_modules/../src", "warn", "normal"),
+    ("rm -rf /tmp/../home/alpha", "critical", "extreme"),
+    ("rm -rf build src", "warn", "normal"),
+    ("rm -rf dist/* ../*", "critical", "extreme"),
+])
+def test_recoverable_markers_do_not_hide_dotdot_or_multi_target_scope(
+        command: str, severity: str, tier: str) -> None:
+    """可恢复标记不能掩盖 `..`、多目标或通配符的真实范围。"""
+    result = classify_command(command, WD)
+    assert (result.severity, result.tier) == (severity, tier)
+    assert result.tier != "recoverable"
+
+
+def test_non_recoverable_delete_never_enters_model_auto_review() -> None:
+    result = classify_command('rm -rf -- "D:/other/x"', WD)
+    assert (result.severity, result.tier) == ("critical", "extreme")
+    eligible, why = auto_review_gate(
+        severity=result.severity, rule=result.rule, risk_tier=result.tier,
+        enabled=True, authorized_scopes=(AUTH_SCOPE_REVIEW,),
+        command='rm -rf -- "D:/other/x"', action_class=result.action_class,
+    )
+    assert eligible is False
+    assert "不可恢复" in why or "极高危" in why
 
 
 def test_the_gate_counts_raw_newlines_in_the_prompt_budget() -> None:
