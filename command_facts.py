@@ -470,7 +470,7 @@ def _redirect_safety_fact(text: str) -> CommandFacts | None:
 
 _READ_PATH_COMMANDS = frozenset({
     "cat", "type", "more", "less", "bat", "head", "tail", "get-content", "gc",
-    "select-string",
+    "select-string", "base64", "xxd", "od", "tar",
     "grep", "egrep", "fgrep", "rg", "findstr", "jq", "ls", "dir",
     "get-childitem",
 })
@@ -483,6 +483,145 @@ _COPY_PATH_COMMANDS = frozenset({
 })
 
 
+_GREP_VALUE_OPTIONS = frozenset({
+    "-e", "--regexp", "-f", "--file", "-A", "-B", "-C", "-m",
+    "--after-context", "--before-context", "--context", "--max-count",
+    "--include", "--exclude", "--glob", "-g", "--type", "-t",
+    "--type-not", "-T", "--max-depth", "--sort", "--sortr", "--pre",
+    "--pre-glob", "--hostname-bin", "--ignore-file", "--encoding", "--engine",
+})
+_GREP_PATTERN_OPTIONS = frozenset({"-e", "--regexp"})
+_GREP_FILE_OPTIONS = frozenset({"-f", "--file"})
+
+
+def _grep_path_tokens(tokens: list[str]) -> list[str]:
+    paths: list[str] = []
+    positional: list[str] = []
+    pattern_supplied = False
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--":
+            positional.extend(tokens[index + 1:])
+            break
+        if token in _GREP_VALUE_OPTIONS:
+            if index + 1 < len(tokens):
+                value = tokens[index + 1]
+                if token in _GREP_FILE_OPTIONS:
+                    paths.append(value)
+                if token in _GREP_PATTERN_OPTIONS:
+                    pattern_supplied = True
+            index += 2
+            continue
+        if token.startswith("--regexp=") or (
+                token.startswith("-e") and len(token) > 2):
+            pattern_supplied = True
+            index += 1
+            continue
+        if token.startswith("--file=") or (
+                token.startswith("-f") and len(token) > 2):
+            paths.append(token.split("=", 1)[1] if "=" in token else token[2:])
+            index += 1
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        positional.append(token)
+        index += 1
+    if not pattern_supplied and positional:
+        positional = positional[1:]
+    paths.extend(positional)
+    return paths
+
+
+def _findstr_path_tokens(tokens: list[str]) -> list[str]:
+    paths: list[str] = []
+    positional: list[str] = []
+    string_supplied = False
+    strings_from_file = False
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        lower = token.lower()
+        if lower.startswith("/c:"):
+            string_supplied = True
+            index += 1
+            continue
+        if lower == "/c":
+            string_supplied = True
+            index += 2
+            continue
+        if lower.startswith(("/f:", "/g:")):
+            paths.append(token.split(":", 1)[1])
+            strings_from_file = True
+            index += 1
+            continue
+        if lower in {"/f", "/g"}:
+            if index + 1 < len(tokens):
+                paths.append(tokens[index + 1])
+                strings_from_file = True
+            index += 2
+            continue
+        if lower.startswith("/d:"):
+            index += 1
+            continue
+        if lower == "/d":
+            index += 2
+            continue
+        if token.startswith("/"):
+            index += 1
+            continue
+        positional.append(token)
+        index += 1
+    if not string_supplied and not strings_from_file and positional:
+        positional = positional[1:]
+    paths.extend(positional)
+    return paths
+
+
+def _select_string_path_tokens(tokens: list[str]) -> list[str]:
+    paths: list[str] = []
+    positional: list[str] = []
+    explicit_path = False
+    pattern_supplied = False
+    input_object = False
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        lower = token.lower()
+        if lower in {"-path", "-literalpath"}:
+            if index + 1 < len(tokens):
+                paths.append(tokens[index + 1])
+                explicit_path = True
+            index += 2
+            continue
+        if lower.startswith(("-path:", "-literalpath:")):
+            paths.append(token.split(":", 1)[1])
+            explicit_path = True
+            index += 1
+            continue
+        if lower in {"-pattern", "-inputobject", "-encoding", "-context",
+                     "-include", "-exclude"}:
+            pattern_supplied = pattern_supplied or lower == "-pattern"
+            input_object = input_object or lower == "-inputobject"
+            index += 2
+            continue
+        if lower.startswith(("-pattern:", "-inputobject:")):
+            pattern_supplied = pattern_supplied or lower.startswith("-pattern:")
+            input_object = input_object or lower.startswith("-inputobject:")
+            index += 1
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        positional.append(token)
+        index += 1
+    if not explicit_path and not input_object and not pattern_supplied and positional:
+        positional = positional[1:]
+    paths.extend(positional)
+    return paths
+
+
 def _read_safety_fact(head: str, body: list[str]) -> CommandFacts | None:
     if head not in _READ_PATH_COMMANDS:
         return None
@@ -491,7 +630,15 @@ def _read_safety_fact(head: str, body: list[str]) -> CommandFacts | None:
                             or token.startswith("--hostname-bin=")
                             for token in body[1:]):
         return None  # 外部程序执行比“读取敏感路径”更严重，交回原词典处理。
-    found = [fact for token in body[1:]
+    if head in {"grep", "egrep", "fgrep", "rg"}:
+        candidates = _grep_path_tokens(body[1:])
+    elif head == "findstr":
+        candidates = _findstr_path_tokens(body[1:])
+    elif head == "select-string":
+        candidates = _select_string_path_tokens(body[1:])
+    else:
+        candidates = body[1:]
+    found = [fact for token in candidates
              if (fact := _path_safety_fact(token, ACCESS_READ)) is not None]
     if not found:
         return None
@@ -583,6 +730,12 @@ def _exfil_fact(head: str, body: list[str]) -> CommandFacts | None:
                 targets.append(value[1:])
             elif "=@" in value:
                 targets.append(value.split("=@", 1)[1])
+    elif head == "wget":
+        for index, token in enumerate(body[1:], start=1):
+            if token == "--post-file" and index + 1 < len(body):
+                targets.append(body[index + 1])
+            elif token.startswith("--post-file="):
+                targets.append(token.split("=", 1)[1])
     elif head in {"scp", "rsync"} and len(body) >= 3:
         operands = [token for token in body[1:] if not token.startswith("-")]
         if len(operands) >= 2 and _remote_target(operands[-1]):
@@ -646,6 +799,15 @@ def _structured_command_facts(text: str) -> CommandFacts | None:
     bodies = [body for body in _command_bodies(text) if body]
     if not bodies:
         return None
+    # 管道里的上传动作必须先于读取动作：tar ~/.ssh | curl 是外发，
+    # 不能因为 tar 现在能识别敏感读取就退化成 credential。
+    for pairs in bodies:
+        body = [norm for _raw, norm in pairs]
+        if is_help_only(body[1:]):
+            continue
+        exfil = _exfil_fact(basename(body[0]), body)
+        if exfil is not None:
+            return exfil
     for pairs in bodies:
         body = [norm for _raw, norm in pairs]
         raw_body = [raw for raw, _norm in pairs]
@@ -659,7 +821,7 @@ def _structured_command_facts(text: str) -> CommandFacts | None:
         redirect_fact = _redirect_safety_fact(text)
         if redirect_fact is not None:
             return redirect_fact
-        for finder in (_exfil_fact, _system_safety_fact, _process_safety_fact,
+        for finder in (_system_safety_fact, _process_safety_fact,
                        _link_safety_fact, _read_safety_fact, _write_safety_fact):
             safety = finder(head, body)
             if safety is not None:
