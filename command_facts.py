@@ -10,6 +10,15 @@ from typing import Any
 from .command_types import (
     _WORST_FIRST,
     COMMAND_DISPLAY_MAX,
+    SAFETY_CREDENTIAL,
+    SAFETY_EXFIL,
+    SAFETY_FORCE_PUSH,
+    SAFETY_PROCESS,
+    SAFETY_SCRIPT_EXEC,
+    SAFETY_SELF_PROTECT,
+    SAFETY_SENSITIVE_READ,
+    SAFETY_SENSITIVE_WRITE,
+    SAFETY_SYSTEM,
     TIER_EXTREME,
     TIER_NORMAL,
     TIER_RECOVERABLE,
@@ -22,6 +31,13 @@ from .command_types import (
     _Rule,
 )
 from .dry_run import is_git_clean_dry_run
+from .sensitive_paths import (
+    ACCESS_READ,
+    ACCESS_WRITE,
+    KIND_CREDENTIAL,
+    KIND_SELF_PROTECT,
+    classify_sensitive_path,
+)
 from .shell_syntax import (
     _CODE_INTERPRETERS,
     _DELETE_PARAM,
@@ -89,6 +105,8 @@ _RULES: tuple[_Rule, ...] = (
         consequence="以后每次开机它都会自己跑，你未必想得起来",
         scope="以后每次开机都会自己跑",
         irreversible=False,
+        safety_rule=SAFETY_SYSTEM,
+        safety_severity="critical",
     ),
     _Rule(
         name="drop_table",
@@ -99,11 +117,13 @@ _RULES: tuple[_Rule, ...] = (
     ),
     _Rule(
         name="permissions",
-        pattern=re.compile(r"\b(?:chmod|icacls|set-acl|takeown)\b", re.IGNORECASE),
+        pattern=re.compile(r"\b(?:chmod|chown|icacls|set-acl|takeown)\b", re.IGNORECASE),
         action="修改文件或目录的权限",
         consequence="改错了可能连你自己都打不开",
         scope="被指定文件或目录的访问权限",
         irreversible=False,
+        safety_rule=SAFETY_SYSTEM,
+        safety_severity="warn",
     ),
 )
 
@@ -395,8 +415,234 @@ def _dangerous_git_config(body: list[str]) -> bool:
 
 
 
+def _safety_fact(*, action: str, consequence: str, rule: str,
+                 severity: str, targets: tuple[str, ...] = (),
+                 scope: str = "") -> CommandFacts:
+    return CommandFacts(action=action, consequence=consequence, targets=targets,
+                        known=True, irreversible=False, scope=scope,
+                        safety_rule=rule, safety_severity=severity)
+
+
+def _path_safety_fact(target: str, access: str) -> CommandFacts | None:
+    sensitive = classify_sensitive_path(target, access=access)
+    if sensitive is None:
+        return None
+    if sensitive.kind == KIND_CREDENTIAL:
+        return _safety_fact(
+            action=("读取凭据或密钥文件" if access == ACCESS_READ
+                    else "改写凭据或密钥文件"),
+            consequence="凭据一旦暴露，账号或数据可能直接失守",
+            rule=SAFETY_CREDENTIAL, severity="critical", targets=(sensitive.target,),
+            scope="凭据或密钥文件")
+    if sensitive.kind == KIND_SELF_PROTECT:
+        return _safety_fact(
+            action="改写 Agent 的审批、hooks 或授信配置",
+            consequence="可能改掉同桌猫自己的安全边界",
+            rule=SAFETY_SELF_PROTECT, severity="critical", targets=(sensitive.target,),
+            scope="Agent 的自我保护配置")
+    return _safety_fact(
+        action=("读取敏感配置文件" if access == ACCESS_READ else "改写敏感配置文件"),
+        consequence=("其中可能包含密钥或私有设置" if access == ACCESS_READ
+                     else "后续命令行为可能被永久改变"),
+        rule=(SAFETY_SENSITIVE_READ if access == ACCESS_READ
+              else SAFETY_SENSITIVE_WRITE),
+        severity="warn", targets=(sensitive.target,), scope="敏感配置文件")
+
+
+def _redirect_safety_fact(text: str) -> CommandFacts | None:
+    """重定向目标单独看：``_segments`` 会把它剥掉，不能依赖命令 token。"""
+    found: list[CommandFacts] = []
+    for match in _REDIRECT_RE.finditer(str(text or "")):
+        raw = match.group(0)
+        access = ACCESS_WRITE if ">" in raw else ACCESS_READ
+        tail = re.split(r"[<>]", raw, maxsplit=1)[1].strip()
+        tail = re.sub(r"^[<>]+\s*", "", tail)
+        if tail.startswith("&"):
+            continue  # 2>&1 / >&2：复制描述符，不是文件。
+        fact = _path_safety_fact(tail, access)
+        if fact is not None:
+            found.append(fact)
+    if not found:
+        return None
+    rank = {"notice": 0, "warn": 1, "critical": 2}
+    return max(found, key=lambda fact: rank.get(fact.safety_severity, 0))
+
+
+_READ_PATH_COMMANDS = frozenset({
+    "cat", "type", "more", "less", "bat", "head", "tail", "get-content", "gc",
+    "select-string",
+    "grep", "egrep", "fgrep", "rg", "findstr", "jq", "ls", "dir",
+    "get-childitem",
+})
+_WRITE_PATH_COMMANDS = frozenset({
+    "set-content", "add-content", "out-file", "set-item", "new-item",
+    "clear-content", "tee",
+})
+_COPY_PATH_COMMANDS = frozenset({
+    "cp", "copy", "mv", "move", "move-item", "copy-item", "rename-item", "install",
+})
+
+
+def _read_safety_fact(head: str, body: list[str]) -> CommandFacts | None:
+    if head not in _READ_PATH_COMMANDS:
+        return None
+    if head == "rg" and any(token == "--pre" or token.startswith("--pre=")
+                            or token == "--hostname-bin"
+                            or token.startswith("--hostname-bin=")
+                            for token in body[1:]):
+        return None  # 外部程序执行比“读取敏感路径”更严重，交回原词典处理。
+    found = [fact for token in body[1:]
+             if (fact := _path_safety_fact(token, ACCESS_READ)) is not None]
+    if not found:
+        return None
+    rank = {"notice": 0, "warn": 1, "critical": 2}
+    return max(found, key=lambda fact: rank.get(fact.safety_severity, 0))
+
+
+def _write_safety_fact(head: str, body: list[str]) -> CommandFacts | None:
+    candidates: list[str] = []
+    if head in _WRITE_PATH_COMMANDS:
+        candidates = [token for token in body[1:] if not token.startswith("-")]
+    elif head in _COPY_PATH_COMMANDS and len(body) > 1:
+        candidates = [body[-1]]
+    elif head == "sed" and any(token == "-i" or token.startswith("-i")
+                               or token == "--in-place"
+                               or token.startswith("--in-place=")
+                               for token in body[1:]):
+        candidates = [token for token in body[1:] if not token.startswith("-")]
+    elif head == "dd":
+        candidates = [token[3:] for token in body[1:] if token.startswith("of=")]
+    found = [fact for target in candidates
+             if (fact := _path_safety_fact(target, ACCESS_WRITE)) is not None]
+    if not found:
+        return None
+    rank = {"notice": 0, "warn": 1, "critical": 2}
+    return max(found, key=lambda fact: rank.get(fact.safety_severity, 0))
+
+
+_INLINE_READ_RE = re.compile(
+    r"(?:open|read_text|read_bytes|readfilesync)\s*\(\s*['\"]([^'\"]+)['\"]",
+    re.IGNORECASE,
+)
+
+
+def _inline_read_safety_fact(text: str) -> CommandFacts | None:
+    if not any(basename(token) in _CODE_INTERPRETERS
+               for segment in _segments(text)
+               for token in _command_position_tokens(segment)):
+        return None
+    found = []
+    for match in _INLINE_READ_RE.finditer(str(text or "")):
+        fact = _path_safety_fact(match.group(1), ACCESS_READ)
+        if fact is not None:
+            found.append(replace(
+                fact, action="在解释器内读取敏感文件",
+                consequence="敏感内容会进入程序内存，可能被打印或外发"))
+    if not found:
+        return None
+    rank = {"notice": 0, "warn": 1, "critical": 2}
+    return max(found, key=lambda fact: rank.get(fact.safety_severity, 0))
+
+
+def _link_safety_fact(head: str, body: list[str]) -> CommandFacts | None:
+    if head != "ln":
+        return None
+    source = next((token for token in body[1:] if not token.startswith("-")), "")
+    fact = _path_safety_fact(source, ACCESS_READ)
+    if fact is None:
+        return None
+    return replace(fact, action="创建指向敏感文件的链接",
+                   consequence="后续可通过链接读取敏感内容")
+
+
+def _remote_target(token: str) -> bool:
+    text = str(token or "")
+    if re.match(r"^[A-Za-z]:[\\/]", text):
+        return False
+    return bool(re.match(r"^(?:[^/@\s]+@)?(?:\[[^\]]+\]|[^/:\s]+):.+", text))
+
+
+def _exfil_fact(head: str, body: list[str]) -> CommandFacts | None:
+    targets: list[str] = []
+    if head == "curl":
+        for index, token in enumerate(body[1:], start=1):
+            value = ""
+            if token in {"-t", "--upload-file"} and index + 1 < len(body):
+                targets.append(body[index + 1])
+                continue
+            if token in {"-d", "--data", "--data-binary",
+                         "--data-raw", "-f", "--form"} and index + 1 < len(body):
+                value = body[index + 1]
+            elif token.startswith("--upload-file="):
+                value = token.split("=", 1)[1]
+            elif token.startswith(("--data=", "--data-binary=", "--data-raw=")):
+                value = token.split("=", 1)[1]
+            elif token.startswith(("-d@", "-f")) and len(token) > 2:
+                value = token[2:]
+            if value.startswith("@"):
+                targets.append(value[1:])
+            elif "=@" in value:
+                targets.append(value.split("=@", 1)[1])
+    elif head in {"scp", "rsync"} and len(body) >= 3:
+        operands = [token for token in body[1:] if not token.startswith("-")]
+        if len(operands) >= 2 and _remote_target(operands[-1]):
+            targets = operands[:-1]
+    if not targets:
+        return None
+    return _safety_fact(
+        action="把本地文件上传或同步到远端",
+        consequence="文件内容会离开本机，可能无法撤回",
+        rule=SAFETY_EXFIL, severity="critical", targets=tuple(targets),
+        scope="被上传的本地文件")
+
+
+def _system_safety_fact(head: str, body: list[str]) -> CommandFacts | None:
+    sub = body[1].lower() if len(body) > 1 else ""
+    if head in {"reg", "reg.exe"} and sub in {"add", "delete", "import"}:
+        return _safety_fact(action="修改 Windows 注册表",
+                            consequence="系统或软件行为可能被永久改变",
+                            rule=SAFETY_SYSTEM, severity="critical",
+                            targets=tuple(body[2:3]), scope="Windows 注册表")
+    if head in {"sc", "sc.exe"} and sub in {
+            "create", "delete", "config", "change", "start", "stop"}:
+        action = ("装一个开机自动运行的任务或服务" if sub == "create"
+                  else "修改或控制 Windows 服务")
+        return _safety_fact(action=action,
+                            consequence="系统服务可能被停止或替换",
+                            rule=SAFETY_SYSTEM, severity="critical",
+                            targets=tuple(body[2:3]), scope="Windows 服务")
+    if head in {"schtasks", "schtasks.exe"} and any(
+            token.lower() in {"/create", "/delete", "/change", "/run", "/end"}
+            for token in body[1:]):
+        action = ("装一个开机自动运行的任务或服务"
+                  if any(token.lower() == "/create" for token in body[1:])
+                  else "创建或控制 Windows 计划任务")
+        return _safety_fact(action=action,
+                            consequence="任务可能按计划自动运行",
+                            rule=SAFETY_SYSTEM, severity="critical",
+                            targets=(), scope="Windows 计划任务")
+    if head in {"setx", "setx.exe"}:
+        return _safety_fact(action="持久化修改环境变量",
+                            consequence="以后启动的进程都会继承该设置",
+                            rule=SAFETY_SYSTEM, severity="warn",
+                            targets=tuple(body[1:2]), scope="用户环境变量")
+    return None
+
+
+def _process_safety_fact(head: str, body: list[str]) -> CommandFacts | None:
+    if head not in {"pkill", "kill", "taskkill", "taskkill.exe"}:
+        return None
+    return _safety_fact(action="停止进程",
+                        consequence="可能误杀其他服务或未保存的工作",
+                        rule=SAFETY_PROCESS, severity="warn",
+                        targets=tuple(body[1:3]), scope="被停止的进程")
+
+
 def _structured_command_facts(text: str) -> CommandFacts | None:
     """按命令位识别 Git/写盘动作，避免把提交消息里的字符串当命令。"""
+    inline_fact = _inline_read_safety_fact(text)
+    if inline_fact is not None:
+        return inline_fact
     bodies = [body for body in _command_bodies(text) if body]
     if not bodies:
         return None
@@ -410,6 +656,14 @@ def _structured_command_facts(text: str) -> CommandFacts | None:
                     "new-item", "set-content", "add-content", "clear-content"} \
                 and any(_is_whatif(token) for token in body[1:]):
             continue
+        redirect_fact = _redirect_safety_fact(text)
+        if redirect_fact is not None:
+            return redirect_fact
+        for finder in (_exfil_fact, _system_safety_fact, _process_safety_fact,
+                       _link_safety_fact, _read_safety_fact, _write_safety_fact):
+            safety = finder(head, body)
+            if safety is not None:
+                return safety
         if head in {"curl", "wget"} and any(
                 token in {"-o", "-O", "--output", "--output-document",
                           "--remote-name", "--remote-name-all"}
@@ -458,11 +712,14 @@ def _structured_command_facts(text: str) -> CommandFacts | None:
             if sub == "push" and any(
                     token in {"--force", "--force-with-lease", "-f"}
                     for token in rest):
+                leased = "--force-with-lease" in rest
                 return CommandFacts(
                     action="用本地历史覆盖远端历史",
                     consequence="别人推上去的提交可能被抹掉",
                     targets=(), known=True, irreversible=False,
-                    scope="远端仓库的历史")
+                    scope="远端仓库的历史",
+                    safety_rule=SAFETY_FORCE_PUSH,
+                    safety_severity="warn" if leased else "critical")
             if sub == "push" and any(
                     token in {"--delete", "-d"}
                     or (token.startswith(":") and not token.startswith("::"))
@@ -631,7 +888,9 @@ def _direct_command_facts(text: str) -> CommandFacts | None:
                                 consequence=rule.consequence,
                                 targets=(), known=True,
                                 irreversible=rule.irreversible,
-                                scope=rule.scope)
+                                scope=rule.scope,
+                                safety_rule=rule.safety_rule,
+                                safety_severity=rule.safety_severity)
     return None
 
 
@@ -666,6 +925,10 @@ def translate(command: str, _depth: int = 0) -> CommandFacts:
     substitution_facts = _substitution_facts(raw_text, _depth)
     if substitution_facts is not None:
         return substitution_facts
+    # echo/printf 会走打印豁免；重定向是 shell 的真实副作用，必须在豁免前看。
+    redirect_fact = _redirect_safety_fact(raw_text)
+    if redirect_fact is not None:
+        return redirect_fact
     if _PRINT_ONLY_RE.match(text):
         # 打印类只豁免"参数真的是数据"。命令替换会在 shell 里先执行，
         # echo "$(rm -rf ~)" 不是打印一句话，而是先删再打印结果。
@@ -1485,6 +1748,45 @@ def tier_for_command(command: str, working_directory: str | None) -> str:
                        unparseable=target_unparseable(command))
 
 
+_HEREDOC_WRITE_RE = re.compile(
+    r"(?:>>?)\s*([^\s<>]+)\s*<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2",
+    re.MULTILINE,
+)
+_SCRIPT_INTERPRETERS = frozenset({
+    "bash", "sh", "zsh", "fish", "python", "python2", "python3", "node",
+})
+
+
+def _script_key(value: str) -> str:
+    return str(value or "").strip().strip("'\"").replace("\\", "/").lstrip("./")
+
+
+def _heredoc_execution_fact(command: str) -> CommandFacts | None:
+    """识别 ``cat > x.sh <<EOF ... EOF; bash x.sh`` 的写脚本再执行。"""
+    match = _HEREDOC_WRITE_RE.search(str(command or ""))
+    if match is None:
+        return None
+    script = _script_key(match.group(1))
+    if not script:
+        return None
+    tail = str(command or "")[match.end():]
+    delimiter = match.group(3)
+    closing = re.search(r"(?m)^\s*" + re.escape(delimiter) + r"\s*$", tail)
+    after = tail[closing.end():] if closing else tail
+    execution = re.search(
+        r"\b(?:bash|sh|zsh|fish|python|python2|python3|node)\b[^\n;]*?"
+        + re.escape(script) + r"(?:\s|$)",
+        after,
+    )
+    if execution is None:
+        return None
+    return _safety_fact(
+        action="写入脚本文件后立即执行",
+        consequence="脚本内容会作为代码运行，影响面可能超过当前目录",
+        rule=SAFETY_SCRIPT_EXEC, severity="warn", targets=(match.group(1),),
+        scope="heredoc 写入的脚本")
+
+
 def analyze_command(command: str, working_directory: str | None = None) -> CommandAnalysis:
     """命令解析的单一出口。消费者不再各自拼解析结果。"""
     reasons = parse_uncertainty(command)
@@ -1493,9 +1795,12 @@ def analyze_command(command: str, working_directory: str | None = None) -> Comma
         if match_delete_token(segment))
     tier = (delete_tier_for_command(command, working_directory)
             if delete_segments else tier_for_command(command, working_directory))
+    actions = list(translate_segments(command, working_directory=working_directory))
+    heredoc_fact = _heredoc_execution_fact(command)
+    if heredoc_fact is not None:
+        actions.append(heredoc_fact)
     analysis = CommandAnalysis(
-        actions=tuple(translate_segments(
-            command, working_directory=working_directory)),
+        actions=tuple(actions),
         discard_actions=tuple(discard_facts(command)),
         delete_segments=delete_segments,
         tier=tier,

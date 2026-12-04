@@ -92,6 +92,8 @@ from .auto_review import REVIEW_MAX_COMMAND_CHARS
 # redact 只有一份，在 broadcast 里（A 批 A4：三条出口共用一套形状）。
 # 审批自己不再长第二套——两套脱敏规则等于没有规则。
 from .broadcast import redact
+from .command_cards import unknown_actions_are_shell_noise
+from .command_types import SAFETY_RULES
 from .commands import (
     ACTION_CLASS_IRREVERSIBLE,
     COMMAND_DISPLAY_MAX,
@@ -119,6 +121,7 @@ from .commands import (
     fact_line,
     has_redirect,
     has_unreadable_code,
+    is_delete_command,
     parse_uncertainty,
     path_is_under,
     severity_for_tier,
@@ -265,6 +268,7 @@ SEVERITY_ORDER = {"info": 0, "notice": 1, "warn": 2, "critical": 3}
 # B1/B2 的兜底档：归一化之后仍看不懂的命令、以及解析不出目标的删除，
 # 一律落到 warn——"没见过的默认待定"，绝不进低风险。
 SEVERITY_WARN = "warn"
+SEVERITY_CRITICAL = "critical"
 
 # **极高危档本身不可被自动放行**（规格 §3 表：极高危"任何配置不得自动放行"）。
 # 这是独立于动作类别的第二道墙：万一将来某条规则忘了声明类别，
@@ -359,6 +363,22 @@ class Classification:
     analysis: Any
 
 
+def _with_safety(result: Classification, analysis: Any) -> Classification:
+    """把非删除安全事实合并进分类；复合命令取最坏结论。"""
+    findings = [fact for fact in analysis.actions if fact.safety_rule]
+    if not findings:
+        return result
+    worst = max(findings, key=lambda fact: SEVERITY_ORDER.get(fact.safety_severity, 0))
+    severity = str(worst.safety_severity or result.severity)
+    if (SEVERITY_ORDER.get(severity, 0) > SEVERITY_ORDER.get(result.severity, 0)
+            or (severity == result.severity and severity != SEVERITY_CRITICAL)):
+        action_class = (ACTION_CLASS_IRREVERSIBLE
+                        if severity == SEVERITY_CRITICAL else result.action_class)
+        return Classification(severity, str(worst.safety_rule), action_class,
+                              result.tier, analysis)
+    return result
+
+
 def classify_command(command: str, working_directory: str | None,
                      analysis: Any | None = None,
                      argv: tuple[str, ...] | list[str] | None = None) -> Classification:
@@ -381,20 +401,31 @@ def classify_command(command: str, working_directory: str | None,
                 if any(fact.known and fact.irreversible
                        for fact in analysis.discard_actions)
                 else RULE_DELETE)
-        return Classification(severity_for_tier(tier), rule, action_class,
-                              tier, analysis)
+        result = Classification(severity_for_tier(tier), rule, action_class,
+                                tier, analysis)
+        return _with_safety(result, analysis)
 
     if any(fact.known and fact.irreversible
            for fact in analysis.discard_actions):
         tier = analysis.tier
-        return Classification(severity_for_tier(tier), RULE_DISCARD,
-                              _class_for_tier(tier), tier, analysis)
+        result = Classification(severity_for_tier(tier), RULE_DISCARD,
+                                _class_for_tier(tier), tier, analysis)
+        return _with_safety(result, analysis)
 
     if uncertain or command_body_unknown(command) or has_unreadable_code(command):
-        return Classification(SEVERITY_WARN, RULE_UNCLEAR,
-                              DEFAULT_ACTION_CLASS, TIER_UNKNOWN, analysis)
-    return Classification(DEFAULT_RISK_SEVERITY, "", DEFAULT_ACTION_CLASS,
-                          TIER_UNKNOWN, analysis)
+        # 纯 shell 关键字/内建在卡片侧已是噪音，分类层不能再用另一套口径
+        # 把它报成 unclear/warn。真正未知动作仍有事实，不会被放行。
+        if (not uncertain and not has_unreadable_code(command)
+                and unknown_actions_are_shell_noise(analysis)):
+            result = Classification(DEFAULT_RISK_SEVERITY, "", DEFAULT_ACTION_CLASS,
+                                    TIER_UNKNOWN, analysis)
+        else:
+            result = Classification(SEVERITY_WARN, RULE_UNCLEAR,
+                                    DEFAULT_ACTION_CLASS, TIER_UNKNOWN, analysis)
+        return _with_safety(result, analysis)
+    result = Classification(DEFAULT_RISK_SEVERITY, "", DEFAULT_ACTION_CLASS,
+                            TIER_UNKNOWN, analysis)
+    return _with_safety(result, analysis)
 
 
 def _classify(command: str, working_directory: str | None
@@ -472,6 +503,8 @@ def _rule_may_allow(record: Any) -> bool:
     if getattr(record, "risk_tier", "") == TIER_EXTREME:
         return False
     if getattr(record, "rule", "") == RULE_DISCARD:
+        return False
+    if getattr(record, "rule", "") in SAFETY_RULES:
         return False
     return True
 
@@ -645,6 +678,8 @@ def auto_review_gate(*, severity: str, rule: str, risk_tier: str,
         return False, "目标属极高危档位，任何配置不得自动放行"
     if rule == RULE_DISCARD:
         return False, "词典已认定它不可恢复，不让模型一句话放行"
+    if rule in SAFETY_RULES:
+        return False, "敏感或系统安全动作不进自动审查"
     # 长度按**原文**算，不能走 command_length 的折叠空白口径：换行是 shell
     # 语义，折叠后长度变短，等于让模型只看到半条命令就放行。
     length = len(str(command or "").strip())
@@ -1511,8 +1546,10 @@ def _minutes(seconds: float) -> str:
     return f"约 {minutes} 分钟"
 
 
-def _single_absolute_target(command: str) -> str:
-    """只在命令恰好有一个字面绝对目标时返回它；多目标/通配符一律不猜。"""
+def _single_absolute_target(command: str, working_directory: str | None = None) -> str:
+    """只在删除命令恰好有一个字面目标时返回它；多目标/通配符一律不猜。"""
+    if not is_delete_command(command):
+        return ""
     # 重定向、赋值和解析不确定性都可能带来删除之外的副作用；此时不能
     # 用“删除目标不存在”把整条命令描述成空操作。
     if has_redirect(command) or "<" in command or ">" in command:
@@ -1550,14 +1587,24 @@ def _single_absolute_target(command: str) -> str:
     if not target or any(char in target for char in "*?[]$`%!"):
         return ""
     try:
-        return target if Path(target).is_absolute() else ""
+        path = Path(target)
+        if not path.is_absolute():
+            if not working_directory:
+                return ""
+            root = Path(working_directory)
+            # 测试桩/异常 payload 可能给一个本机不存在的 cwd；此时不能把
+            # “cwd 不存在”冒充成“删除目标不存在”。真实会话 cwd 必须存在。
+            if not root.exists():
+                return ""
+            path = root / path
+        return str(path)
     except (OSError, ValueError):
         return ""
 
 
-def single_target_missing(command: str) -> bool:
+def single_target_missing(command: str, working_directory: str | None = None) -> bool:
     """检查时是否只有一个目标且它不存在。只用于展示，不改变门控档位。"""
-    target = _single_absolute_target(command)
+    target = _single_absolute_target(command, working_directory)
     if not target:
         return False
     try:
@@ -1566,13 +1613,14 @@ def single_target_missing(command: str) -> bool:
         return False
 
 
-def file_facts(command: str) -> str:
+def file_facts(command: str, working_directory: str | None = None) -> str:
     """从命令里取唯一目标，报它在不在、多大。
 
-    多目标、通配符、变量或相对路径一律返回空串：只看第一个目标会把
+    多目标、通配符或变量一律返回空串；相对路径按会话工作目录解算。
+    只看第一个目标会把
     “第一个不存在、第二个存在”误报成整条命令无风险，那是假安慰。
     """
-    target = _single_absolute_target(command)
+    target = _single_absolute_target(command, working_directory)
     if not target:
         return ""
     try:
@@ -1729,7 +1777,7 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     # 高风险警示（规格 §2 硬规则 3 + §17.2）。判据是**动作类别或极高危档**，
     # 不是规则名（C3）——规则名会随规则库变，警示不能跟着漏。
     # ``WarningPolicy`` 只决定它长成红字还是徽标，**不决定放不放行**。
-    file_fact = file_facts(command) if command else ""
+    file_fact = file_facts(command, working_directory) if command else ""
     dry_run = _is_git_clean_dry_run(command, analysis)
     opaque_target = _target_is_opaque(analysis)
     if opaque_target:
@@ -2208,7 +2256,7 @@ def explain_request(*, tool_name: str, tool_summary: str,
     command = command or full_command
     full_command = full_command or command
     who = agent_display(agent)
-    file_fact = file_facts(command) if command else ""
+    file_fact = file_facts(command, working_directory) if command else ""
     if target_missing is None:
         target_missing = rule == "delete" and "目标不存在" in file_fact
     elif target_missing is False and file_fact == "目标不存在":
@@ -2454,12 +2502,14 @@ def build_explain_html(explanation: dict[str, str]) -> str:
         return "" if any(marker in value for marker in placeholders) else value
 
     if dry_run:
-        reason = review_value("review_necessity") or review_value("prompt_alignment")
-        if len(reason) > 60:
-            reason = reason[:59] + "…"
-        source = "模型" if model_recommendation == "allow" else "本地事实"
-        detail = f"只预览，不删除；{reason}" if reason else "只预览，不删除"
-        display_conclusion = f"可继续（{source}，{detail}）"
+        if model_recommendation == "allow":
+            user_task = review_value("context_user_task").lower()
+            wants_preview = any(marker in user_task
+                                for marker in ("只读", "预览", "dry-run", "dry run"))
+            display_conclusion = ("可继续（模型：用户要的就是只读预览）" if wants_preview
+                                  else "可继续（模型：只预览，不删除）")
+        else:
+            display_conclusion = "可继续（本地事实：只预览，不删除）"
     elif target_missing:
         display_conclusion = "提交时目标不存在"
     elif "目标路径不确定" in str(explanation.get("bottom_line") or ""):
@@ -3049,7 +3099,7 @@ class ApprovalGateway:
             record.analysis = classified.analysis
             record.target_missing = (
                 classified.rule == RULE_DELETE
-                and single_target_missing(request.full_command))
+                and single_target_missing(request.full_command, request.working_directory))
         with self._lock:
             self._records[record.key] = record
             self._prune_locked()

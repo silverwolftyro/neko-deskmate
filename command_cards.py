@@ -126,6 +126,17 @@ def card_action_split_from_analysis(analysis: CommandAnalysis,
     return known, unknown
 
 
+def unknown_actions_are_shell_noise(analysis: CommandAnalysis) -> bool:
+    """分类器与卡片共用：所有未识别动作都只是 shell 噪音时为真。
+
+    ``if ...; fi`` 会留下一个空段，``command_body_unknown`` 因此报“看不懂”；
+    卡片侧早已把 ``if/then/printf/exit`` 过滤为噪音。分类层不能再把同一份
+    事实判成 ``unclear/warn``。
+    """
+    return bool(analysis.actions) and all(
+        fact.known or _is_shell_noise(fact) for fact in analysis.actions)
+
+
 def all_action_phrases(command: str,
                        working_directory: str | None = None) -> list[str]:
     """**全部**动作短语，一条不省。「这是什么」用——主卡装不下的得有地方看。"""

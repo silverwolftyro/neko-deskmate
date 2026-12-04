@@ -42,7 +42,7 @@ def test_git_clean_dry_run_is_explained_as_preview_not_delete() -> None:
     assert "为什么拦你" not in markup
     assert "本地规则" not in markup
     assert "模型意见" not in markup
-    assert "可继续（模型，只预览，不删除；用户要求先 dry-run 查看未跟踪文件。）" in markup
+    assert "可继续（模型：只预览，不删除）" in markup
     assert markup.count("只预览，不删除") == 1
     assert "这是什么" not in markup
     assert explanation["ask"] not in markup
@@ -171,7 +171,7 @@ def test_explain_html_hides_unsure_and_generic_noise() -> None:
         "basis": "依据：工具 PowerShell。",
     })
     markup = build_explain_html(explanation)
-    assert "可继续（本地事实，只预览，不删除；用户要求先 dry-run 查看未跟踪文件。）" in markup
+    assert "可继续（本地事实：只预览，不删除）" in markup
     assert "是否必要" not in markup
     assert "无法判断" not in markup
     assert "复核说明" not in markup
@@ -637,8 +637,9 @@ def test_dry_run_explain_card_is_one_sourced_verdict_without_duplicate_rows() ->
         "review_model_recommendation": "allow",
     }
     markup = build_explain_html(explanation)
-    assert "可继续（模型，只预览，不删除；必需：-n 为只读预览，正是用户要求的先做只读预览步骤。）" in markup
-    assert markup.count("只预览，不删除") == 1
+    assert "可继续（模型：用户要的就是只读预览）" in markup
+    assert "必需：" not in markup
+    assert markup.count("只读预览") == 1
     assert "这是什么" not in markup
     assert "要继续查看这份预览吗" not in markup
     assert "任务匹配" not in markup

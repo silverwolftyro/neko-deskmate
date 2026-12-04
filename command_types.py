@@ -52,6 +52,24 @@ COMMAND_DISPLAY_MAX = 80
 UNKNOWN_ACTION = "未识别的命令"
 UNKNOWN_CONSEQUENCE = "看不出这一步最坏会怎样"
 
+# 非删除安全动作的规则名。它们不是“删除/丢弃”，但同样不得进入 L2、
+# 自动审查或“始终允许”规则表。集中在叶子模块，避免门控反向 import approval。
+SAFETY_SENSITIVE_READ = "sensitive_read"
+SAFETY_CREDENTIAL = "credential"
+SAFETY_SELF_PROTECT = "self_protect"
+SAFETY_SENSITIVE_WRITE = "sensitive_write"
+SAFETY_EXFIL = "exfiltration"
+SAFETY_FORCE_PUSH = "force_push"
+SAFETY_SYSTEM = "system_change"
+SAFETY_PROCESS = "process_control"
+SAFETY_SCRIPT_EXEC = "script_execution"
+SAFETY_RULES = frozenset({
+    SAFETY_SENSITIVE_READ, SAFETY_CREDENTIAL, SAFETY_SELF_PROTECT,
+    SAFETY_SENSITIVE_WRITE, SAFETY_EXFIL, SAFETY_FORCE_PUSH,
+    SAFETY_SYSTEM, SAFETY_PROCESS, SAFETY_SCRIPT_EXEC,
+})
+SAFETY_READ_RULES = frozenset({SAFETY_SENSITIVE_READ, SAFETY_CREDENTIAL})
+
 # ── 目标档位（B2：按删除目标分档）───────────────────────────────────────
 # 老口径只有一条："命令里出现删除 token"就判 critical，其余一律 notice。
 # 后果是删 `node_modules` 和删 `~` 顶同一根红条——用户见到红条就点确认，
@@ -101,6 +119,10 @@ class CommandFacts:
     raw_targets: tuple[str, ...] = ()
     #: 未经展示截断的原始命令段。安全过滤必须看全文，不能看 80 字摘要。
     raw_command: str = ""
+    #: 非删除安全动作的规则与严重度。空串表示普通事实；分类层消费这两个字段，
+    #: 不再按动词名另写一套判断。
+    safety_rule: str = ""
+    safety_severity: str = ""
 
 
 @dataclass(frozen=True)
@@ -130,3 +152,5 @@ class _Rule:
     irreversible: bool = True
     # 这一条的"范围"行。词典只描述事实，所以这里写影响面，不写结论。
     scope: str = "影响范围不止一个文件"
+    safety_rule: str = ""
+    safety_severity: str = ""

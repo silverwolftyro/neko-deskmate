@@ -31,6 +31,7 @@ from typing import Any
 
 from pydantic import Field
 
+from .command_types import SAFETY_READ_RULES
 from .commands import (
     TIER_SCOPE_UNKNOWN,
     _expand_literals,
@@ -156,6 +157,11 @@ def l2_readonly_allowed(command: str) -> bool:
     if parse_uncertainty(command):
         return False
     if has_leading_assignment(command):
+        return False
+    # 只读动词不等于只读内容：.env、SSH/AWS 凭据等敏感路径不得进入 L2。
+    # 复用统一命令事实，避免白名单自己再维护一份路径表。
+    analysis = analyze_command(command)
+    if any(fact.safety_rule in SAFETY_READ_RULES for fact in analysis.actions):
         return False
     segments = simple_commands(command)
     if not segments:
