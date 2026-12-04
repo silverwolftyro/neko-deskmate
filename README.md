@@ -22,7 +22,7 @@
 2. 装配会自检中继脚本；自检失败时不会写入配置。
 3. Claude Code 只修改用户级 `~/.claude/settings.json`；Codex 写 `~/.codex/hooks.json` 与对应授信记录。两者写入前都会备份，并只替换同桌猫自己的 hook。
 
-> **升级后必须重新装配 hook。** Claude Code 与 Codex 的 hook 命令都参与各自配置识别；Codex 还会把命令内容计入授信哈希，因此重新装配后要再次授信，并重启对应 Agent。只升级插件而保留旧 hook，不能保证新兜底与安全边界生效。
+> **升级后必须重新装配 hook。** Claude Code 与 Codex 的 hook 命令都参与各自配置识别；Codex 还会把命令内容计入授信哈希，因此重新装配后要再次授信，并重启对应 Agent。只升级插件而保留旧 hook，不能保证新兜底与安全边界生效。Claude Code 面板现在会把旧 runner 形状标为“hook 命令形态过期”，不再误报健康。
 
 ## 重启
 
@@ -41,6 +41,7 @@ Codex 侧同理：只有进入 Codex `PermissionRequest` hook 的请求才会来
 2. 在 Claude Code 触发一次普通权限请求。
 3. 预期：N.E.K.O 弹出同桌猫审批卡；拒绝或允许后，Agent 能继续。
 4. 插件未启动或中继异常时，会回退到 Agent 原生权限流程，不会静默放行。
+5. Codex 的拒绝回填会在中继边界裁掉 Claude 专属字段，避免合法拒绝被 Codex 判为 hook 失败后重复弹原生审批。
 
 ## 卸载
 

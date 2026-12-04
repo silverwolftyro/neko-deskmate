@@ -18,11 +18,14 @@
 | --- | --- | --- |
 | 事件名 | ``PermissionRequest`` | ``PermissionRequest``（const） |
 | stdin 字段 | ``tool_name`` / ``tool_input`` / ``cwd`` / ``session_id`` | 同名四个 + ``turn_id`` / ``permission_mode`` / ``transcript_path`` |
-| stdout 形状 | ``{"hookSpecificOutput":{"hookEventName":…,"decision":{"behavior":…}}}`` | **逐字节相同** |
+| stdout 形状 | ``{"hookSpecificOutput":{"hookEventName":…,"decision":{"behavior":…}}}`` | 同外壳；deny 需去掉 Claude 专属字段 |
 | 退出码 2 + stderr | deny | deny |
 
-所以要做的事只有一件：**在请求体里写上来源**（``deskmate_agent = "codex"``），
-让插件把卡片上的「Claude Code 请求执行」换成「Codex 请求执行」。
+所以要做的事有两件：**在请求体里写上来源**（``deskmate_agent = "codex"``），
+让插件把卡片上的「Claude Code 请求执行」换成「Codex 请求执行」；
+以及在**应答边界**去掉 Claude 专属的 ``updatedInput`` / ``updatedPermissions`` /
+``interrupt``。Codex 的 PermissionRequest schema 看到前两个字段会判 hook 失败，
+于是插件明明已经拒绝，桌面端仍回退到原生审批条（2026-12-05 有头真机复现）。
 归因写错的代价是用户按"这是 Claude Code 的那一步"去判断要不要放行。
 
 （字段对照来源：`06-随手笔记/Codex适配-联网侦查-2026-11-29/审批与hooks.md` §4，
@@ -92,6 +95,24 @@ def _tag(body: bytes) -> bytes:
         return body
 
 
+def _codex_decision(payload: dict) -> dict:
+    """裁成 Codex PermissionRequest 接受的 decision 形状。
+
+    插件端点服务两家，Claude 的 deny 会带 updatedInput/updatedPermissions；
+    Codex 明确拒绝这些字段，出现即判 hook 失败并交还原生审批 UI。
+    这里只删字段，不改 behavior/message——决定权仍在用户点击的卡片。
+    """
+    output = payload.get("hookSpecificOutput")
+    if not isinstance(output, dict):
+        return payload
+    decision = output.get("decision")
+    if not isinstance(decision, dict):
+        return payload
+    for key in ("updatedInput", "updatedPermissions", "interrupt"):
+        decision.pop(key, None)
+    return payload
+
+
 def main(argv: list[str]) -> int:
     if "--selfcheck" in argv:
         # 自检顺带确认本体 import 得到：装配时用它验证"这条 command 真的能跑"，
@@ -129,7 +150,8 @@ def main(argv: list[str]) -> int:
     if not hook_relay._alive(port, token):
         hook_relay._emit({})
         return 0
-    hook_relay._forward(port, _tag(body), token)
+    hook_relay._forward(port, _tag(body), token,
+                       decision_transform=_codex_decision)
     return 0
 
 

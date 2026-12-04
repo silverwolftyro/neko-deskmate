@@ -70,7 +70,7 @@ import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 # 探活路径。必须与 approval.py 里的 HEALTH_PATH 一致——两边各写一份是因为
 # 中继是独立脚本，不能 import 插件包（hook 触发时的 sys.path 里没有它）。
@@ -405,10 +405,12 @@ def _with_upstream(body: bytes) -> bytes:
         return body
 
 
-def _forward(port: str, body: bytes, token: str) -> None:
+def _forward(port: str, body: bytes, token: str, *,
+            decision_transform: Callable[[dict], dict] | None = None) -> None:
     """转发给插件，并把它的应答交给 Claude Code——**先验形状，再转交**。
 
-    HTTP 200 + 合法 decision → 原样透传。
+    HTTP 200 + 合法 decision → 原样透传；调用方可用 ``decision_transform``
+    做协议边界裁剪（Codex 不接受 Claude 专属的 updatedInput/updatedPermissions）。
     其它一切（503 = 插件没有决定 / 连接断 / 超时 / 应答不合法）→ 空对象，
     交还原生流程。原样透传的只能是通过 ``_valid_decision`` 的那一份。
     """
@@ -444,6 +446,8 @@ def _forward(port: str, body: bytes, token: str) -> None:
     # （0.6.0 真机 P0'，locale=GBK 把拒绝理由写成乱码，模型转而自己
     # 排查宿主内部）写在 ``_emit`` 的 docstring 里。写成两处实现的话，
     # 改一处漏一处，而漏的那处正是拒绝理由出去的唯一通道。
+    if decision_transform is not None:
+        decision = decision_transform(decision)
     _emit(decision)
 
 

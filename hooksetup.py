@@ -372,7 +372,8 @@ def installed_hook(path: Any, data_dir: Any) -> dict[str, Any] | None:
     老形状必须认：用户机器上可能残留一份过期的 http hook，只认 command 的话
     启动核对会报"没有装配审批中继"——既不清它也不提它，用户完全不知情。
 
-    返回 ``{"kind": "command"|"http", "script": str|None, "port": int|None}``。
+    返回 ``{"kind": "command"|"http", "script": str|None, "port": int|None,
+    "command": str|None}``。command 保留原文，供健康度判断命令形态是否过期。
     ``script`` / ``port`` 分开返回：启动核对要对"文件丢了"和"端口解析不出"
     说不同的话，合成一句用户不知道该干什么。
     """
@@ -395,10 +396,11 @@ def installed_hook(path: Any, data_dir: Any) -> dict[str, Any] | None:
                         port = int(port_text)
                     except ValueError:
                         port = None
-                return {"kind": "http", "script": url, "port": port}
+                return {"kind": "http", "script": url, "port": port,
+                        "command": hook.get("command")}
             parsed = parse_relay_command(hook.get("command"))
             return {"kind": "command", "script": parsed["script"],
-                    "port": parsed["port"]}
+                    "port": parsed["port"], "command": hook.get("command")}
     return None
 
 

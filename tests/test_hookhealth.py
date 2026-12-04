@@ -13,6 +13,7 @@ import pytest
 
 from plugin.plugins.agent_deskmate import hookhealth
 from plugin.plugins.agent_deskmate.hookhealth import (
+    COMMAND_OUTDATED,
     HTTP_STALE,
     MISSING,
     NEEDS_INSTALL,
@@ -26,6 +27,7 @@ from plugin.plugins.agent_deskmate.hookhealth import (
     classify_hook,
     refine_with_relay,
 )
+from plugin.plugins.agent_deskmate.hooksetup import RELAY_INTERPRETER, relay_command_for
 
 TARGET = r"C:\Users\test\.claude\settings.json"
 
@@ -89,6 +91,29 @@ def test_healthy_is_success_with_no_action() -> None:
     assert health.tone == "success"
     assert health.action is None
     assert health.log_method == "info"
+
+
+def test_old_runner_shape_is_not_healthy() -> None:
+    script = "C:/relay.py"
+    current = relay_command_for(RELAY_INTERPRETER, script, 48921)
+    old = current + " || exit /b 0"
+    health = classify_hook(
+        {"kind": "command", "script": script, "port": 48921, "command": old},
+        target=TARGET, expected_port=48921,
+    )
+    assert health.state == COMMAND_OUTDATED
+    assert health.action == "hook_install"
+    assert "过期" in health.title
+
+
+def test_current_runner_shape_is_healthy() -> None:
+    script = "C:/relay.py"
+    current = relay_command_for(RELAY_INTERPRETER, script, 48921)
+    health = classify_hook(
+        {"kind": "command", "script": script, "port": 48921, "command": current},
+        target=TARGET, expected_port=48921,
+    )
+    assert health.state == OK
 
 
 def test_port_compared_as_int_not_string() -> None:
@@ -196,6 +221,10 @@ def test_every_state_needing_install_points_at_the_entry(
             target=TARGET, expected_port=48921),
         PORT_MISMATCH: classify_hook(
             {"kind": "command", "script": "s", "port": 1},
+            target=TARGET, expected_port=48921),
+        COMMAND_OUTDATED: classify_hook(
+            {"kind": "command", "script": "s", "port": 48921,
+             "command": "python s 48921 || exit /b 0"},
             target=TARGET, expected_port=48921),
         SCRIPT_MISSING: refine_with_relay(
             classify_hook(

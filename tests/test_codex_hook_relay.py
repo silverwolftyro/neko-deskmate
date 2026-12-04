@@ -166,6 +166,16 @@ def test_the_tag_adds_the_source_and_keeps_everything_else() -> None:
         assert tagged[key] == value
 
 
+def test_codex_decision_strips_claude_only_deny_fields() -> None:
+    payload = {"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+        "decision": {"behavior": "deny", "message": "用户拒绝",
+                     "updatedInput": {}, "updatedPermissions": [],
+                     "interrupt": False}}}
+    cleaned = codex_hook_relay._codex_decision(payload)
+    assert cleaned["hookSpecificOutput"]["decision"] == {
+        "behavior": "deny", "message": "用户拒绝"}
+
+
 def test_a_body_that_is_not_json_is_forwarded_untouched() -> None:
     """写不进来源就原样转发——为了一个展示字段把审批请求搞坏是本末倒置。"""
     raw = b"\xff\xfe not json at all"
@@ -213,9 +223,10 @@ def test_a_codex_payload_lands_as_a_codex_request() -> None:
     try:
         body = json.dumps(CODEX_PAYLOAD, ensure_ascii=False).encode("utf-8")
         done = threading.Event()
+        outputs: list[str] = []
 
         def run_relay() -> None:
-            _run_main([str(port)], body)
+            outputs.append(_run_main([str(port)], body))
             done.set()
 
         thread = threading.Thread(target=run_relay, daemon=True)
@@ -241,6 +252,15 @@ def test_a_codex_payload_lands_as_a_codex_request() -> None:
         # 删除类、不弹卡。这是接 Codex 的前置条件，不是锦上添花。
         assert record.request.full_command == "rm -f D:/other/x.txt"
         assert "shell: rm -f" in record.request.tool_summary
+
+        # A2356 后续真机修复：Codex 不接受 Claude deny 的这两个字段，
+        # 出现即判 hook 失败并回退原生审批。必须在 stdout 边界裁掉。
+        reply = json.loads(outputs[0])
+        decision = reply["hookSpecificOutput"]["decision"]
+        assert decision["behavior"] == "deny"
+        assert "updatedInput" not in decision
+        assert "updatedPermissions" not in decision
+        assert "interrupt" not in decision
 
         explanation = explain_request(
             tool_name=record.request.tool_name,
