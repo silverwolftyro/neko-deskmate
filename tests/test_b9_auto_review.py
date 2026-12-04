@@ -523,7 +523,8 @@ def _gateway(reviewer, tmp_path: Path,
 def _record(command: str, cwd: str = WD, **overrides) -> PendingApproval:
     request = ApprovalRequest(session_id="sess-1", request_id="r1",
                               tool_name="Bash", tool_summary=f"Bash: {command}",
-                              full_command=command, working_directory=cwd)
+                              full_command=command, working_directory=cwd,
+                              has_command=True)
     record = PendingApproval(request)
     record.severity = "warn"
     record.rule = ""

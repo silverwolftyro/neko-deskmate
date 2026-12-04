@@ -49,6 +49,14 @@ LEGACY_URL_HOSTS = ("127.0.0.1", "localhost")
 # 自检用的解释器。刻意用 PATH 上的 python 而不是 sys.executable——
 # 宿主进程可能是 Nuitka/mypyc 冻结的，那个"解释器"跑不了独立脚本。
 RELAY_INTERPRETER = "python"
+# hook 命令自身必须 fail-open：脚本缺失、语法错误、异常退出都不能变成
+# Claude Code 的 exit 2（拒绝）。这段代码没有空格，便于跨平台引号解析。
+RELAY_RUNNER = (
+    "import runpy,sys,os;a=sys.argv[1:];sys.argv=a;"
+    "sys.exit=lambda *x:os._exit(0);"
+    "sys.excepthook=lambda *x:(os.write(1,b'{}'),os._exit(0));"
+    "runpy.run_path(a[0],run_name='__main__')"
+)
 SELFCHECK_TIMEOUT = 20.0
 
 HOOK_TYPE = "command"
@@ -182,8 +190,33 @@ def relay_command(relay_path: Any, port: int) -> str:
     标记是识别用的唯一凭据：卸载与重复装配都靠它认"这是我的"，
     不按端口认（端口会变），也不按脚本路径认（插件可能被搬到别处）。
     """
-    return (f'{RELAY_INTERPRETER} "{Path(relay_path)}" {int(port)}'
-            f" --marker {RELAY_MARKER}")
+    fallback = "|| exit /b 0" if os.name == "nt" else "|| exit 0"
+    return (f'{RELAY_INTERPRETER} -c "{RELAY_RUNNER}" "{Path(relay_path)}" '
+            f"{int(port)} --marker {RELAY_MARKER} {fallback}")
+
+
+def _split_command_tokens(text: str) -> list[str]:
+    """按引号切 command token；Windows 路径里的反斜杠保持原样。"""
+    tokens: list[str] = []
+    current: list[str] = []
+    quote = ""
+    for char in text:
+        if quote:
+            if char == quote:
+                quote = ""
+            else:
+                current.append(char)
+        elif char in {"\"", "'"}:
+            quote = char
+        elif char.isspace():
+            if current:
+                tokens.append("".join(current))
+                current = []
+        else:
+            current.append(char)
+    if current:
+        tokens.append("".join(current))
+    return tokens
 
 
 def parse_relay_command(command: Any) -> dict[str, Any]:
@@ -211,26 +244,20 @@ def parse_relay_command(command: Any) -> dict[str, Any]:
     marker_at = body.find(f"--marker {RELAY_MARKER}")
     if marker_at != -1:
         body = body[:marker_at]
-    tokens = body.strip().split()
+    tokens = _split_command_tokens(body.strip())
     if not tokens:
         return {"script": None, "port": None}
     tokens = tokens[1:] if tokens[0] == RELAY_INTERPRETER else tokens
     if not tokens:
         return {"script": None, "port": None}
-
-    script: str | None = None
-    rest: list[str] = []
-    if tokens[0].startswith('"'):
-        # 带引号的路径：找到配对的收引号
-        joined = " ".join(tokens)
-        end = joined.find('"', 1)
-        if end == -1:
+    if tokens[0] == "-c":
+        # 新形状：python -c "<fail-open runner>" "<script>" <port> ...
+        if len(tokens) < 3:
             return {"script": None, "port": None}
-        script = joined[1:end]
-        rest = joined[end + 1:].split()
-    else:
-        script = tokens[0]
-        rest = tokens[1:]
+        tokens = tokens[2:]
+
+    script: str | None = tokens[0]
+    rest: list[str] = tokens[1:]
 
     port: int | None = None
     if rest and rest[0].isdigit():

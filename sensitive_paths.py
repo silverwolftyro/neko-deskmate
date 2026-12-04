@@ -19,7 +19,18 @@ KIND_SELF_PROTECT = "self_protect"
 
 _CREDENTIAL_NAMES = frozenset({
     "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "credentials",
-    ".netrc", ".pypirc", ".npmrc", "credentials.json",
+    ".netrc", ".pypirc", ".npmrc", "credentials.json", ".credentials.json",
+    ".git-credentials", ".pgpass",
+})
+_CREDENTIAL_SEQUENCES = (
+    (".codex", "auth.json"),
+    (".kube", "config"),
+    (".docker", "config.json"),
+    ("gh", "hosts.yml"),
+)
+_CREDENTIAL_DIRS = frozenset({".ssh", ".aws", ".azure", ".gnupg"})
+_SENSITIVE_NAMES = frozenset({
+    ".bash_history", ".zsh_history", ".python_history", ".psql_history", ".envrc",
 })
 _SHELL_CONFIG_NAMES = frozenset({
     ".bashrc", ".bash_profile", ".bash_login", ".profile", ".zshrc",
@@ -28,6 +39,9 @@ _SHELL_CONFIG_NAMES = frozenset({
 _SELF_PROTECT_FILES = frozenset({
     "settings.json", "settings.local.json", "hooks.json", "config.toml",
     ".claude.json",
+})
+_PLUGIN_STATE_NAMES = frozenset({
+    "hook_relay.py", "codex_hook_relay.py", ".agent_deskmate-relay-token",
 })
 _ENV_SAMPLE_NAMES = frozenset({".env.example", ".env.sample", ".env.template"})
 
@@ -83,25 +97,35 @@ def classify_sensitive_path(target: str, *, access: str) -> SensitivePath | None
         return None
     shown = str(target or "").strip().strip("'\"")
 
-    credential_dirs = frozenset({".ssh", ".aws", ".azure"})
-    if _matches_names(parts, credential_dirs):
+    if _matches_names(parts, _CREDENTIAL_DIRS):
         return SensitivePath(shown, access, KIND_CREDENTIAL)
-    if _matches_names(parts, _CREDENTIAL_NAMES):
+    if (_matches_names(parts, _CREDENTIAL_NAMES)
+            or any(_contains_sequence(parts, seq) for seq in _CREDENTIAL_SEQUENCES)
+            or parts[-1].endswith((".pem", ".key"))):
         return SensitivePath(shown, access, KIND_CREDENTIAL)
 
     is_env = (_glob_matches_name(parts[-1], ".env")
               or (parts[-1].startswith(".env.")
                   and parts[-1] not in _ENV_SAMPLE_NAMES))
-    if is_env:
+    if is_env or parts[-1] in _SENSITIVE_NAMES:
         return SensitivePath(shown, access, KIND_SENSITIVE)
 
     if _matches_names(parts[-1:], _SHELL_CONFIG_NAMES):
         return SensitivePath(shown, access, KIND_SENSITIVE)
 
-    if access == ACCESS_WRITE and (
-            _contains_sequence(parts, (".git", "hooks"))
-            or _contains_sequence(parts, (".github", "workflows"))):
-        return SensitivePath(shown, access, KIND_SENSITIVE)
+    if access == ACCESS_WRITE:
+        if (_contains_sequence(parts, (".git", "hooks"))
+                or _contains_sequence(parts, (".github", "workflows"))):
+            return SensitivePath(shown, access, KIND_SENSITIVE)
+        if (_contains_sequence(parts, (".claude", "commands"))
+                or _contains_sequence(parts, (".claude", "agents"))
+                or parts[-1] == ".mcp.json"
+                or parts[-1] in _PLUGIN_STATE_NAMES):
+            return SensitivePath(shown, access, KIND_SELF_PROTECT)
+        in_plugin_data = (_contains_sequence(parts, ("agent_deskmate", "data"))
+                          or "agent_deskmate-data" in parts)
+        if in_plugin_data and parts[-1] == "authorization.json":
+            return SensitivePath(shown, access, KIND_SELF_PROTECT)
 
     if parts[-1] in _SELF_PROTECT_FILES and (
             ".claude" in parts or ".codex" in parts or parts[-1] == ".claude.json"):

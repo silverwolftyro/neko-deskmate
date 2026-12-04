@@ -847,6 +847,9 @@ class ApprovalRequest(BaseModel):
     # 卡片/解释卡/模型 prompt 统一用它，不再从 summary 反推。
     # **只在内存里流转**：任何出口（日志/审计）都要先过 broadcast.for_log。
     full_command: str = Field(default="", description="未经截断的命令原文，仅内存流转")
+    #: 是否来自 shell 工具的 ``command`` 键。B9 只审查这类请求，
+    #: 不能把 Write/Edit 的 file_path 或 MCP 参数当命令送审。
+    has_command: bool = Field(default=False, description="是否来自 shell command 键")
     #: 原始 argv 结构。分类直接消费它，不把 Windows 展示文本反解析成命令。
     command_argv: tuple[str, ...] | None = Field(
         default=None, description="shell 工具的原始 argv，仅内存流转")
@@ -1135,6 +1138,7 @@ def build_request(payload: Any) -> ApprovalRequest:
         # 全文单独存一份：卡片、解释卡、模型 prompt 都用它，
         # 不再有人从截断的 summary 里反推命令。
         full_command=_full_command(tool_name, tool_input),
+        has_command=_primary_key(tool_input) == "command",
         command_argv=_argv_of(tool_input),
         transcript_path=transcript_path,
         working_directory=(str(data["cwd"]) if data.get("cwd") else None),
@@ -3301,7 +3305,7 @@ class ApprovalGateway:
         # **B9 的机会在这里**——它补的正是"本地说不准、又不想每次都问"的那一段，
         # 放行范围比只读白名单宽，但要模型点头。
         # B9 默认全关且要用户单独签字，所以**不配置的用户看到的行为和修复前完全一样**。
-        if self._reviewer is not None:
+        if self._reviewer is not None and getattr(record.request, "has_command", False):
             allowed, review_why = auto_review_gate(
                 severity=record.severity, rule=record.rule,
                 risk_tier=record.risk_tier, action_class=record.action_class,
