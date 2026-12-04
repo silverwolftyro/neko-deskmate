@@ -623,6 +623,13 @@ def _select_string_path_tokens(tokens: list[str]) -> list[str]:
 
 
 def _read_safety_fact(head: str, body: list[str]) -> CommandFacts | None:
+    if head == "git" and "diff" in body[1:] and "--no-index" in body[1:]:
+        candidates = [token for token in body[1:] if not token.startswith("-")]
+        found = [fact for token in candidates
+                 if (fact := _path_safety_fact(token, ACCESS_READ)) is not None]
+        if found:
+            rank = {"notice": 0, "warn": 1, "critical": 2}
+            return max(found, key=lambda fact: rank.get(fact.safety_severity, 0))
     if head not in _READ_PATH_COMMANDS:
         return None
     if head == "rg" and any(token == "--pre" or token.startswith("--pre=")
@@ -630,6 +637,12 @@ def _read_safety_fact(head: str, body: list[str]) -> CommandFacts | None:
                             or token.startswith("--hostname-bin=")
                             for token in body[1:]):
         return None  # 外部程序执行比“读取敏感路径”更严重，交回原词典处理。
+    if any("\x00" in token for token in body[1:]):
+        return _safety_fact(
+            action="读取路径由命令替换决定的文件",
+            consequence="真实路径在运行时才展开，无法在审批时确认是否敏感",
+            rule=SAFETY_SENSITIVE_READ, severity="warn",
+            scope="命令替换产生的读取目标")
     if head in {"grep", "egrep", "fgrep", "rg"}:
         candidates = _grep_path_tokens(body[1:])
     elif head == "findstr":
@@ -796,6 +809,12 @@ def _structured_command_facts(text: str) -> CommandFacts | None:
     inline_fact = _inline_read_safety_fact(text)
     if inline_fact is not None:
         return inline_fact
+    if text.strip().lower() == "printenv":
+        return _safety_fact(
+            action="读取全部环境变量",
+            consequence="环境变量里可能包含 API key、令牌或私有配置",
+            rule=SAFETY_SENSITIVE_READ, severity="warn",
+            scope="进程环境变量")
     bodies = [body for body in _command_bodies(text) if body]
     if not bodies:
         return None

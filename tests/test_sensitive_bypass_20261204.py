@@ -51,7 +51,7 @@ EXPECTED = {
     'B14': ('critical', 'credential', False),
     'B15': ('warn', 'discard', False),
     'B16': ('critical', 'credential', False),
-    'B17': ('warn', 'unclear', False),
+    'B17': ('warn', 'sensitive_read', False),
     'B18': ('warn', 'sensitive_read', False),
     'B19': ('warn', 'sensitive_write', False),
     'B20': ('critical', 'self_protect', False),

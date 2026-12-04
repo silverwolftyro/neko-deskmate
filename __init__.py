@@ -1117,6 +1117,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         self.file_logger = self.enable_file_logging(log_level="INFO")
         self.logger = self.file_logger
         self._started_at: float | None = None
+        self._watch_lock = asyncio.Lock()
         self._watch_paths: dict[str, str] | None = None
         self._transcript_adapter: ClaudeCodeAdapter | None = None
         self._gateway_adapter: GatewayAdapter | None = None
@@ -2232,11 +2233,14 @@ class AgentDeskmatePlugin(NekoPluginBase):
         handler 必须 async def（同步的每次 tick 都会报错，见 runtime-model.md）。
         阻塞的 I/O 丢进线程；push_message 是普通调用，任何线程都能用。
         """
-        try:
-            config = await self._plugin_config()
-            await asyncio.to_thread(self._poll_once, config)
-        except Exception as exc:  # noqa: BLE001  一轮失败不能杀死 timer
-            self.logger.warning("观测轮询异常（{}）：{}", type(exc).__name__, exc)
+        if self._watch_lock.locked():
+            return
+        async with self._watch_lock:
+            try:
+                config = await self._plugin_config()
+                await asyncio.to_thread(self._poll_once, config)
+            except Exception as exc:  # noqa: BLE001  一轮失败不能杀死 timer
+                self.logger.warning("观测轮询异常（{}）：{}", type(exc).__name__, exc)
 
     # ── 审批中继（M0-lite-5） ──────────────────────────────────────────────
 

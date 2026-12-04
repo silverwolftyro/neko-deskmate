@@ -2898,7 +2898,7 @@ class ApprovalGateway:
                  advice_backend_ready: bool = False,
                  judge: Any = None,
                  reviewer: Any = None,
-                 relay_token: str = "") -> None:
+                 relay_token: str | None = None) -> None:
         self._logger = logger
         self._port = int(port)
         self._timeout_seconds = float(timeout_seconds)
@@ -2931,6 +2931,7 @@ class ApprovalGateway:
         # B9 自动审查档。**默认 None**：没接审查器时这条路整个不存在，
         # 不是"接了但每次都失败"。接不接由 __init__ 的装配决定（配置 + 四样齐）。
         self._reviewer = reviewer
+        self._relay_auth_required = relay_token is not None
         self._relay_token = str(relay_token or "")
         # 「这件事里都允许」/「始终允许」的规则表（0.6.26）。放 gateway 而不是
         # 插件：``submit()`` 要读它，而那条路只有 gateway 在里面。
@@ -3956,9 +3957,10 @@ class _HookHandler(BaseHTTPRequestHandler):
         if self.path.split("?", 1)[0] != HEALTH_PATH:
             self._respond(404, {"ok": False, "reason": "not_found"})
             return
-        if self.gateway._relay_token:
+        if self.gateway._relay_auth_required:
             supplied = self.headers.get("X-Deskmate-Token", "")
-            if not hmac.compare_digest(supplied, self.gateway._relay_token):
+            if (not self.gateway._relay_token
+                    or not hmac.compare_digest(supplied, self.gateway._relay_token)):
                 self._respond(403, {"ok": False, "reason": "unauthorized"})
                 return
         self._respond(200, {"ok": True, "service": HEALTH_SERVICE})
@@ -3967,9 +3969,10 @@ class _HookHandler(BaseHTTPRequestHandler):
         if self.path.split("?", 1)[0] != HOOK_PATH:
             self._respond(404, {"ok": False, "reason": "not_found"})
             return
-        if self.gateway._relay_token:
+        if self.gateway._relay_auth_required:
             supplied = self.headers.get("X-Deskmate-Token", "")
-            if not hmac.compare_digest(supplied, self.gateway._relay_token):
+            if (not self.gateway._relay_token
+                    or not hmac.compare_digest(supplied, self.gateway._relay_token)):
                 self._respond(403, {"ok": False, "reason": "unauthorized"})
                 return
         # 挂起数量有上限（见 MAX_INFLIGHT）。拿不到额度就回 503：

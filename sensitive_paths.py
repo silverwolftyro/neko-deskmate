@@ -75,7 +75,7 @@ def _contains_sequence(parts: tuple[str, ...], sequence: tuple[str, ...]) -> boo
 def _glob_matches_name(pattern: str, name: str) -> bool:
     # shell 的 ``*`` 默认不匹配以点开头的文件；不能用 fnmatch 的默认语义，
     # 否则 ``cat *`` 会被误判成正在读 ``.env``。
-    if not pattern.startswith(".") and name.startswith("."):
+    if not pattern.startswith(".") and name.startswith(".") and "." not in pattern:
         return False
     return fnmatch.fnmatchcase(name, pattern)
 

@@ -89,7 +89,7 @@ RULE_DELEGATION = "delegation"
 # `find` 刻意不收（`find -delete` 能删），`git` 只收明确的只读子命令。
 L2_READONLY_COMMANDS = frozenset({
     "ls", "dir", "pwd", "cd", "echo", "printf", "cat", "type", "more",
-    "head", "tail", "which", "where", "whoami", "printenv", "grep", "egrep", "fgrep",
+    "head", "tail", "which", "where", "whoami", "grep", "egrep", "fgrep",
     "findstr", "rg", "select-string", "get-content", "get-location",
     "get-childitem", "jq", "npm ls", "pip list", "pip show",
 })
@@ -98,7 +98,7 @@ L2_READONLY_COMMANDS = frozenset({
 def _git_readonly(body: list[str]) -> bool:
     """git 只放明确只读子命令；全局 -C/-c 不改变语义。"""
     if any(token.startswith("--output")
-           or token in {"--ext-diff", "--textconv", "-c", "--config-env"}
+           or token in {"--ext-diff", "--textconv", "-c", "--config-env", "--no-index"}
            or token.startswith("--config-env=")
            for token in body[1:]):
         return False

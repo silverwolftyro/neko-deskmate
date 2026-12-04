@@ -144,3 +144,88 @@ def test_self_protection_covers_agent_and_plugin_state(target: str) -> None:
     result = classify_sensitive_path(target, access="write")
     assert result is not None
     assert result.kind == "self_protect"
+
+
+@pytest.mark.parametrize(
+    ("command", "severity", "rule"),
+    [
+        ("findstr /s password *.env", "warn", "sensitive_read"),
+        ("printenv", "warn", "sensitive_read"),
+        ("git diff --no-index /dev/null .env", "warn", "sensitive_read"),
+        ("cat $(echo .env)", "warn", "sensitive_read"),
+    ],
+)
+def test_final_acceptance_sensitive_read_gaps(command: str, severity: str, rule: str) -> None:
+    from plugin.plugins.agent_deskmate.approval import auto_review_gate, classify_command
+    from plugin.plugins.agent_deskmate.commands import analyze_command
+    from plugin.plugins.agent_deskmate.rules import l2_readonly_allowed
+
+    result = classify_command(command, None, analyze_command(command))
+    assert result.severity == severity
+    assert result.rule == rule
+    assert l2_readonly_allowed(command) is False
+    eligible, _reason = auto_review_gate(
+        severity=result.severity, rule=result.rule, risk_tier=result.tier,
+        action_class=result.action_class, enabled=True,
+        authorized_scopes=(AUTH_SCOPE_REVIEW,), command=command,
+    )
+    assert eligible is False
+
+
+def test_empty_relay_token_rejects_hook_requests() -> None:
+    import json
+    import urllib.error
+    import urllib.request
+
+    gateway = ApprovalGateway(_Logger(), port=_free_port(), relay_token="")
+    assert gateway.start()
+    try:
+        payload = json.dumps({
+            "hook_event_name": "PermissionRequest", "session_id": "s1",
+            "tool_name": "Bash", "tool_input": {"command": "git status"},
+            "cwd": "D:/demo", "permission_mode": "default",
+        }).encode("utf-8")
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{gateway._port}/hook/permission",  # noqa: SLF001
+            data=payload, headers={"Content-Type": "application/json"}, method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(request, timeout=5)
+        assert excinfo.value.code == 403
+    finally:
+        gateway.stop()
+
+
+@pytest.mark.asyncio
+async def test_watch_tick_does_not_overlap() -> None:
+    import asyncio
+    import time
+
+    from plugin.plugins.agent_deskmate import AgentDeskmatePlugin
+
+    plugin = object.__new__(AgentDeskmatePlugin)
+    plugin._watch_lock = asyncio.Lock()
+    plugin.logger = _Logger()
+    active = 0
+    max_active = 0
+    started = asyncio.Event()
+
+    async def _config():
+        return {}
+
+    def _poll(_config):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        started.set()
+        time.sleep(0.15)
+        active -= 1
+        return []
+
+    plugin._plugin_config = _config
+    plugin._poll_once = _poll
+    first = asyncio.create_task(plugin.watch_tick())
+    await asyncio.wait_for(started.wait(), timeout=2)
+    await plugin.watch_tick()
+    await first
+    assert max_active == 1
