@@ -163,7 +163,7 @@ def _poison_every_text_column(connection: sqlite3.Connection) -> None:
 
 def _make_db(tmp_path: Path, *, version: str = "2.0.18",
              cost: float = 0.1234, keep_open: bool = False,
-             poison: bool = False,
+             poison: bool = False, wal: bool = True,
              ) -> tuple[Path, sqlite3.Connection | None]:
     """建一个和本机同构的 opencode.db。返回 (路径, 还开着的连接或 None)。
 
@@ -172,7 +172,8 @@ def _make_db(tmp_path: Path, *, version: str = "2.0.18",
     """
     db = tmp_path / "opencode.db"
     connection = sqlite3.connect(db)
-    connection.execute("PRAGMA journal_mode=WAL")
+    if wal:
+        connection.execute("PRAGMA journal_mode=WAL")
     for ddl in _DDL:
         connection.execute(ddl)
     columns = ["id", "project_id", "slug", "version", "directory", "agent",
@@ -267,7 +268,9 @@ def _feed(tmp_path: Path, rows: list[tuple[str, dict[str, Any]]],
     顺序要紧：适配器建在消息之后，水位就从那些消息的末尾起跑，
     poll 出来是空的——那是"启动跳历史"那条路，不是这批要测的。
     """
-    db, _ = _make_db(tmp_path, **kwargs)
+    # 普通轮询用例不用 WAL；只有 live-WAL 专项才需要它。
+    # CI 的 WAL checkpoint 时序不应影响三角色断言。
+    db, _ = _make_db(tmp_path, wal=False, **kwargs)
     adapter = OpenCodeAdapter(db)
     _add_messages(db, rows)
     return adapter
