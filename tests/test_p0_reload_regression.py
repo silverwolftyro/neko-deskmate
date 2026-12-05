@@ -17,9 +17,25 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from plugin.plugins.agent_deskmate import AgentDeskmatePlugin
 
 WD = r"D:\demo\proj"
+
+
+class _FakeLogger:
+    """测试只构造插件，不启用真实文件日志。"""
+
+    def __getattr__(self, name: str):
+        return lambda *args, **kwargs: None
+
+
+@pytest.fixture(autouse=True)
+def _no_file_logging(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        AgentDeskmatePlugin, "enable_file_logging",
+        lambda self, **kwargs: _FakeLogger(),
+    )
 
 
 class _FakeCtx:

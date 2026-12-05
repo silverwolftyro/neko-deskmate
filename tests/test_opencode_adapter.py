@@ -225,6 +225,8 @@ def _add_messages(db: Path, rows: list[tuple[str, dict[str, Any]]],
                  start_seq + index, TS_MS + index * 1000,
                  TS_MS + index * 1000, json.dumps(data)))
         connection.commit()
+        # CI 的 WAL checkpoint 可能晚于连接关闭；显式截断，避免只读到最后一轮。
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     finally:
         connection.close()
 
