@@ -114,6 +114,8 @@ def test_generated_codex_command_fails_open(
     handler = build_config(script=script, port=PORT)["hooks"][CODEX_HOOK_EVENT][0]["hooks"][0]
     command = handler["commandWindows"]
     if shell == "cmd":
+        if os.name != "nt":
+            pytest.skip("cmd.exe is only available on Windows")
         proc = subprocess.run(
             command, shell=True,
             executable=os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe"),
@@ -131,6 +133,7 @@ def test_generated_codex_command_fails_open(
     assert json.loads(proc.stdout.decode("utf-8")) == {}
 
 
+@pytest.mark.skipif(os.name != "nt", reason="cmd.exe is only available on Windows")
 def test_generated_codex_command_selfcheck_from_unrelated_cwd(tmp_path: Path) -> None:
     """A2356：生成命令必须能从任意 cwd import 同目录 relay。"""
     data = tmp_path / "data"
@@ -156,6 +159,7 @@ def test_generated_codex_command_selfcheck_from_unrelated_cwd(tmp_path: Path) ->
     assert Path(payload["relay"]).resolve() == (data / CC_RELAY_SCRIPT_NAME).resolve()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="cmd.exe is only available on Windows")
 def test_generated_codex_command_normal_path_fails_open_from_unrelated_cwd(
         tmp_path: Path) -> None:
     """正常路径也不能因为 cwd 变化静默丢失；死端口回退为空对象。"""
