@@ -1024,7 +1024,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       {hasAction("settings_set_explain_context") ? (
         <Card
           title={t("panel.settings.explain_context", {
-            defaultValue: "复核时附带对话上下文",
+            defaultValue: "Include task context in review",
           })}
         >
           <Stack gap="sm">
@@ -1035,7 +1035,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
                 onClick={() => onSetExplainContext(false)}
               >
                 {t("panel.settings.explain_context.off", {
-                  defaultValue: "关闭，不读转录",
+                  defaultValue: "Off, do not read transcripts",
                 })}
               </Button>
               <Button
@@ -1044,7 +1044,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
                 onClick={() => onSetExplainContext(true)}
               >
                 {t("panel.settings.explain_context.on", {
-                  defaultValue: "开启，附带上下文",
+                  defaultValue: "On, include task context",
                 })}
               </Button>
             </Inline>
@@ -1053,17 +1053,17 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
               label={
                 state.explain_include_context
                   ? t("panel.settings.explain_context.on", {
-                      defaultValue: "开启，附带上下文",
+                      defaultValue: "On, include task context",
                     })
                   : t("panel.settings.explain_context.off", {
-                      defaultValue: "关闭，不读转录",
+                      defaultValue: "Off, do not read transcripts",
                     })
               }
             />
             <Text>
               {t("panel.settings.explain_context_help", {
                 defaultValue:
-                  "仅 Claude Code。开启后，复核时会把你最近一条真实消息和 agent 调用前的一段说明（各至多 500 字）发给复核模型，不保存。关闭时插件完全不读转录文件。",
+                  "Claude Code and Codex. When on, review reads only the tail of the hook-provided transcript, locates the current call, and sends your latest real message and the agent's preceding explanation (up to 500 characters each) to the review model. Nothing is saved or cached. When off, transcripts are not read.",
               })}
             </Text>
           </Stack>

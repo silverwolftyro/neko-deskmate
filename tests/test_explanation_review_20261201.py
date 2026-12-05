@@ -12,6 +12,7 @@ from plugin.plugins.agent_deskmate.model_advice import (
     STATE_OK,
     ExplanationReview,
     ModelAdvisor,
+    _unwrap_text,
     build_explanation_prompt,
     parse_explanation_review,
 )
@@ -73,12 +74,107 @@ def test_real_model_adapter_preserves_task_evidence_fields(monkeypatch) -> None:
     advisor = ModelAdvisor(protocol="openai", base_url="https://example.test/v1",
                            api_key="test", model="fake", enabled=True)
     review = advisor.explain(tool_name="Bash", command="rm -rf build/",
-                             cwd=r"D:\repo", severity="critical", rule="delete",
+                             cwd=r"D:/repo", severity="critical", rule="delete",
                              action_class="irreversible", facts="",
                              intent={"user_task": "清理构建产物", "agent_lead": "删除 build"})
     assert review.task_evidence == "用户要求清理构建产物"
     assert review.alignment == "与任务一致"
     assert review.alternative == "先删除 dist 目录"
+
+
+def test_real_model_adapter_unwraps_json_string_content(monkeypatch) -> None:
+    payload = {
+        "summary": "删除 build 目录，符合清理构建产物任务",
+        "task_evidence": "清理构建产物",
+        "necessity": "任务要求清理构建产物，build 是目标之一",
+        "alignment": "与当前任务一致",
+        "recommendation": "allow",
+        "reason": "build 仅由本次清理任务使用",
+        "alternative": "",
+    }
+    encoded = json.dumps(json.dumps(payload, ensure_ascii=False), ensure_ascii=False)
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return json.dumps({"choices": [{"message": {"content": encoded}}]}).encode("utf-8")
+
+    monkeypatch.setattr("urllib.request.urlopen", lambda *_args, **_kwargs: Response())
+    advisor = ModelAdvisor(protocol="openai", base_url="https://example.test/v1",
+                           api_key="test", model="fake", enabled=True)
+    review = advisor.explain(tool_name="Bash", command="rm -rf build/",
+                             cwd=r"D:/repo", severity="critical", rule="delete",
+                             action_class="irreversible", facts="",
+                             intent={"user_task": "清理构建产物", "agent_lead": "删除 build"})
+    assert review.state == STATE_OK
+    assert review.summary == payload["summary"]
+    assert review.task_evidence == "清理构建产物"
+    assert review.necessity == payload["necessity"]
+    assert review.recommendation == "allow"
+
+
+def test_unwrap_text_handles_single_quoted_and_repeated_json_strings() -> None:
+    assert _unwrap_text("'" + json.dumps("UNSURE\n理由：测试") + "'") == "UNSURE\n理由：测试"
+    double = json.dumps(json.dumps({"summary": "删除 build"}, ensure_ascii=False), ensure_ascii=False)
+    assert _unwrap_text(double) == '{"summary": "删除 build"}'
+    assert _unwrap_text("普通正文") == "普通正文"
+
+
+def test_explanation_review_salvages_single_quoted_fields() -> None:
+    review = parse_explanation_review(
+        "{'summary':'删除 build 目录', 'task_evidence':'清理构建产物', "
+        "'necessity':'build 是目标之一', 'recommendation':'deny', "
+        "'reason':'build 仍被当前任务使用', 'alternative':'先删除 dist'}"
+    )
+    assert review.state == STATE_OK
+    assert review.summary == "删除 build 目录"
+    assert review.task_evidence == "清理构建产物"
+    assert review.necessity == "build 是目标之一"
+    assert review.recommendation == "deny"
+    assert review.alternative == "先删除 dist"
+
+
+def test_explain_html_shows_safe_failure_detail() -> None:
+    markup = build_explain_html({
+        "does": "删除 build 目录",
+        "ask": "是否还需要 build？",
+        "review_state": STATE_INVALID,
+        "review_note": "模型复核失败，只展示规则层事实。",
+        "review_detail": "响应里没有正文",
+    })
+    assert "响应里没有正文" in markup
+    assert "模型复核失败" in markup
+
+
+def test_explanation_request_has_enough_output_budget(monkeypatch) -> None:
+    captured = {}
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return json.dumps({"choices": [{"message": {"content": "{}"}}]}).encode("utf-8")
+
+    def fake_urlopen(request, **_kwargs):
+        captured.update(json.loads(request.data))
+        return Response()
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    advisor = ModelAdvisor(protocol="openai", base_url="https://example.test/v1",
+                           api_key="test", model="fake", enabled=True)
+    advisor.explain(tool_name="Bash", command="rm -rf build/", cwd=r"D:/repo",
+                    severity="critical", rule="delete", action_class="irreversible",
+                    facts="")
+    assert captured["max_tokens"] == 1200
 
 
 def test_explanation_prompt_redacts_context_secrets() -> None:
@@ -117,10 +213,10 @@ def test_explanation_review_salvages_fields_from_truncated_json() -> None:
     assert "未闭合" in review.detail
 
 
-def test_explanation_review_rejects_empty_payload_but_keeps_raw_fallback() -> None:
+def test_explanation_review_rejects_empty_payload_and_raw_fallback() -> None:
     assert parse_explanation_review("```json\n{}\n```").state == STATE_INVALID
     fallback = parse_explanation_review("模型说：这个目标不存在，建议拒绝。")
-    assert fallback.state == STATE_OK
+    assert fallback.state == STATE_INVALID
     assert fallback.summary
     assert fallback.recommendation == "unsure"
 
@@ -151,6 +247,7 @@ def test_explain_html_renders_review_and_escapes_model_text() -> None:
         "does": "删除目录",
         "ask": "你还要吗？",
         "note": "事实",
+        "context_used": "yes",
         "prompt_alignment": "符合用户检查未跟踪文件的任务",
         "review_summary": "<script>alert(1)</script>",
         "review_task_evidence": "用户要求检查未跟踪文件",
@@ -172,7 +269,7 @@ def test_explain_html_renders_review_and_escapes_model_text() -> None:
     assert "&lt;script&gt;" in markup
 
 
-def test_explanation_review_is_cached_and_high_risk_allow_is_not_adopted() -> None:
+def test_explanation_review_is_not_cached_and_high_risk_allow_is_not_adopted() -> None:
     pending = _pending()
     pending.target_missing = False
     pending.analysis = analyze_command("PATH=. rm -rf D:/probe", r"C:\work")
@@ -223,7 +320,9 @@ def test_explanation_review_is_cached_and_high_risk_allow_is_not_adopted() -> No
     host._show_explain_card = show
     asyncio.run(host.approval_explain("r1", {}))
     asyncio.run(host.approval_explain("r1", {}))
-    assert calls == 1
+    assert calls == 2
+    assert not hasattr(pending, "explain_review")
+    assert not hasattr(pending, "explain_review_key")
     assert captured["review_recommendation"] == "unsure"
     assert "未采纳" in captured["review_rule_reason"]
     assert "解析不确定" in captured["review_rule_reason"]

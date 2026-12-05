@@ -165,6 +165,16 @@ def agent_display(agent: str) -> str:
 APPROVE_ALLOW = "allow"
 APPROVE_DENY = "deny"
 DECISIONS = (APPROVE_ALLOW, APPROVE_DENY)
+#: Agent TUI 自己负责交互的工具，不由插件创建审批。精确匹配，避免模糊扩权。
+PASSTHROUGH_TOOLS = frozenset({"AskUserQuestion"})
+
+
+def is_user_interaction_tool(payload: Any) -> bool:
+    """只识别明确的用户交互工具；返回 True 表示插件不作决定。"""
+    if not isinstance(payload, dict):
+        return False
+    return str(payload.get("tool_name") or "").strip() in PASSTHROUGH_TOOLS
+
 
 # decided_by 的取值。
 DECIDED_BY_USER = "user"                # 用户点了 → 回填
@@ -845,6 +855,8 @@ class ApprovalRequest(BaseModel):
     # 挂多个请求）。P1c 靠它把"审批没放行 → 紧随其后的 is_error"认成自伤失败。
     # hook 负载没带就留空——留空有降级路径，猜一个会把无关的失败一起静音。
     tool_use_id: str = Field(default="", description="Claude Code 的 tool_use_id，仅用于配对")
+    #: Codex hook 的轮次 id；仅用于把当前调用限制在正确轮次，不参与审批决定。
+    turn_id: str = Field(default="", description="Codex 的 turn_id，仅内存流转")
     tool_summary: str = Field(default="", description="工具调用的一行摘要（给人看）")
     # 完整命令/目标原文，**不截断**。存在的理由（2026-11-22 A 批）：
     # 风险判定用的是完整命令，而卡片与模型原来都只有截到 120 字的
@@ -859,8 +871,8 @@ class ApprovalRequest(BaseModel):
     #: 原始 argv 结构。分类直接消费它，不把 Windows 展示文本反解析成命令。
     command_argv: tuple[str, ...] | None = Field(
         default=None, description="shell 工具的原始 argv，仅内存流转")
-    #: Claude Code hook 提供的转录路径。仅内存流转；是否读取由复核开关决定。
-    transcript_path: str = Field(default="", description="Claude Code 转录路径，仅内存流转")
+    #: Claude Code / Codex hook 提供的转录路径。仅内存流转；是否读取由复核开关决定。
+    transcript_path: str = Field(default="", description="Claude Code / Codex 转录路径，仅内存流转")
     working_directory: str | None = Field(default=None, description="会话 cwd")
     agent: str = Field(default="claude-code", description="来源 Agent")
     # 上游进程链：谁拉起了这个 Agent。由中继在转发时爬进程树填
@@ -928,10 +940,6 @@ class PendingApproval:
         # （2026-11-22 真机反馈：原来解释卡替换审批卡，按钮全没了）。
         # 记下 id 是为了重复点时更新同一张，而不是越点越多。
         self.explain_card_id: str | None = None
-        # 按需模型复核只跑一次；失败也缓存，避免用户连点重复烧 key。
-        self.explain_review: dict[str, str] | None = None
-        # 缓存键包含上下文开关与转录路径，避免关闭开关后仍显示旧上下文。
-        self.explain_review_key: tuple[str, str] | None = None
         # 统一命令事实快照；分类、卡片、Hub 与解释复核共用，不重复解析。
         self.analysis: Any | None = None
         #: 检查时唯一目标不存在。只用于展示，不改变风险档位与门控。
@@ -1132,7 +1140,8 @@ def build_request(payload: Any) -> ApprovalRequest:
     tool_input = data.get("tool_input")
     agent = _agent_of(data.get(AGENT_FIELD))
     transcript_path = (str(data.get("transcript_path") or "")
-                       if agent == AGENT_CLAUDE_CODE else "")
+                       if agent in (AGENT_CLAUDE_CODE, AGENT_CODEX) else "")
+    turn_id = str(data.get("turn_id") or "") if agent == AGENT_CODEX else ""
     return ApprovalRequest(
         session_id=str(data.get("session_id") or ""),
         request_id=uuid.uuid4().hex[:12],
@@ -1140,6 +1149,7 @@ def build_request(payload: Any) -> ApprovalRequest:
         # 中继原样转发整个 hook 体（只加一个 upstream 字段），所以
         # tool_use_id 能从负载里直接拿到。拿不到就留空，走降级路径。
         tool_use_id=str(data.get("tool_use_id") or ""),
+        turn_id=turn_id,
         tool_summary=_tool_summary(tool_name, tool_input),
         # 全文单独存一份：卡片、解释卡、模型 prompt 都用它，
         # 不再有人从截断的 summary 里反推命令。
@@ -2467,39 +2477,17 @@ def explain_request(*, tool_name: str, tool_summary: str,
 
 
 def build_explain_html(explanation: dict[str, str]) -> str:
-    """把 explain_request 的结果渲染成卡片用的 HTML。
-
-    **纯说明卡，一个按钮都没有**（2026-11-22 第二轮真机反馈）：原来它
-    *替换*审批卡，把按钮整个抢走，而卡上的「返回审批」在宿主侧报
-    ``UI action ... is not exposed by surface ...``，用户卡在中间出不去。
-    现在改成**追加一条新消息**，原审批卡原地不动、三个按钮始终可点，
-    所以这里既不需要按钮，也不需要"返回"。
-
-    **顺序按认知成本排**（2026-11-29 重写）。用户点「这是什么」想问的是
-    「该不该放」，所以四行按"越能帮你做决定的越靠前"：
-
-    1. ``bottom_line`` —— 最要紧的那句事实（这次就是"目标不存在，跑了也没事"）
-    2. ``does``       —— 它要干什么
-    3. ``why``        —— 为什么拦你
-    4. ``ask``        —— **你只需要想什么**（核心：把专家问题换成用户自己能答的）
-
-    开关/完整命令/超时规则全进底部 ``<details>``，不看也能做决定。
-
-    原先进来的 ``what`` / ``extra`` / ``location`` / ``actor`` /
-    ``upstream`` / ``full_command`` 一律不渲染：要么主卡上已有，要么是
-    单跳进程链那种零信息量的噪音，要么是把 126 字让人再读一遍。
-    **字典里的键一个没删**——删键会连带改 6 个测试文件里无关的断言。
-    """
-    # 说明卡由「这是什么」按钮触发，正文不再重复无信息量的标题。
+    """把「这是什么」结果渲染为纯说明卡；不创建任何审批按钮。"""
     parts: list[str] = []
     target_missing = explanation.get("target_missing") == "yes"
     dry_run = explanation.get("dry_run") == "yes"
     rule_conclusion = str(explanation.get("rule_conclusion") or "")
     context_used = explanation.get("context_used") == "yes"
-    model_recommendation = str(explanation.get("review_model_recommendation") or "")
-    if (context_used and not explanation.get("review_task_evidence")
-            and not dry_run):
-        model_recommendation = ""
+    model_ready = explanation.get("review_state", "ok") == "ok"
+    model_recommendation = (
+        str(explanation.get("review_model_recommendation") or "")
+        if model_ready else ""
+    )
 
     def review_value(key: str) -> str:
         value = str(explanation.get(key) or "").strip()
@@ -2509,12 +2497,18 @@ def build_explain_html(explanation: dict[str, str]) -> str:
             "无法核对", "模型未给出对齐结论", "已提供用户当前任务",
             "仅基于命令与本地事实", "是否还要保留，只有你能判断",
         )
-        return "" if any(marker in value for marker in placeholders) else value
+        generic = {
+            "谨慎确认", "建议拒绝", "建议允许", "请注意安全", "请注意安全风险",
+            "谨慎操作", "建议确认后再执行", "请确认后再执行", "需确认",
+            "无法判断", "证据不足", "更安全的做法", "建议采取更安全的做法",
+        }
+        normalised = value.strip("。.!！;；,， ").lower()
+        return "" if normalised in generic or any(marker in value for marker in placeholders) else value
 
     if dry_run:
         if model_recommendation == "allow":
-            user_task = review_value("context_user_task").lower()
-            wants_preview = any(marker in user_task
+            alignment = review_value("prompt_alignment").lower()
+            wants_preview = any(marker in alignment
                                 for marker in ("只读", "预览", "dry-run", "dry run"))
             display_conclusion = ("可继续（模型：用户要的就是只读预览）" if wants_preview
                                   else "可继续（模型：只预览，不删除）")
@@ -2536,9 +2530,10 @@ def build_explain_html(explanation: dict[str, str]) -> str:
         display_conclusion = ""
     if display_conclusion:
         parts.append(f'<p class="verdict"><strong>{_escape(display_conclusion)}</strong></p>')
+
     lead = explanation.get("bottom_line") or explanation.get("worst")
     if lead and not dry_run:
-        parts.append(f"<p class=\"lead\">{_escape(lead)}</p>")
+        parts.append(f'<p class="lead">{_escape(lead)}</p>')
     if not target_missing:
         parts.append(f"<p>{_escape(explanation['does'])}</p>")
         if explanation.get("why"):
@@ -2553,77 +2548,64 @@ def build_explain_html(explanation: dict[str, str]) -> str:
         parts.append(
             f"<p class=\"verdict\">{_escape(explanation['conclusion'])}</p>")
 
-    # 主区只保留能改变判断的内容：任务必要性 + 模型意见 + 本地规则结论。
-    # “它在做什么”与 does 重复；“无法判断”和占位句没有信息量，整段不渲染。
     review_rows: list[tuple[str, str]] = []
     extra_review_rows: list[tuple[str, str]] = []
-    model_label = ""
-    if not target_missing and not dry_run:
-        context_used = explanation.get("context_used") == "yes"
-        task_evidence = review_value("review_task_evidence")
-        evidence_missing = context_used and not task_evidence
-        if task_evidence:
-            review_rows.append(("任务依据", task_evidence))
-        elif context_used:
-            bits = []
-            if explanation.get("context_user_task"):
-                bits.append(f"用户：{explanation['context_user_task']}")
-            if explanation.get("context_agent_lead"):
-                bits.append(f"Agent：{explanation['context_agent_lead']}")
-            if bits:
-                review_rows.append(("上下文摘录", "；".join(bits)))
-        if not evidence_missing:
+    if not target_missing and not dry_run and model_ready:
+        summary = review_value("review_summary")
+        if summary:
+            review_rows.append(("结论", summary))
+        if context_used:
+            task_evidence = review_value("review_task_evidence")
+            if task_evidence:
+                review_rows.append(("任务依据", task_evidence))
             alignment = review_value("prompt_alignment")
             if alignment:
                 review_rows.append(("任务匹配", alignment))
             necessity = review_value("review_necessity")
             if necessity:
                 review_rows.append(("是否必要", necessity))
-            model_recommendation = explanation.get("review_model_recommendation", "")
-            model_label = {
-                "allow": "可继续", "deny": "建议拒绝",
-            }.get(model_recommendation, "")
-            recommendation = explanation.get("review_recommendation", "")
-            recommendation_label = {
-                "allow": "建议允许", "deny": "建议拒绝",
-            }.get(recommendation, "")
-            reason = review_value("review_reason")
-            rule_reason = review_value("review_rule_reason")
-            alternative = review_value("review_alternative")
-            dry_run = explanation.get("dry_run") == "yes"
-            if model_label:
-                if dry_run:
-                    review_rows.append(("模型意见", model_label))
-                elif recommendation_label:
-                    review_rows.append(("模型建议", recommendation_label))
-                    if reason:
-                        review_rows.append(("理由", reason))
-                else:
-                    review_rows.append(("模型意见", model_label))
-                    if rule_reason:
-                        review_rows.append(("本地规则", rule_reason))
-            if alternative:
-                review_rows.append(("更安全做法", alternative))
-            for key, label in (
-                ("review_origin", "怎么来的"),
-                ("review_retention", "还要保留吗"),
-                ("uncertainty_note", "解析完整性"),
-                ("review_note", "复核完整性"),
-            ):
-                value = review_value(key)
-                if value:
-                    extra_review_rows.append((label, value))
+        model_label = {
+            "allow": "建议允许", "deny": "建议拒绝",
+        }.get(model_recommendation, "")
+        if model_label:
+            review_rows.append(("模型建议", model_label))
+        reason = review_value("review_reason")
+        if reason:
+            review_rows.append(("模型理由", reason))
+        alternative = review_value("review_alternative")
+        if alternative:
+            review_rows.append(("更安全做法", alternative))
+        rule_reason = review_value("review_rule_reason")
+        if rule_reason:
+            review_rows.append(("本地规则", rule_reason))
+        for key, label in (
+            ("review_origin", "怎么来的"),
+            ("review_retention", "还要保留吗"),
+            ("uncertainty_note", "解析完整性"),
+            ("review_note", "复核完整性"),
+        ):
+            value = review_value(key)
+            if value:
+                extra_review_rows.append((label, value))
+    if explanation.get("review_evidence_rejected") == "yes":
+        extra_review_rows.append(("任务依据", "引用未通过逐字核对，已隐藏该引用。"))
+    if not model_ready:
+        note = review_value("review_note")
+        if note:
+            extra_review_rows.append(("复核说明", note))
+        detail = review_value("review_detail")
+        if detail:
+            extra_review_rows.append(("失败原因", detail))
     if review_rows:
         rows = "".join(
             f'<p><span class="label">{_escape(label)}：</span>'
             f'{_escape(value)}</p>'
             for label, value in review_rows
         )
-        heading = "模型复核" if model_label else "任务匹配"
+        heading = "模型复核" if review_value("review_summary") else "任务匹配"
         parts.append(f'<div class="review"><strong>{heading}</strong>'
                      + rows + "</div>")
 
-    # 细节只留用户可能需要核对的事实，不再复述通用审批语义或模型套话。
     detail: list[str] = []
     full_command = str(explanation.get("full_command") or "")
     if full_command and command_length(full_command) > COMMAND_DISPLAY_MAX:
@@ -3001,6 +2983,7 @@ class ApprovalGateway:
         """
         if self._server is not None:
             return True
+        self.cleanup_user_interaction_pending()
         if _port_in_use(self._port):
             # 不能只靠 bind 报错：HTTPServer 默认开 SO_REUSEADDR，Windows 上
             # 它允许两个 socket 绑同一个端口，结果第二个服务起得来却永远收不到
@@ -3059,6 +3042,24 @@ class ApprovalGateway:
             )
         return True
 
+    def cleanup_user_interaction_pending(self) -> int:
+        """把旧版遗留的交互工具请求交还 Agent，不伪造允许或拒绝。
+
+        正常升级会重建网关；此清理同时覆盖同进程热替换时内存里已有的记录。
+        沿用到期语义：无决定、不回填、不写审批审计。
+        """
+        cleaned = 0
+        with self._lock:
+            for record in self._records.values():
+                if (record.is_pending()
+                        and is_user_interaction_tool({"tool_name": record.request.tool_name})):
+                    record.decided_by = DECIDED_BY_EXPIRED
+                    record.event.set()
+                    cleaned += 1
+        if cleaned:
+            self._logger.info("已交还 {} 条交互工具遗留请求给 Agent，本插件未做判断", cleaned)
+        return cleaned
+
     def stop(self) -> None:
         server, self._server, self._thread = self._server, None, None
         if server is None:
@@ -3096,6 +3097,8 @@ class ApprovalGateway:
         这个函数会**阻塞调用它的线程**（每个 hook 请求一个线程），
         所以绝不能在主循环里调。
         """
+        if is_user_interaction_tool(payload):
+            return None
         request = build_request(payload)
         record = PendingApproval(request)
         # 判定只跑一次，分类与统一事实快照一起保存；非命令工具保持默认低风险。
@@ -4011,6 +4014,10 @@ class _HookHandler(BaseHTTPRequestHandler):
             self._respond(400, {"ok": False, "reason": "bad_json"})
             return
 
+        if is_user_interaction_tool(payload):
+            agent = _agent_of(payload.get(AGENT_FIELD))
+            self._deliver(None, agent)
+            return
         try:
             # 来源先在这儿取一次、绑进回调：``submit`` 的回调只收结果，
             # 而 503 那段文案要点谁的名（E 批）。用默认参数而不是闭包变量——

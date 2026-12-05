@@ -1,0 +1,421 @@
+"""Claude Code / Codex 审批复核的轻量任务上下文读取。
+
+只使用 hook 载荷给出的 ``transcript_path``，只读文件尾部 256 KiB。
+不猜目录、不读环境变量、不缓存、不写盘；任何失败都退化为 ``None``。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import queue
+import re
+import stat
+import threading
+from pathlib import Path
+from typing import Any
+
+from .events import AGENT_CLAUDE_CODE, AGENT_CODEX
+
+LOG = logging.getLogger(__name__)
+TAIL_BYTES = 256 * 1024
+DEFAULT_TIMEOUT_SECONDS = 1.0
+DEFAULT_ROOT = Path.home()
+
+
+def _clip(text: str, max_chars: int) -> str:
+    value = str(text or "").strip()
+    if len(value) <= max_chars:
+        return value
+    return value[: max_chars - 1] + "…"
+
+
+def _validated_path(transcript_path: str, root: Path) -> Path | None:
+    """只接受根目录内的绝对 ``.jsonl`` 普通文件；解析符号链接后仍须在根内。"""
+    try:
+        raw = Path(transcript_path).expanduser()
+        if not raw.is_absolute():
+            return None
+        resolved_root = root.resolve()
+        path = raw.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if path.suffix.lower() != ".jsonl" or not path.is_relative_to(resolved_root):
+        return None
+    try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            return None
+    except OSError:
+        return None
+    return path
+
+
+def _tail_lines(path: Path) -> list[dict[str, Any]]:
+    with path.open("rb") as handle:
+        handle.seek(0, 2)
+        size = handle.tell()
+        start = max(0, size - TAIL_BYTES)
+        handle.seek(start)
+        data = handle.read(TAIL_BYTES)
+    if start:
+        data = data.partition(b"\n")[2]
+    if data and not data.endswith(b"\n"):
+        data = data.rpartition(b"\n")[0]
+    lines: list[dict[str, Any]] = []
+    for raw in data.decode("utf-8", errors="replace").splitlines():
+        if not raw.strip():
+            continue
+        try:
+            line = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(line, dict):
+            lines.append(line)
+    return lines
+
+
+def _content_blocks(content: Any) -> list[dict[str, Any]]:
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    if isinstance(content, list):
+        return [block for block in content if isinstance(block, dict)]
+    return []
+
+
+def _user_text(line: dict[str, Any]) -> str:
+    if line.get("isMeta") or line.get("isSidechain"):
+        return ""
+    message = line.get("message")
+    if not isinstance(message, dict):
+        return ""
+    if message.get("isMeta") or message.get("isSidechain"):
+        return ""
+    parts: list[str] = []
+    for block in _content_blocks(message.get("content")):
+        if block.get("type") != "text":
+            continue
+        text = str(block.get("text") or "").strip()
+        if not text:
+            continue
+        lowered = text.lower()
+        if "<system-reminder" in lowered or lowered.startswith("system:"):
+            continue
+        parts.append(text)
+    return "\n".join(parts).strip()
+
+
+def _assistant_blocks(line: dict[str, Any]) -> list[dict[str, Any]]:
+    message = line.get("message")
+    if line.get("type") != "assistant" or not isinstance(message, dict):
+        return []
+    return _content_blocks(message.get("content"))
+
+
+def _tool_use_command(block: dict[str, Any]) -> str:
+    tool_input = block.get("input")
+    if not isinstance(tool_input, dict):
+        return ""
+    return str(tool_input.get("command") or "").strip()
+
+
+def _pre_tool_text(line: dict[str, Any], tool_index: int) -> str:
+    """只取同一条 assistant 消息中、目标 tool_use 之前的文本。"""
+    parts: list[str] = []
+    for block in _assistant_blocks(line)[:tool_index]:
+        if block.get("type") != "text":
+            continue
+        text = str(block.get("text") or "").strip()
+        lowered = text.lower()
+        if text and "<system-reminder" not in lowered and not lowered.startswith("system:"):
+            parts.append(text)
+    return "\n".join(parts).strip()
+
+
+def _latest_user_task(lines: list[dict[str, Any]]) -> str:
+    for line in reversed(lines):
+        if line.get("type") == "user":
+            text = _user_text(line)
+            if text:
+                return text
+    return ""
+
+
+def _read_claude(path: Path, max_chars: int, *, tool_use_id: str,
+                 command: str) -> dict[str, str] | None:
+    lines = [
+        line for line in _tail_lines(path)
+        if not line.get("isMeta") and not line.get("isSidechain")
+    ]
+    boundary = 0
+    for index, line in enumerate(lines):
+        message = line.get("message")
+        if (line.get("type") == "user" and isinstance(message, dict)
+                and any(block.get("type") == "tool_result"
+                        for block in _content_blocks(message.get("content")))):
+            boundary = index + 1
+    candidates = lines[boundary:]
+    target: tuple[int, int] | None = None
+    if tool_use_id:
+        for line_index in range(len(candidates) - 1, -1, -1):
+            for block_index, block in enumerate(_assistant_blocks(candidates[line_index])):
+                if (block.get("type") == "tool_use"
+                        and str(block.get("id") or "") == tool_use_id):
+                    target = (boundary + line_index, block_index)
+                    break
+            if target:
+                break
+    elif command:
+        for line_index in range(len(candidates) - 1, -1, -1):
+            for block_index, block in enumerate(_assistant_blocks(candidates[line_index])):
+                if (block.get("type") == "tool_use"
+                        and _tool_use_command(block) == command.strip()):
+                    target = (boundary + line_index, block_index)
+                    break
+            if target:
+                break
+    else:
+        for line_index in range(len(candidates) - 1, -1, -1):
+            blocks = _assistant_blocks(candidates[line_index])
+            tool_indices = [index for index, block in enumerate(blocks)
+                            if block.get("type") == "tool_use"]
+            if tool_indices:
+                block_index = tool_indices[-1]
+                if _pre_tool_text(candidates[line_index], block_index):
+                    target = (boundary + line_index, block_index)
+                    break
+    user_task = _latest_user_task(lines[:target[0]] if target else lines)
+    agent_lead = _pre_tool_text(lines[target[0]], target[1]) if target else ""
+    if not user_task:
+        return None
+    return {
+        "user_task": _clip(user_task, max_chars),
+        "agent_lead": _clip(agent_lead, max_chars),
+    }
+
+
+def _payload(line: dict[str, Any]) -> dict[str, Any]:
+    value = line.get("payload")
+    return value if isinstance(value, dict) else {}
+
+
+def _codex_user_text(value: Any) -> str:
+    """去掉 Codex 注入的环境/系统块，只保留真实用户消息。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    wrapped = re.search(r"<user_message>(.*?)</user_message>", text, re.S | re.I)
+    if wrapped:
+        return wrapped.group(1).strip()
+    text = re.sub(
+        r"<(environment_context|system_reminder|developer_instructions)>.*?</\1>",
+        "", text, flags=re.S | re.I,
+    ).strip()
+    if not text or text.lower().startswith("system:"):
+        return ""
+    return text
+
+
+def _message_text(content: Any, accepted: tuple[str, ...]) -> str:
+    parts: list[str] = []
+    for block in _content_blocks(content):
+        if block.get("type") not in accepted:
+            continue
+        text = str(block.get("text") or "").strip()
+        if text:
+            parts.append(text)
+    return "\n".join(parts).strip()
+
+
+def _arguments_dict(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError):
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def _call_command(payload: dict[str, Any]) -> str:
+    args = _arguments_dict(payload.get("arguments") or payload.get("input"))
+    for key in ("cmd", "command", "command_line"):
+        value = args.get(key)
+        if isinstance(value, str):
+            return value.strip()
+    return ""
+
+
+def _codex_events(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    for line in lines:
+        outer = line.get("type")
+        payload = _payload(line)
+        kind = str(payload.get("type") or "")
+        if outer == "response_item" and kind == "message":
+            role = str(payload.get("role") or "")
+            if role == "user":
+                text = _codex_user_text(
+                    _message_text(payload.get("content"), ("input_text", "text")))
+                if text:
+                    events.append({"kind": "user", "text": text})
+            elif role == "assistant":
+                text = _message_text(payload.get("content"), ("output_text", "text"))
+                if text:
+                    events.append({"kind": "assistant", "text": text})
+        elif outer == "event_msg" and kind == "user_message":
+            text = _codex_user_text(payload.get("message"))
+            if text:
+                events.append({"kind": "user", "text": text})
+        elif outer == "event_msg" and kind == "agent_message":
+            text = str(payload.get("message") or "").strip()
+            if text:
+                events.append({"kind": "assistant", "text": text})
+        elif outer == "response_item" and kind in ("function_call", "custom_tool_call"):
+            events.append({
+                "kind": "call",
+                "call_id": str(payload.get("call_id") or ""),
+                "name": str(payload.get("name") or ""),
+                "command": _call_command(payload),
+            })
+        elif outer == "response_item" and kind in ("function_call_output", "custom_tool_call_output"):
+            events.append({"kind": "result", "call_id": str(payload.get("call_id") or "")})
+        elif outer == "event_msg" and kind == "item_completed":
+            item = payload.get("item")
+            if isinstance(item, dict):
+                events.append({"kind": "result", "call_id": str(item.get("id") or "")})
+        elif outer == "event_msg" and kind in ("task_started", "turn_context"):
+            events.append({"kind": "turn_start", "turn_id": str(payload.get("turn_id") or "")})
+        elif outer == "event_msg" and kind in ("task_complete", "turn_aborted"):
+            events.append({"kind": "turn_end", "turn_id": str(payload.get("turn_id") or "")})
+    return events
+
+
+def _normalise_command(command: str) -> str:
+    return " ".join(str(command or "").split())
+
+
+def _tool_name_matches(left: str, right: str) -> bool:
+    a = str(left or "").strip().lower()
+    b = str(right or "").strip().lower()
+    aliases = {
+        "shell": {"shell", "bash", "exec_command"},
+        "bash": {"shell", "bash", "exec_command"},
+        "exec_command": {"shell", "bash", "exec_command"},
+    }
+    return a == b or b in aliases.get(a, set())
+
+
+def _read_codex(path: Path, max_chars: int, *, tool_use_id: str,
+                tool_name: str, command: str, turn_id: str) -> dict[str, str] | None:
+    events = _codex_events(_tail_lines(path))
+    starts = [
+        index for index, event in enumerate(events)
+        if event["kind"] == "turn_start"
+        and (not turn_id or not event.get("turn_id") or event.get("turn_id") == turn_id)
+    ]
+    if not starts:
+        return None
+    # turn_id 唯一时取该轮最早起点；turn_context 可能晚于用户消息，
+    # 取最后一个起点会把用户消息切掉。无 turn_id 才退回最新轮次。
+    start = starts[0] if turn_id else starts[-1]
+    current = events[start + 1:]
+    result_ids = {event.get("call_id") for event in current if event["kind"] == "result"}
+    calls = [
+        (index, event) for index, event in enumerate(current)
+        if event["kind"] == "call" and event.get("call_id") not in result_ids
+    ]
+    target: tuple[int, dict[str, Any]] | None = None
+    if tool_use_id:
+        matches = [(index, event) for index, event in calls
+                   if event.get("call_id") == tool_use_id]
+        if len(matches) == 1:
+            target = matches[0]
+    else:
+        matches = []
+        for index, event in calls:
+            if tool_name and not _tool_name_matches(event.get("name", ""), tool_name):
+                continue
+            if command and _normalise_command(event.get("command", "")) != _normalise_command(command):
+                continue
+            matches.append((index, event))
+        if len(matches) == 1:
+            target = matches[0]
+        elif not command and not tool_name and len(calls) == 1:
+            target = calls[0]
+    if target is None:
+        return None
+    target_index = start + 1 + target[0]
+    previous_end = -1
+    for index in range(target_index - 1, -1, -1):
+        if events[index]["kind"] == "turn_end":
+            previous_end = index
+            break
+    user_task = ""
+    for index in range(target_index - 1, previous_end, -1):
+        event = events[index]
+        if event["kind"] == "user":
+            user_task = event["text"]
+            break
+    if not user_task:
+        return None
+    lead_boundary = previous_end
+    for index in range(target_index - 1, previous_end, -1):
+        if events[index]["kind"] == "result":
+            lead_boundary = index
+            break
+    leads: list[str] = []
+    for event in events[lead_boundary + 1:target_index]:
+        if event["kind"] != "assistant":
+            continue
+        text = event["text"]
+        if text and (not leads or leads[-1] != text):
+            leads.append(text)
+    return {
+        "user_task": _clip(user_task, max_chars),
+        "agent_lead": _clip("\n".join(leads), max_chars),
+    }
+
+
+def read_agent_intent(agent: str, transcript_path: str, max_chars: int = 500, *,
+                      tool_use_id: str = "", tool_name: str = "", command: str = "",
+                      turn_id: str = "", timeout: float = DEFAULT_TIMEOUT_SECONDS,
+                      claude_root: Path | None = None,
+                      codex_root: Path | None = None) -> dict[str, str] | None:
+    """返回 ``{"user_task": …, "agent_lead": …}``；任何失败返回 ``None``。"""
+    if not transcript_path or max_chars < 1:
+        return None
+    if agent == AGENT_CLAUDE_CODE:
+        root = claude_root or DEFAULT_ROOT / ".claude"
+    elif agent == AGENT_CODEX:
+        root = codex_root or DEFAULT_ROOT / ".codex"
+    else:
+        return None
+    path = _validated_path(transcript_path, root)
+    if path is None:
+        return None
+    result: queue.Queue[dict[str, str] | None] = queue.Queue(maxsize=1)
+
+    def worker() -> None:
+        try:
+            if agent == AGENT_CLAUDE_CODE:
+                value = _read_claude(path, max_chars,
+                                     tool_use_id=tool_use_id, command=command)
+            else:
+                value = _read_codex(path, max_chars, tool_use_id=tool_use_id,
+                                    tool_name=tool_name, command=command, turn_id=turn_id)
+            result.put(value)
+        except Exception as exc:  # noqa: BLE001  读取失败绝不能影响审批
+            LOG.debug("read_agent_intent failed (%s)", type(exc).__name__)
+            result.put(None)
+
+    thread = threading.Thread(target=worker, name="agent-intent-read", daemon=True)
+    thread.start()
+    thread.join(max(0.0, float(timeout)))
+    if thread.is_alive():
+        LOG.debug("read_agent_intent timeout")
+        return None
+    try:
+        return result.get_nowait()
+    except queue.Empty:
+        return None

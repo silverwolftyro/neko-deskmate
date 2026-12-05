@@ -117,7 +117,7 @@ def test_read_cc_intent_does_not_cache(tmp_path) -> None:
     assert read_cc_intent(str(path))["user_task"] == "第二次"
 
 
-def test_build_request_keeps_transcript_path_only_for_claude_code() -> None:
+def test_build_request_keeps_transcript_path_for_claude_code_and_codex() -> None:
     from plugin.plugins.agent_deskmate.approval import build_request
 
     payload = {
@@ -127,7 +127,10 @@ def test_build_request_keeps_transcript_path_only_for_claude_code() -> None:
     }
     assert build_request(payload).transcript_path == r"C:\demo\transcript.jsonl"
     payload["deskmate_agent"] = "codex"
-    assert build_request(payload).transcript_path == ""
+    payload["turn_id"] = "turn-1"
+    request = build_request(payload)
+    assert request.transcript_path == payload["transcript_path"]
+    assert request.turn_id == "turn-1"
 
 
 def test_switch_off_never_reads_transcript(tmp_path, monkeypatch) -> None:
@@ -140,7 +143,7 @@ def test_switch_off_never_reads_transcript(tmp_path, monkeypatch) -> None:
         called = True
         raise AssertionError("switch off must not read")
 
-    monkeypatch.setattr(module, "read_cc_intent", forbidden)
+    monkeypatch.setattr(module, "read_agent_intent", forbidden)
     pending = PendingApproval(ApprovalRequest(
         request_id="r1", session_id="s1", tool_name="Bash",
         tool_summary="Bash: git clean -fdx --dry-run",
@@ -191,15 +194,17 @@ def test_switch_on_reads_once_and_passes_intent_to_model(tmp_path, monkeypatch) 
                             {"type": "tool_use", "id": "t1", "name": "Bash",
                              "input": {"command": "git clean -fdx --dry-run"}}]),
     ])
-    real_read = module.read_cc_intent
+    real_read = module.read_agent_intent
     calls = 0
 
-    def counted(path_arg, *args, **kwargs):
+    def counted(agent, path_arg, *args, **kwargs):
         nonlocal calls
         calls += 1
-        return real_read(path_arg, *args, **kwargs)
+        assert agent == "claude-code"
+        kwargs["claude_root"] = tmp_path
+        return real_read(agent, path_arg, *args, **kwargs)
 
-    monkeypatch.setattr(module, "read_cc_intent", counted)
+    monkeypatch.setattr(module, "read_agent_intent", counted)
     pending = PendingApproval(ApprovalRequest(
         request_id="r1", session_id="s1", tool_name="Bash",
         tool_summary="Bash: git clean -fdx --dry-run",
@@ -347,7 +352,7 @@ def test_explain_context_input_model_is_strict_boolean() -> None:
         ExplainContextUpdate(enabled="false")
 
 
-def test_explanation_cache_is_keyed_by_context_mode(tmp_path, monkeypatch) -> None:
+def test_explanation_review_is_not_cached_and_context_switch_is_live(tmp_path, monkeypatch) -> None:
     import plugin.plugins.agent_deskmate as module
 
     pending = PendingApproval(ApprovalRequest(
@@ -391,17 +396,26 @@ def test_explanation_cache_is_keyed_by_context_mode(tmp_path, monkeypatch) -> No
 
     reads = 0
 
-    def read_intent(_path, **_kwargs):
+    def read_intent(_agent, _path, **_kwargs):
         nonlocal reads
         reads += 1
         return {"user_task": "检查当前命令输出", "agent_lead": "先运行 echo"}
 
-    monkeypatch.setattr(module, "read_cc_intent", read_intent)
+    monkeypatch.setattr(module, "read_agent_intent", read_intent)
     host._last_config["approval"]["explain_include_context"] = True
     second = asyncio.run(host._explanation_review(pending))
     assert reads == 1
     assert second["context_used"] == "yes"
     assert second["task_evidence"] == "检查当前命令输出"
+    third = asyncio.run(host._explanation_review(pending))
+    assert reads == 2
+    assert third["task_evidence"] == "检查当前命令输出"
+    assert not hasattr(pending, "explain_review")
+    assert not hasattr(pending, "explain_review_key")
+    host._last_config["approval"]["explain_include_context"] = False
+    fourth = asyncio.run(host._explanation_review(pending))
+    assert fourth["context_used"] == "no"
+    assert fourth["task_evidence"] == ""
 
 
 def test_read_cc_intent_uses_current_tool_use_id_not_completed_call(tmp_path) -> None:

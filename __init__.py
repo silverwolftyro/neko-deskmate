@@ -73,6 +73,7 @@ from .adapters.sessions import (
     glance_gateway_sessions,
     glance_transcript_sessions,
 )
+from .agent_intent import read_agent_intent
 from .agentquery import TOOL_DESCRIPTION, TOOL_NAME, TOOL_PARAMETERS, TOOL_TIMEOUT, empty_answer, summarize
 from .approval import (
     ADVICE_STATE_FALLBACK,
@@ -116,11 +117,9 @@ from .broadcast import (
     _light_key,
     broadcast_notice,
     describe_actor,
-    redact,
     render_text,
     speak,
 )
-from .cc_intent import read_cc_intent
 from .codex_hooksetup import (
     CC_RELAY_SCRIPT_NAME,
     CODEX_RELAY_SCRIPT_NAME,
@@ -728,7 +727,7 @@ def _verbosity_of(config: dict[str, Any]) -> str:
 
 
 def _explain_context_enabled(config: dict[str, Any]) -> bool:
-    """复核是否附带 Claude Code 对话上下文。默认关，关闭时完全不读文件。"""
+    """复核是否附带 Claude Code / Codex 对话上下文。默认关，关闭时完全不读文件。"""
     return _to_bool(_approval_section(config).get("explain_include_context"), False)
 
 
@@ -2654,17 +2653,13 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 "reason": "", "basis": ""}
 
     async def _explanation_review(self, pending: Any) -> dict[str, str]:
-        """「这是什么」的按需模型复核；只解释，绝不参与审批回填。"""
+        """「这是什么」的按需模型复核；只解释，绝不参与审批回填。
+
+        上下文只作为本次模型输入，不缓存、不写盘、不进入说明卡。开关开启但
+        当前调用无法定位时，不拿模型套话充数，直接保留本地事实。
+        """
         context_enabled = _explain_context_enabled(
             getattr(self, "_last_config", {}) or {})
-        cache_key = (
-            "context" if context_enabled else "no-context",
-            pending.request.transcript_path if context_enabled else "",
-        )
-        cached = getattr(pending, "explain_review", None)
-        if (cached is not None
-                and getattr(pending, "explain_review_key", None) == cache_key):
-            return cached
         intent = None
         advisor = self._advisor
         if advisor is None or not advisor.enabled:
@@ -2679,69 +2674,66 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 result = {"state": STATE_NO_KEY,
                           "note": "未配 key，无法做语义复核；仍可查看规则事实。"}
             else:
-                intent = None
-                if (pending.request.agent == AGENT_CLAUDE_CODE
-                        and context_enabled):
+                if context_enabled:
                     intent = await asyncio.to_thread(
-                        read_cc_intent, pending.request.transcript_path,
+                        read_agent_intent,
+                        pending.request.agent,
+                        pending.request.transcript_path,
                         tool_use_id=pending.request.tool_use_id,
-                        command=_command_of(pending.request))
-                loop = asyncio.get_running_loop()
-                try:
-                    if self._advice_pool is not None:
-                        review = await loop.run_in_executor(
-                            self._advice_pool,
-                            lambda: advisor.explain(
-                                tool_name=pending.request.tool_name,
-                                command=_command_of(pending.request),
-                                cwd=pending.request.working_directory or "",
-                                severity=pending.severity,
-                                rule=pending.rule,
-                                action_class=pending.action_class,
-                                facts=local_facts_for(pending),
-                                uncertainty_reasons=pending.uncertainty_reasons,
-                                dry_run=bool(getattr(pending.analysis, "dry_run", False)),
-                                intent=intent,
-                            ),
-                        )
-                    else:
-                        review = await asyncio.to_thread(advisor.explain,
-                            tool_name=pending.request.tool_name,
-                            command=_command_of(pending.request),
-                            cwd=pending.request.working_directory or "",
-                            severity=pending.severity,
-                            rule=pending.rule,
-                            action_class=pending.action_class,
-                            facts=local_facts_for(pending),
-                            uncertainty_reasons=pending.uncertainty_reasons,
-                            dry_run=bool(getattr(pending.analysis, "dry_run", False)),
-                            intent=intent,
-                        )
-                    result = review.as_dict()
-                    if (intent and result.get("task_evidence")
-                            and not _task_evidence_supported(result["task_evidence"], intent)):
-                        result["task_evidence"] = ""
-                    if review.state != STATE_OK:
-                        result["note"] = (
-                            "模型复核失败，只展示规则层能讲准的事实。"
-                        )
-                    elif review.detail:
-                        result["note"] = (
-                            "模型返回格式不完整，已展示可读部分；请勿当作决定依据。"
-                        )
-                except Exception as exc:  # noqa: BLE001  解释失败不能炸掉审批入口
-                    self.logger.warning("解释复核异常（{}）：{}",
-                                        type(exc).__name__, exc)
-                    result = {"state": STATE_ERROR,
-                              "note": "模型复核失败，只展示规则层事实。"}
+                        tool_name=pending.request.tool_name,
+                        command=_command_of(pending.request),
+                        turn_id=getattr(pending.request, "turn_id", ""),
+                    )
+                    if intent is None:
+                        result = {
+                            "state": "no_context",
+                            "note": "复核上下文已开启，但当前调用无法定位任务；只展示本地事实。",
+                        }
+                if not context_enabled or intent is not None:
+                    loop = asyncio.get_running_loop()
+                    explain_kwargs = dict(
+                        tool_name=pending.request.tool_name,
+                        command=_command_of(pending.request),
+                        cwd=pending.request.working_directory or "",
+                        severity=pending.severity,
+                        rule=pending.rule,
+                        action_class=pending.action_class,
+                        facts=local_facts_for(pending),
+                        uncertainty_reasons=pending.uncertainty_reasons,
+                        dry_run=bool(getattr(pending.analysis, "dry_run", False)),
+                        intent=intent,
+                    )
+                    try:
+                        if self._advice_pool is not None:
+                            review = await loop.run_in_executor(
+                                self._advice_pool,
+                                lambda: advisor.explain(**explain_kwargs),
+                            )
+                        else:
+                            review = await asyncio.to_thread(
+                                advisor.explain, **explain_kwargs)
+                        result = review.as_dict()
+                        if not intent:
+                            for key in ("task_evidence", "necessity", "alignment"):
+                                result[key] = ""
+                        if (intent and result.get("task_evidence")
+                                and not _task_evidence_supported(
+                                    result["task_evidence"], intent)):
+                            result["task_evidence"] = ""
+                            result["evidence_rejected"] = "yes"
+                        if review.state != STATE_OK:
+                            result["note"] = (
+                                "模型复核失败，只展示规则层能讲准的事实。"
+                            )
+                        elif review.detail:
+                            result["note"] = (
+                                "模型返回格式不完整，已展示可读部分；请勿当作决定依据。"
+                            )
+                    except Exception as exc:  # noqa: BLE001  解释失败不能炸掉审批入口
+                        self.logger.warning("解释复核异常（{}）", type(exc).__name__)
+                        result = {"state": STATE_ERROR,
+                                  "note": "模型复核失败，只展示规则层事实。"}
         result["context_used"] = "yes" if intent else "no"
-        if intent:
-            result["context_user_task"] = redact(
-                " ".join(str(intent.get("user_task") or "").split())[:180])
-            result["context_agent_lead"] = redact(
-                " ".join(str(intent.get("agent_lead") or "").split())[:180])
-        pending.explain_review = result
-        pending.explain_review_key = cache_key
         self.logger.info("解释复核请求 {}：state={} model={} context={}",
                          pending.request.request_id, result.get("state", ""),
                          result.get("model", ""), result["context_used"])
@@ -3052,7 +3044,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         description=tr(
             "entry.approval_decide.description",
             default="审批卡片的按钮落点：把用户点的「允许 / 拒绝」回填给正在等待的 "
-                    "Claude Code。正常不会手动调用它。",
+                    "Agent。正常不会手动调用它。",
         ),
     )
     async def approval_decide(self, request_id: str, decision: str, _ctx: dict,
@@ -3098,9 +3090,9 @@ class AgentDeskmatePlugin(NekoPluginBase):
             "entry.approval_explain.description",
             default="在审批卡旁边追加一张说明卡：讲清这次请求是什么、后果与影响"
                     "范围、会话与工作目录、超时后会怎样。已配 key 并授权时，点按会"
-                    "做一次语义复核，说明必要性、可能来源与保留价值，但不代你决定。"
-                    "审批记录未保存初始 prompt，是否会偏离原任务会明确写成无法核对。"
-                    "原审批卡不会被替换，三个按钮始终可点。",
+                    "做一次语义复核，给出具体结论、任务依据、必要性、建议、理由与"
+                    "替代做法，但不代你决定。Claude Code 与 Codex 均支持默认关闭的"
+                    "任务上下文；无上下文时隐藏任务相关字段。原审批卡不会被替换，三个按钮始终可点。",
         ),
     )
     async def approval_explain(self, request_id: str, _ctx: dict):
@@ -3169,13 +3161,14 @@ class AgentDeskmatePlugin(NekoPluginBase):
             review: dict[str, str] = {}
         else:
             review = await self._explanation_review(pending)
+        explanation["review_state"] = review.get("state", "")
+        explanation["review_detail"] = review.get("detail", "")
         explanation["review_summary"] = review.get("summary", "")
         explanation["context_used"] = review.get("context_used", "no")
         explanation["review_task_evidence"] = review.get("task_evidence", "")
         explanation["review_necessity"] = review.get("necessity", "")
         explanation["review_alternative"] = review.get("alternative", "")
-        explanation["context_user_task"] = review.get("context_user_task", "")
-        explanation["context_agent_lead"] = review.get("context_agent_lead", "")
+        explanation["review_evidence_rejected"] = review.get("evidence_rejected", "")
         if review.get("context_used") == "yes":
             alignment = review.get("alignment")
             if alignment:
@@ -3623,9 +3616,9 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 default="保存复核上下文设置"),
         description=tr(
             "entry.settings_set_explain_context.description",
-            default="仅 Claude Code：开启后，复核时会把你最近一条真实消息和 agent "
-                    "调用前的一段说明（各至多 500 字）发给复核模型，不保存。"
-                    "关闭时插件完全不读转录文件。",
+            default="支持 Claude Code 与 Codex：开启后只读 hook 指定转录尾部并定位"
+                    "当前调用，把你最近一条真实消息和 agent 调用前说明（各至多 500 字）"
+                    "发给复核模型；不保存、不缓存、不写盘。关闭时完全不读转录文件。",
         ),
         params=ExplainContextUpdate,
     )
@@ -3657,7 +3650,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 else "entry.settings_set_explain_context.saved_off",
                 default="已保存。下一次点「这是什么」生效；开启时会发送最近消息与"
                         "agent 调用前说明，不保存。" if want else
-                        "已保存。插件完全不读 Claude Code 转录文件。",
+                        "已保存。插件完全不读 Claude Code / Codex 转录文件。",
             ),
         })
 

@@ -193,14 +193,15 @@ def test_model_and_rule_conflict_are_both_visible() -> None:
         analysis=analyze_command(command),
     )
     explanation.update({
+        "context_used": "yes",
         "review_necessity": "用户要求清理构建目录。",
         "review_model_recommendation": "allow",
         "review_recommendation": "unsure",
         "review_rule_reason": "本地规则判为高风险，未采纳模型的允许建议。",
     })
     markup = build_explain_html(explanation)
-    assert "模型意见" in markup
-    assert "可继续" in markup
+    assert "模型建议" in markup
+    assert "建议允许" in markup
     assert "本地规则" in markup
     assert "未采纳" in markup
     assert "无法判断" not in markup
@@ -248,7 +249,7 @@ def test_incomplete_model_warning_is_not_hidden() -> None:
     assert "请勿当作决定依据" in markup
 
 
-def test_context_snippets_are_visible_when_model_omits_evidence() -> None:
+def test_raw_context_snippets_are_never_rendered_when_evidence_is_rejected() -> None:
     explanation = explain_request(
         tool_name="Bash",
         tool_summary="Bash: rm -rf build/",
@@ -260,19 +261,20 @@ def test_context_snippets_are_visible_when_model_omits_evidence() -> None:
     )
     explanation.update({
         "context_used": "yes",
-        "context_user_task": "清理构建产物",
-        "context_agent_lead": "我先删除 build 目录",
+        "review_evidence_rejected": "yes",
         "review_model_recommendation": "deny",
         "review_recommendation": "deny",
         "review_reason": "该目录不属于当前任务",
+        "review_rule_reason": "本地规则为高风险，未采纳模型的允许建议。",
         "rule_conclusion": "建议拒绝",
     })
     markup = build_explain_html(explanation)
-    assert "上下文摘录" in markup
-    assert "清理构建产物" in markup
-    assert "我先删除 build 目录" in markup
-    assert "模型复核" not in markup
-    assert "本地规则：建议拒绝" in markup
+    assert "上下文摘录" not in markup
+    assert "清理构建产物" not in markup
+    assert "我先删除 build 目录" not in markup
+    assert "引用未通过逐字核对" in markup
+    assert "模型理由" in markup
+    assert "未采纳模型的允许建议" in markup
 
 
 def test_target_missing_card_does_not_repeat_the_action() -> None:
@@ -630,10 +632,8 @@ def test_dry_run_explain_card_is_one_sourced_verdict_without_duplicate_rows() ->
         "ask": "要继续查看这份预览吗？",
         "dry_run": "yes",
         "context_used": "yes",
-        "context_user_task": "检查未跟踪文件并先做只读预览",
-        "context_agent_lead": "本轮只做 dry-run 预览",
         "review_necessity": "必需：-n 为只读预览，正是用户要求的先做只读预览步骤。",
-        "prompt_alignment": "一致",
+        "prompt_alignment": "一致：用户要求先做只读预览",
         "review_model_recommendation": "allow",
     }
     markup = build_explain_html(explanation)

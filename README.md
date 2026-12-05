@@ -4,6 +4,8 @@
 
 当前直接支持 Claude Code 与 Codex 的审批 hook；其他 Agent 是否可见，取决于本机网关或配置。
 
+「这是什么」的任务上下文支持 Claude Code 与 Codex，默认关闭；开启后只读 hook 指定转录的尾部，不保存、不缓存、不写盘。`AskUserQuestion` 属于 Agent 自己的交互工具，同桌猫不会为它创建审批卡，也不会代替你回答。
+
 ## 安装
 
 1. 打开 N.E.K.O 的「插件中心 / 用户插件」。

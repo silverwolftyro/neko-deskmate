@@ -1006,7 +1006,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       {hasAction("settings_set_explain_context") ? (
         <Card
           title={t("panel.settings.explain_context", {
-            defaultValue: "复核时附带对话上下文",
+            defaultValue: "复核时附带任务上下文",
           })}
         >
           <Stack gap="sm">
@@ -1026,7 +1026,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
                 onClick={() => onSetExplainContext(true)}
               >
                 {t("panel.settings.explain_context.on", {
-                  defaultValue: "开启，附带上下文",
+                  defaultValue: "开启，附带任务上下文",
                 })}
               </Button>
             </Inline>
@@ -1035,7 +1035,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
               label={
                 state.explain_include_context
                   ? t("panel.settings.explain_context.on", {
-                      defaultValue: "开启，附带上下文",
+                      defaultValue: "开启，附带任务上下文",
                     })
                   : t("panel.settings.explain_context.off", {
                       defaultValue: "关闭，不读转录",
@@ -1045,7 +1045,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
             <Text>
               {t("panel.settings.explain_context_help", {
                 defaultValue:
-                  "仅 Claude Code。开启后，复核时会把你最近一条真实消息和 agent 调用前的一段说明（各至多 500 字）发给复核模型，不保存。关闭时插件完全不读转录文件。",
+                  "支持 Claude Code 与 Codex。开启后只读 hook 指定转录的尾部并定位当前调用，把你的最近真实消息和 agent 调用前说明（各至多 500 字）发给复核模型；不保存、不缓存、不写盘。关闭时完全不读转录文件。",
               })}
             </Text>
           </Stack>

@@ -167,9 +167,9 @@ auto_decide_max_severity = "notice"
 # standard（加上范围与规则判据，默认）| detailed（再叠加模型给的理由与依据）。
 explain_verbosity = "standard"
 
-# 仅 Claude Code：复核时附带对话上下文。开启后会把 hook 提供的 transcript_path
-# 尾部最近一条真实用户消息与 agent 调用前说明（各至多 500 字）发给复核模型；
-# 不保存、不缓存、不写盘。关闭时完全不读转录文件。
+# Claude Code / Codex：复核时附带任务上下文。开启后只读 hook 提供的
+# transcript_path 尾部 256 KiB，定位当前调用，并把最近真实用户消息与调用前
+# 说明（各至多 500 字）发给复核模型；不保存、不缓存、不写盘。关闭时完全不读。
 explain_include_context = false
 
 # 播报方式：false（默认）= ai_behavior="blind"，只出文字，角色不开口；
