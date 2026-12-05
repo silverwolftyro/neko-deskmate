@@ -1508,7 +1508,7 @@ def _under(path: str, root: str) -> bool:
         return False
     # ``ntpath.join`` 而不是 ``os.path.join``：理由同 ``_norm``——
     # 判据不许随进程在哪个系统上跑而变（2026-11-28 D 条）。
-    candidate = path if _is_absolute(path) else ntpath.join(str(root), str(path))
+    candidate = path if _is_absolute(path) else ntpath.join(normal_root, str(path))
     normal_path = _norm(candidate)
     return normal_path == normal_root or normal_path.startswith(normal_root + "\\")
 
