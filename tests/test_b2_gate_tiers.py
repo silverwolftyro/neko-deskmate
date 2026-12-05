@@ -192,6 +192,25 @@ def test_navigation_commands_do_not_contribute_targets() -> None:
     assert delete_targets("cd D:/w && rm -rf x") == ("x",)
 
 
+def test_known_limit_cd_relative_target_uses_original_cwd() -> None:
+    """A2357 已知限制：`cd` 后续相对目标仍按原会话 cwd 判定。
+
+    这里锁定的是当前实现，而不是 shell 的完整执行语义；完整命令仍会展示。
+    涉及 `cd` 后删除相对路径时，产品口径要求人工确认或关闭模型审查档。
+    """
+    command = "cd /opt/x && rm -rf build"
+    assert delete_targets(command) == ("build",)
+    assert assess_tier("Bash", {"command": command}, WD) == TIER_RECOVERABLE
+
+
+@pytest.mark.parametrize("target", ["~root/build", "~other/build"])
+def test_known_limit_tilde_user_is_workspace_relative(target: str) -> None:
+    """A2357 已知限制：`~user/path` 不展开，按工作区内相对路径处理。"""
+    command = f"rm -rf {target}"
+    assert delete_targets(command) == (target,)
+    assert assess_tier("Bash", {"command": command}, WD) == TIER_RECOVERABLE
+
+
 # ── 红字计数：按目标档位，极高危永不递减 ─────────────────────────────────
 
 def test_warning_keys_are_one_per_tier() -> None:
