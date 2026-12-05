@@ -1024,7 +1024,7 @@ def test_expired_entry_is_pruned_after_retention(port: int) -> None:
     try:
         _post_status(port, PAYLOAD)
         assert len(gateway.snapshot()) == 1      # 保留期内还在
-        time.sleep(1.1)
+        time.sleep(1.6)                         # WSL/CI 定时器留出余量
         assert gateway.snapshot() == []          # 过了保留期才清
     finally:
         gateway.stop()

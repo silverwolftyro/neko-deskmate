@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 from plugin.plugins.agent_deskmate.events import (
@@ -554,14 +555,15 @@ def test_attribute_mcp_delegation() -> None:
     assert event.requester_evidence == EVIDENCE_MCP_DELEGATION
 
 
-def test_attribute_user_declared_root() -> None:
-    event = attribute(_event(working_directory=r"D:\demo\N.E.K.O\sub"),
-                      mine_roots=[r"D:\demo"])
+def test_attribute_user_declared_root(tmp_path) -> None:
+    event = attribute(_event(working_directory=str(tmp_path / "N.E.K.O" / "sub")),
+                      mine_roots=[str(tmp_path)])
     assert event.requester == "user"
     assert event.requester_evidence == EVIDENCE_USER_DECLARED
     assert event.attribution == ATTRIBUTION_KNOWN
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows path case-insensitivity")
 def test_attribute_user_declared_is_case_insensitive_on_windows() -> None:
     r"""Windows 路径大小写不敏感；用 normcase 比，否则 D:\Demo 匹配不上。"""
     event = attribute(_event(working_directory=r"d:\demo\x"),

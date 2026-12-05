@@ -306,23 +306,25 @@ def test_rule_hit_defaults_to_unknown_attribution() -> None:
     assert hit.delegated_to is None
 
 
-def test_delete_carries_attribution_from_source() -> None:
-    source = attribute(_source(), mine_roots=[r"D:\demo"])
+def test_delete_carries_attribution_from_source(tmp_path) -> None:
+    working_directory = str(tmp_path / "N.E.K.O")
+    source = attribute(_source(working_directory=working_directory), mine_roots=[str(tmp_path)])
     hit = evaluate_delete("rm -rf build/", agent=source.agent, session=source.session,
                           ts=source.ts, source=source)
     assert hit.requester == "user"
     assert hit.requester_evidence == EVIDENCE_USER_DECLARED
     assert hit.attribution == ATTRIBUTION_KNOWN
     assert hit.executor == "claude-code"
-    assert hit.working_directory == r"D:\demo\N.E.K.O"
+    assert hit.working_directory == working_directory
     assert hit.chain_id == source.session      # 今天恒等于 session
     assert hit.delegated_to is None
 
 
-def test_failure_carries_attribution_from_source() -> None:
+def test_failure_carries_attribution_from_source(tmp_path) -> None:
     source = attribute(_source(event="error", tool=None, command=None,
+                               working_directory=str(tmp_path / "N.E.K.O"),
                                source_type="proxy_request_logs", status_code=503),
-                       mine_roots=[r"D:\demo"])
+                       mine_roots=[str(tmp_path)])
     hit = evaluate_failure(status_code=503, error_message="overloaded",
                            agent=source.agent, session=source.session,
                            ts=source.ts, source=source)

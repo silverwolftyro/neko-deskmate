@@ -61,8 +61,10 @@ def test_both_command_fields_are_written() -> None:
     handler = config["hooks"][CODEX_HOOK_EVENT][0]["hooks"][0]
     assert handler["command"].strip(), "command 是必填字段，留空等于整份配置被丢弃"
     assert handler["commandWindows"].strip()
-    # Windows 那条必须是 Windows 形状（反斜杠 + python，不是 python3 + 正斜杠）
-    assert "\\" in handler["commandWindows"]
+    # Windows 那条必须是 Windows 形状（反斜杠 + python，不是 python3 + 正斜杠）。
+    # POSIX 上 Path 仍生成合法命令，只是分隔符保持正斜杠。
+    if os.name == "nt":
+        assert "\\" in handler["commandWindows"]
     assert handler["commandWindows"].startswith("python ")
     assert handler["command"].startswith("python3 ")
     assert " -c " in handler["commandWindows"]

@@ -17,6 +17,7 @@ DSH 的 agent → 起 pwsh → 起 ``claude -p`` → 它调 Bash。用户看到�
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -256,6 +257,7 @@ def test_the_real_walk_returns_a_list() -> None:
         assert isinstance(entry["path"], str)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows process table API")
 def test_the_walk_reports_the_real_parent_first() -> None:
     """第一条必须是我们真正的父进程，不能把自己算进去。
 

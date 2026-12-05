@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
 from pathlib import Path
@@ -645,6 +646,7 @@ def test_a_db_path_with_hash_and_percent_is_read_only(
         event.tool_use_id for event in events if event.event == EVENT_TOOL_USE}
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows UNC path semantics")
 def test_unc_path_uses_empty_sqlite_authority() -> None:
     uri = _sqlite_uri(Path(r"\\server\share\db.sqlite"), "mode=ro")
     assert uri.startswith("file:////server/share/db.sqlite?")
