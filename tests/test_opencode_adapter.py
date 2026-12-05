@@ -263,16 +263,15 @@ def _assistant(content: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
 
 def _feed(tmp_path: Path, rows: list[tuple[str, dict[str, Any]]],
           **kwargs: Any) -> OpenCodeAdapter:
-    """建库 → **先建适配器**（水位取"现在"）→ 再追加消息。
+    """建库并写入消息，再从 0 水位读完整批次。
 
-    顺序要紧：适配器建在消息之后，水位就从那些消息的末尾起跑，
-    poll 出来是空的——那是"启动跳历史"那条路，不是这批要测的。
+    启动跳历史由专门用例覆盖；这里要测的是解析管线，不让适配器构造时的
+    快照可见性影响三角色断言。
     """
-    # 普通轮询用例不用 WAL；只有 live-WAL 专项才需要它。
-    # CI 的 WAL checkpoint 时序不应影响三角色断言。
     db, _ = _make_db(tmp_path, wal=False, **kwargs)
-    adapter = OpenCodeAdapter(db)
     _add_messages(db, rows)
+    adapter = OpenCodeAdapter(db)
+    adapter._watermark = 0  # noqa: SLF001 - 测试显式重放刚写入的批次
     return adapter
 
 
