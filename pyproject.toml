@@ -9,6 +9,7 @@ dependencies = []
 # 症状是"装好的插件少个文件"，极难查。所以 tests/test_packaging.py 盯着
 # 一条不变式：源码树里每一个该发布的文件都必须命中这里至少一条。
 [tool.neko.build]
+exclude_dirs = ["assets"]
 include = [
   "*.py",
   "*.json",
@@ -16,7 +17,6 @@ include = [
   "*.md",
   ".gitignore",
   "i18n/*",
-  "assets/*",
   "adapters/*",
   "tests/*",
   # 设置面板（2026-11-25，插件第一个 UI 面）。漏了它面板会静默变成

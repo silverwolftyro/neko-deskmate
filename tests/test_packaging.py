@@ -27,7 +27,10 @@ PLUGIN_DIR = Path(__file__).resolve().parents[1]
 # 这里抄一份是为了让"该发布"的判据可读；真正生效的是 CLI 里那份。
 _EXCLUDED_DIRS = {"__pycache__", ".github", ".vscode", ".idea", ".pytest_cache",
                   ".mypy_cache", ".ruff_cache", ".venv", ".git", ".agents",
-                  ".claude", "dist", "build"}
+                  ".claude", "dist", "build",
+                  # Market metadata lives in GitHub, not in the runtime package.
+                  # The Market rejects binary assets such as icons.
+                  "assets"}
 # packager 自己排除的文件，加上**本机工具产物**：``uv run`` 会在插件目录留一个
 # ``uv.lock``，而它不在 include 白名单里 → "没有文件会被静默丢掉"这条不变式
 # 当场假失败（B6 实测踩过两次）。这些文件不是源码，该发布的判据不该管它们。
