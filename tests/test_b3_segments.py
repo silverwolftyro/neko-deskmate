@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import pytest
-
 from plugin.plugins.agent_deskmate.approval import build_card_html, explain_request
 from plugin.plugins.agent_deskmate.commands import (
     MAX_CARD_ACTIONS,

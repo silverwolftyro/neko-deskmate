@@ -7,7 +7,6 @@ import subprocess
 from pathlib import Path
 
 import pytest
-
 from plugin.plugins.agent_deskmate.approval import (
     AUTH_SCOPE_REVIEW,
     ApprovalGateway,

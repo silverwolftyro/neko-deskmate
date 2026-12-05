@@ -16,9 +16,8 @@ import json
 import sqlite3
 from pathlib import Path
 
-import pytest
-
 import plugin.plugins.agent_deskmate as module
+import pytest
 from plugin.plugins.agent_deskmate import _mine_roots, _to_bool, _watch_section, diagnose
 from plugin.plugins.agent_deskmate.adapters.claude_code import ClaudeCodeAdapter
 from plugin.plugins.agent_deskmate.adapters.gateway import GatewayAdapter

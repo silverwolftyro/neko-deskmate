@@ -18,7 +18,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-
 from plugin.plugins.agent_deskmate.adapters.discovery import (
     ABSENT,
     BLIND,

@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
 from plugin.plugins.agent_deskmate import hook_relay
 from plugin.plugins.agent_deskmate.approval import (
     UPSTREAM_FIELD,

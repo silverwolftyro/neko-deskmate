@@ -20,9 +20,8 @@ import sqlite3
 import time
 from pathlib import Path
 
-import pytest
-
 import plugin.plugins.agent_deskmate as module
+import pytest
 from plugin.plugins.agent_deskmate import (
     SOURCE_ERROR_LOG_EVERY,
     AgentDeskmatePlugin,

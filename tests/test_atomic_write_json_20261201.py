@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 
 import pytest
-
 from plugin.plugins.agent_deskmate.hooksetup import (
     AtomicWriteConflict,
     atomic_write_json,

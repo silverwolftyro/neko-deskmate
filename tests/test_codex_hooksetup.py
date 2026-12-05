@@ -23,7 +23,6 @@ import subprocess
 from pathlib import Path
 
 import pytest
-
 from plugin.plugins.agent_deskmate import codex_hooksetup
 from plugin.plugins.agent_deskmate.codex_hooksetup import (
     CC_RELAY_SCRIPT_NAME,

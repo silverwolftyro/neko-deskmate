@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import pytest
-
 from plugin.plugins.agent_deskmate import _hits_for_event
 from plugin.plugins.agent_deskmate.commands import (
     INVALID_COMMAND,

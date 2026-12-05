@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 
 import pytest
-
 from plugin.plugins.agent_deskmate.approval import (
     ApprovalGateway,
     is_user_interaction_tool,

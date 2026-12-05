@@ -18,7 +18,6 @@ from __future__ import annotations
 import re
 
 import pytest
-
 from plugin.plugins.agent_deskmate.approval import (
     ADVICE_STATE_READY,
     MAX_CARD_AUX_LINES,

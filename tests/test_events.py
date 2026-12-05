@@ -9,8 +9,6 @@ from __future__ import annotations
 import json
 
 import pytest
-from pydantic import ValidationError
-
 from plugin.plugins.agent_deskmate.events import (
     AGENT_CLAUDE_CODE,
     ATTRIBUTION_KNOWN,
@@ -31,6 +29,7 @@ from plugin.plugins.agent_deskmate.events import (
     parse_transcript_line,
     to_iso_utc,
 )
+from pydantic import ValidationError
 
 SESSION = "sess-1"
 

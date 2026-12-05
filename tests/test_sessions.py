@@ -14,7 +14,6 @@ import sqlite3
 from pathlib import Path
 
 import pytest
-
 from plugin.plugins.agent_deskmate.adapters.sessions import (
     LIVE_WINDOW,
     AgentSessions,

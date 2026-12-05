@@ -16,6 +16,7 @@ include = [
   "*.md",
   ".gitignore",
   "i18n/*",
+  "assets/*",
   "adapters/*",
   "tests/*",
   # 设置面板（2026-11-25，插件第一个 UI 面）。漏了它面板会静默变成

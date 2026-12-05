@@ -28,9 +28,8 @@ from __future__ import annotations
 import asyncio
 import re
 
-import pytest
-
 import plugin.plugins.agent_deskmate as plugin_module
+import pytest
 from plugin.plugins.agent_deskmate import AgentDeskmatePlugin
 from plugin.plugins.agent_deskmate.approval import build_result_html as approval_result_html  # noqa: F401
 from plugin.plugins.agent_deskmate.viewcard import (

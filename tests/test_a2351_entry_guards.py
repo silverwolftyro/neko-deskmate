@@ -9,7 +9,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
 from plugin.plugins.agent_deskmate import AgentDeskmatePlugin
 from plugin.sdk.plugin import Err, Ok
 

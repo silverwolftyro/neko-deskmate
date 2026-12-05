@@ -32,7 +32,6 @@ import sqlite3
 from pathlib import Path
 
 import pytest
-
 from plugin.plugins.agent_deskmate.adapters.codex import CodexAdapter
 from plugin.plugins.agent_deskmate.adapters.codex_history import (
     HistoryReadError,

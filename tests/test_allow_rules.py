@@ -36,7 +36,6 @@ import threading
 from types import SimpleNamespace
 
 import pytest
-
 from plugin.plugins.agent_deskmate.allowrules import (
     SCOPE_ALWAYS,
     SCOPE_SESSION,

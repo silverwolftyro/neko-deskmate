@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import pytest
-
 from plugin.plugins.agent_deskmate.approval import classify_command
 from plugin.plugins.agent_deskmate.commands import analyze_command
 from plugin.plugins.agent_deskmate.rules import l2_readonly_allowed

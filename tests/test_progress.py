@@ -12,7 +12,6 @@ import ast
 from pathlib import Path
 
 import pytest
-
 from plugin.plugins.agent_deskmate.events import (
     EVENT_ERROR,
     EVENT_TOOL_RESULT,

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import pytest
-
 from plugin.plugins.agent_deskmate.approval import assess_risk
 from plugin.plugins.agent_deskmate.commands import (
     _join_quoted_newlines,

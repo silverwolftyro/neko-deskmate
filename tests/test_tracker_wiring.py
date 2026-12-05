@@ -21,9 +21,8 @@ import time
 from collections import deque
 from datetime import datetime, timezone
 
-import pytest
-
 import plugin.plugins.agent_deskmate as plugin_module
+import pytest
 from plugin.plugins.agent_deskmate import (
     MAX_BROADCAST_PER_TICK,
     MAX_PENDING_PUSHES,

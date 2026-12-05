@@ -37,7 +37,6 @@ r"""临时目录降档 + `%VAR%` 逃逸封堵（2026-11-26 第七条误报）。
 from __future__ import annotations
 
 import pytest
-
 from plugin.plugins.agent_deskmate.commands import (
     TIER_EXTREME,
     TIER_NORMAL,

@@ -39,7 +39,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
 from plugin.plugins.agent_deskmate.approval import (
     ADVICE_STATE_FALLBACK,
     ADVICE_STATE_READY,

@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import pytest
-
 from plugin.plugins.agent_deskmate.approval import (
     build_card_html,
     build_explain_html,

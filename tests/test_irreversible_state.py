@@ -37,7 +37,6 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-
 from plugin.plugins.agent_deskmate import _reviewable_broadcast
 from plugin.plugins.agent_deskmate.approval import (
     ACTION_CLASS_IRREVERSIBLE,

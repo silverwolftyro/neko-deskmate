@@ -33,7 +33,6 @@
 from __future__ import annotations
 
 import pytest
-
 from plugin.plugins.agent_deskmate.commands import (
     TIER_EXTREME,
     TIER_NORMAL,

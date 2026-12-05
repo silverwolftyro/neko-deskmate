@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import pytest
-
 from plugin.plugins.agent_deskmate.approval import (
     AUTH_SCOPE_REVIEW,
     auto_review_gate,

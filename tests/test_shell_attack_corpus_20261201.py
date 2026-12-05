@@ -5,7 +5,6 @@ import json
 from pathlib import Path
 
 import pytest
-
 from plugin.plugins.agent_deskmate.commands import (
     parse_uncertainty,
     translate,

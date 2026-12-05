@@ -7,7 +7,6 @@ from __future__ import annotations
 from collections import Counter
 
 import pytest
-
 from plugin.plugins.agent_deskmate.approval import classify_command, single_target_missing
 from plugin.plugins.agent_deskmate.command_cards import card_action_split_from_analysis
 from plugin.plugins.agent_deskmate.commands import analyze_command

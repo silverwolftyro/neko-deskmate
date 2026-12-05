@@ -27,7 +27,6 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-
 from plugin.plugins.agent_deskmate.commands import (
     _CODE_STRING_OWNERS,
     _command_position_tokens,

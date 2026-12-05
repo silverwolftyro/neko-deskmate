@@ -30,7 +30,6 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-
 from plugin.plugins.agent_deskmate.commands import (
     TIER_EXTREME,
     TIER_NORMAL,

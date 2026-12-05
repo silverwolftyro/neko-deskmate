@@ -27,10 +27,9 @@ import socket
 import urllib.request
 from pathlib import Path
 
-import pytest
-
 import plugin.plugins.agent_deskmate as module
 import plugin.plugins.agent_deskmate.approval as approval
+import pytest
 from plugin.plugins.agent_deskmate import AgentDeskmatePlugin
 from plugin.plugins.agent_deskmate.approval import (
     AUTH_SCOPE_REVIEW,

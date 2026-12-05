@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
 from plugin.plugins.agent_deskmate import model_advice
 from plugin.plugins.agent_deskmate.model_advice import (
     MAX_TOKENS,

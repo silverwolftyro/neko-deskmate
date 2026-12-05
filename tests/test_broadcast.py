@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import pytest
-
 from plugin.plugins.agent_deskmate.broadcast import (
     NOTICE_MERGE_SECONDS,
     RESPOND_COOLDOWN,

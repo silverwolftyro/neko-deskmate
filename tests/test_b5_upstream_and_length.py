@@ -18,7 +18,6 @@
 from __future__ import annotations
 
 import pytest
-
 from plugin.plugins.agent_deskmate import hook_relay
 from plugin.plugins.agent_deskmate.approval import (
     UPSTREAM_MAX,

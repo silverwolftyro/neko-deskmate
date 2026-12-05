@@ -20,9 +20,8 @@ import re
 import tomllib
 from pathlib import Path
 
-import pytest
-
 import plugin.plugins.agent_deskmate as module
+import pytest
 from plugin.plugins.agent_deskmate import AgentDeskmatePlugin
 from plugin.plugins.agent_deskmate.approval import (
     DEFAULT_MAX_SEVERITY,

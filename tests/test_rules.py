@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import pytest
-
 from plugin.plugins.agent_deskmate.events import (
     ATTRIBUTION_KNOWN,
     ATTRIBUTION_UNKNOWN,

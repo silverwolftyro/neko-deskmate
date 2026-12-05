@@ -5,7 +5,6 @@ import json
 from pathlib import Path
 
 import pytest
-
 from plugin.plugins.agent_deskmate.agent_intent import read_agent_intent
 
 

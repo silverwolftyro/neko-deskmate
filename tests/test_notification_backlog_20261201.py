@@ -5,9 +5,8 @@ import time
 from collections import deque
 from types import SimpleNamespace
 
-import pytest
-
 import plugin.plugins.agent_deskmate as module
+import pytest
 from plugin.plugins.agent_deskmate import AgentDeskmatePlugin, _NoticeJob, _PushJob
 
 

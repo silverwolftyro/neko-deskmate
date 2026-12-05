@@ -30,7 +30,6 @@ from collections import deque
 from types import SimpleNamespace
 
 import pytest
-
 from plugin.plugins.agent_deskmate import REVIEW_LOG_LIMIT
 from plugin.plugins.agent_deskmate.auto_review import (
     LEGAL_COMBINATIONS,

@@ -5,8 +5,6 @@ import asyncio
 import json
 
 import pytest
-from pydantic import ValidationError
-
 from plugin.plugins.agent_deskmate import (
     AgentDeskmatePlugin,
     _rule_conclusion,
@@ -15,6 +13,7 @@ from plugin.plugins.agent_deskmate import (
 from plugin.plugins.agent_deskmate.approval import ApprovalRequest, PendingApproval
 from plugin.plugins.agent_deskmate.cc_intent import read_cc_intent
 from plugin.plugins.agent_deskmate.model_advice import STATE_OK, ExplanationReview
+from pydantic import ValidationError
 
 
 @pytest.fixture(autouse=True)

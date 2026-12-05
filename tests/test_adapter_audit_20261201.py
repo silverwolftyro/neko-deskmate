@@ -6,7 +6,6 @@ import sqlite3
 from pathlib import Path
 
 import pytest
-
 from plugin.plugins.agent_deskmate.adapters import codex
 from plugin.plugins.agent_deskmate.adapters.claude_code import ClaudeCodeAdapter
 from plugin.plugins.agent_deskmate.adapters.discovery import CONDITIONAL, classify

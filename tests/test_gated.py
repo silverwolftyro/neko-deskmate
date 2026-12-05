@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 import pytest
-
 from plugin.plugins.agent_deskmate.gated import (
     GATED_DEGRADED_WINDOW_SECONDS,
     GATED_FAILURE_LIMIT,

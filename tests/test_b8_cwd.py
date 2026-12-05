@@ -24,7 +24,6 @@ import json
 from pathlib import Path
 
 import pytest
-
 from plugin.plugins.agent_deskmate.adapters.claude_code import (
     ClaudeCodeAdapter,
     CwdCache,

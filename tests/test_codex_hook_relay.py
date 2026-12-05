@@ -26,7 +26,6 @@ import threading
 import time
 
 import pytest
-
 from plugin.plugins.agent_deskmate import codex_hook_relay
 from plugin.plugins.agent_deskmate.adapters.codex import AGENT_CODEX
 from plugin.plugins.agent_deskmate.approval import (

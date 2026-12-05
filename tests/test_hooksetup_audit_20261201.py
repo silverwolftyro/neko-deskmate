@@ -5,7 +5,6 @@ import json
 from pathlib import Path
 
 import pytest
-
 from plugin.plugins.agent_deskmate import codex_hooksetup, hooksetup
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]

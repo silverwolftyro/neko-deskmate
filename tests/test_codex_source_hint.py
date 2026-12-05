@@ -29,9 +29,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
-
 import plugin.plugins.agent_deskmate as module
+import pytest
 from plugin.plugins.agent_deskmate import AgentDeskmatePlugin
 from plugin.plugins.agent_deskmate.codex_hooksetup import (
     CC_RELAY_SCRIPT_NAME,

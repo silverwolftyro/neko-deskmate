@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import pytest
-
 from plugin.plugins.agent_deskmate.commands import (
     BANNED_INTERNAL,
     BANNED_PHRASES,
@@ -22,11 +21,14 @@ from plugin.plugins.agent_deskmate.commands import (
     CONCLUSIONS,
     RECOVERY_WORDS,
     UNKNOWN_ACTION,
+    absolute_target,
     card_lines,
     conclusion_for,
+    discard_facts,
     fact_line,
     first_banned,
     is_delete_command,
+    is_single_action,
     scope_line,
     strip_heredocs,
     target_unparseable,
@@ -596,12 +598,6 @@ def test_the_real_incident_command_is_warn_not_critical():
 # 这两个原语是给规则表（allowrules）做键用的。它们回答两个问题：
 # "这条命令能整个儿授权吗" 与 "这个目标在哪个项目里"。
 # 答错的代价是「始终允许」悄悄放行别的东西，所以单独钉一遍。
-
-from plugin.plugins.agent_deskmate.commands import (  # noqa: E402
-    absolute_target,
-    discard_facts,
-    is_single_action,
-)
 
 
 @pytest.mark.parametrize("command", [

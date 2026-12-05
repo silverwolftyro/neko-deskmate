@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import pytest
-
 from plugin.plugins.agent_deskmate.approval import assess_risk, assess_tier
 from plugin.plugins.agent_deskmate.commands import (
     TIER_SCOPE_UNKNOWN,

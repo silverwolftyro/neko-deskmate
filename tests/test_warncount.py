@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
 from plugin.plugins.agent_deskmate.approval import (
     ACTION_CLASS_IRREVERSIBLE,
     ACTION_CLASS_RECOVERABLE,
