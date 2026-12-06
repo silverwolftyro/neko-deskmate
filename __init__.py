@@ -35,8 +35,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
 
-from pydantic import BaseModel, Field
-
 from plugin.sdk.plugin import (
     CardSubmissionError,
     Err,
@@ -51,6 +49,7 @@ from plugin.sdk.plugin import (
     tr,
     ui,
 )
+from pydantic import BaseModel, Field
 
 from . import hookhealth
 from .adapters import (

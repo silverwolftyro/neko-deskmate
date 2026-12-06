@@ -23,7 +23,6 @@ import zipfile
 from pathlib import Path
 
 import pytest
-
 from tools.host_meta_compat import _payload_hash, downgrade, main
 
 META_REL = "payload/plugins/agent_deskmate/plugin.meta.json"
