@@ -295,11 +295,12 @@ def test_the_readme_status_table_is_not_the_old_one() -> None:
     assert "未开始" not in text.replace("停滞未实现", "").replace("未实现", "")
 
 
-def test_stage_marker_matches_the_readme() -> None:
-    """``status`` 里的 stage 与 README 的阶梯标题对得上。"""
+def test_stage_marker_stays_internal_and_readme_uses_user_terms() -> None:
+    """内部阶段标记保持稳定；面向用户的 README 不暴露内部阶梯代号。"""
     assert module.STAGE == "M0-lite-6"
     text = (PLUGIN_DIR / "README.md").read_text(encoding="utf-8")
-    assert module.STAGE in text
+    assert module.STAGE not in text
+    assert "规则提醒、审批卡、审计与零 key 降级" in text
 
 
 # ── 9. 打包测试不再被工具产物骗 ──────────────────────────────────────────
