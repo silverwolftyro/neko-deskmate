@@ -35,6 +35,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
 
+from pydantic import BaseModel, Field
+
 from plugin.sdk.plugin import (
     CardSubmissionError,
     Err,
@@ -49,7 +51,6 @@ from plugin.sdk.plugin import (
     tr,
     ui,
 )
-from pydantic import BaseModel, Field
 
 from . import hookhealth
 from .adapters import (
@@ -730,11 +731,18 @@ def _explain_context_enabled(config: dict[str, Any]) -> bool:
     return _to_bool(_approval_section(config).get("explain_include_context"), False)
 
 
-def _rule_conclusion(rule: str, severity: str, action_class: str) -> str:
-    """说明卡与主卡共用同一套高风险口径。"""
+def _rule_conclusion(rule: str, severity: str, action_class: str, *,
+                     unknown: bool = False, uncertain: bool = False) -> str:
+    """说明卡与主卡共用同一套高风险口径。
+
+    ``unknown`` / ``uncertain`` 只改变展示：没有识别出具体动作或解析不确定时，
+    不再用“可继续”安慰用户；分类、门控与回填仍由既有事实决定。
+    """
     if (rule == RULE_DISCARD or severity == "critical"
             or action_class == "irreversible"):
         return "建议拒绝"
+    if unknown or uncertain:
+        return "需你确认"
     if severity == "warn":
         return "谨慎确认"
     return "可继续"
@@ -3205,7 +3213,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
             "仅基于命令与本地事实；是否还要保留，只有你能判断。"
         )
         explanation["rule_conclusion"] = _rule_conclusion(
-            pending.rule, pending.severity, pending.action_class)
+            pending.rule, pending.severity, pending.action_class,
+            unknown=explanation.get("unknown_commands") == "yes",
+            uncertain=explanation.get("uncertain") == "yes",
+        )
         await self._show_explain_card(pending, explanation)
         return Ok(explanation)
 
@@ -3272,6 +3283,47 @@ class AgentDeskmatePlugin(NekoPluginBase):
 
     # ── 设置面板 ───────────────────────────────────────────────────────────
 
+    @ui.action(id="onboarding_test_card", label=tr(
+        "entry.onboarding_test_card.name", default="弹一张测试卡"))
+    @plugin_entry(
+        id="onboarding_test_card",
+        name=tr("entry.onboarding_test_card.name", default="弹一张测试卡"),
+        description=tr(
+            "entry.onboarding_test_card.description",
+            default="在聊天里弹一张同桌猫测试卡，只验证 N.E.K.O 卡片显示；"
+                    "不会执行命令、创建待审批、写审计或测试 Agent hook。",
+        ),
+    )
+    async def onboarding_test_card(self, **_):
+        """发一张无副作用的展示卡；不进入审批状态机。"""
+        if self._approval is None or not self._approval.running():
+            return Err(SdkError("同桌猫没在运行，先启动插件再发测试卡。"))
+        banner = (
+            '<div style="margin-bottom:8px;padding:8px 10px;border-radius:8px;'
+            'background:var(--neko-hud-subtle-bg,rgba(0,0,0,.06));'
+            'border:1px solid var(--neko-popup-border-color,#e5e7eb);'
+            'font-size:12px;line-height:1.5;overflow-wrap:anywhere">'
+            '<strong>测试卡：不会执行命令，也不会创建待审批。</strong><br>'
+            '只验证 N.E.K.O 卡片显示；下面的审批按钮不可用。'
+            '</div>'
+        )
+        html = banner + build_card_html(
+            subject="测试", tool_summary="Bash: npm test",
+            session_id="onboarding-preview", working_directory=None,
+            command="npm test", risk="notice", interactive=False,
+        )
+        try:
+            card = await self.ctx.create_card(
+                html=html, css=CARD_CSS, summary="同桌猫 · 测试卡",
+            )
+        except CardSubmissionError as exc:
+            self.logger.warning("测试卡提交失败（{}）：{}",
+                                type(exc).__name__, exc)
+            return Err(SdkError(f"测试卡没提交成功：{exc}"))
+        self.logger.info("测试卡已弹出 {}", card.id)
+        return Ok({"message": "测试卡已发送；不会执行命令或创建待审批。",
+                   "card_id": card.id})
+
     @ui.context(id="deskmate", title=tr("panel.title", default="同桌猫"))
     async def panel_context(self) -> dict[str, object]:
         """设置面板要的那份状态。
@@ -3312,9 +3364,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
             ]
 
         approvals = []
+        approval_stats: dict[str, int] = {}
         if self._approval is not None:
             try:
                 approvals = self._approval.snapshot()
+                approval_stats = self._approval.stats()
             except Exception as exc:  # 面板不该因为取不到快照就整个打不开
                 self.logger.warning("面板取审批快照失败：{}", type(exc).__name__)
                 approvals = []
@@ -3422,6 +3476,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
             speak=_to_bool(approval_cfg.get("broadcast_speak"), False),
             sessions=sessions,
             approvals=approvals,
+            approval_stats=approval_stats,
             review_log=list(self._review_log),
             now=time.time(),
             agents=agents,

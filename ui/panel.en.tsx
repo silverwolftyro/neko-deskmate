@@ -147,6 +147,9 @@ function sizeText(bytes?: number): string {
 
 type DeskmateState = {
   running?: boolean
+  onboarding?: {
+    received_request?: boolean
+  }
   hook?: HookState
   roots?: string[]
   api_key_set?: boolean
@@ -214,6 +217,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   const state = props.state || {}
   const running = !!state.running
   const hook = state.hook || {}
+  const receivedRequest = !!state.onboarding?.received_request
   const attention = state.attention || []
   const sessions = state.sessions || []
   const recent = state.recent || []
@@ -244,6 +248,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   // AgentHUD 视图探针（2026-11-27）。``probing`` 只防重复点——
   // 视图由宿主管，插件不记 view_id（视图不持久化，记了下次运行也对不上）。
   const [probing, setProbing] = useLocalState("probing", false)
+  const [sendingTestCard, setSendingTestCard] = useState(false)
   // Tabs 的 activeId 是受控的：状态页的「去声明」要能把它切到设置页。
   // （原来用 querySelector 猜 data-neko-tab，Tabs 没这个属性，点了没反应。）
   const [tab, setTab] = useLocalState("tabs:deskmate", "status")
@@ -301,6 +306,21 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   useEffect(() => {
     loadCodexStatus()
   }, [running])
+
+  const onSendTestCard = async () => {
+    setSendingTestCard(true)
+    try {
+      await props.api.call("onboarding_test_card", {}, { userInitiated: true })
+      await props.api.refresh()
+      toast.success(t("panel.onboarding.test_sent", {
+        defaultValue: "测试卡已发送；不会执行命令或创建待审批。",
+      }))
+    } catch (err: any) {
+      toast.error(String(err && err.message ? err.message : err))
+    } finally {
+      setSendingTestCard(false)
+    }
+  }
 
   const onInstallHook = async () => {
     const ok = await confirm({
@@ -756,9 +776,77 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     </Card>
   ) : null
 
+  const hookReady = hook.state === "ok" || codexStatus?.state === "ready"
+  const onboardingCard = (
+    <Card title={t("panel.onboarding.title", { defaultValue: "三步开始使用" })}>
+      <Stack gap="sm">
+        <Text>
+          {t("panel.onboarding.hint", {
+            defaultValue: "先确认插件在运行、审批 Hook 已装配，再让 Agent 触发一次真实审批。",
+          })}
+        </Text>
+        <Inline gap="sm">
+          <StatusBadge
+            tone={running ? "success" : "warning"}
+            label={running
+              ? t("panel.onboarding.done", { defaultValue: "已完成" })
+              : t("panel.onboarding.todo", { defaultValue: "待完成" })}
+          />
+          <Text>{t("panel.onboarding.step_running", { defaultValue: "插件已启动" })}</Text>
+        </Inline>
+        <Text>
+          {t("panel.onboarding.step_running_hint", {
+            defaultValue: "没在运行时，先去插件管理器启动同桌猫。",
+          })}
+        </Text>
+        <Inline gap="sm">
+          <StatusBadge
+            tone={hookReady ? "success" : "warning"}
+            label={hookReady
+              ? t("panel.onboarding.done", { defaultValue: "已完成" })
+              : t("panel.onboarding.todo", { defaultValue: "待完成" })}
+          />
+          <Text>{t("panel.onboarding.step_hook", { defaultValue: "审批 Hook 已装配" })}</Text>
+        </Inline>
+        <Text>
+          {t("panel.onboarding.step_hook_hint", {
+            defaultValue: "点上面的装配按钮；Codex 需另外完成装配与授信，并重启对应 Agent。",
+          })}
+        </Text>
+        <Inline gap="sm">
+          <StatusBadge
+            tone={receivedRequest ? "success" : "warning"}
+            label={receivedRequest
+              ? t("panel.onboarding.done", { defaultValue: "已完成" })
+              : t("panel.onboarding.todo", { defaultValue: "待完成" })}
+          />
+          <Text>{t("panel.onboarding.step_request", { defaultValue: "已收到一次真实审批" })}</Text>
+        </Inline>
+        <Text>
+          {t("panel.onboarding.step_request_hint", {
+            defaultValue: "让 Agent 触发一次普通权限请求；测试卡不算真实审批。",
+          })}
+        </Text>
+        {hasAction("onboarding_test_card") ? (
+          <Button onClick={onSendTestCard} disabled={!running || sendingTestCard}>
+            {sendingTestCard
+              ? t("panel.onboarding.sending", { defaultValue: "发送中…" })
+              : t("panel.onboarding.send_test", { defaultValue: "弹一张测试卡" })}
+          </Button>
+        ) : null}
+        <Text>
+          {t("panel.onboarding.test_note", {
+            defaultValue: "测试卡只验证聊天卡能否弹出，不代表 Agent 审批链路已经打通；重载插件后，真实审批计数会重置。",
+          })}
+        </Text>
+      </Stack>
+    </Card>
+  )
+
   const statusTab = (
     <Stack gap="md">
       {statusStrip}
+      {onboardingCard}
       {cards}
       {actionRow}
       {codexCard}

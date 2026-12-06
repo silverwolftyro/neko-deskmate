@@ -71,6 +71,29 @@ def test_explain_context_on_button_is_enabled_when_switch_is_off(filename: str) 
     assert "state.explain_include_context !== true" in off_button
 
 
+# ── onboarding ──────────────────────────────────────────────────────────
+
+
+def test_onboarding_received_request_defaults_to_false() -> None:
+    assert _base()["onboarding"]["received_request"] is False
+
+
+@pytest.mark.parametrize("key", ["pending", "allow", "deny", "ai", "expired", "host_timeout"])
+def test_onboarding_received_request_uses_real_approval_stats(key: str) -> None:
+    state = _base(approval_stats={key: 1})
+    assert state["onboarding"]["received_request"] is True
+
+
+def test_onboarding_falls_back_to_the_approval_snapshot() -> None:
+    state = _base(approvals=[{"created_at": NOW}])
+    assert state["onboarding"]["received_request"] is True
+
+
+def test_onboarding_ignores_non_approval_stats() -> None:
+    state = _base(approval_stats={"authorizations": 3})
+    assert state["onboarding"]["received_request"] is False
+
+
 def test_stopped_plugin_is_the_first_attention_item() -> None:
     state = _base(running=False)
     assert state["attention"][0]["title"] == "插件已停止"

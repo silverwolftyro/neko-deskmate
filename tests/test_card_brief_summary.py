@@ -1,4 +1,4 @@
-"""2026-11-30 审批卡片改版：主卡只放**简述**，不摊原文。
+"""审批卡片改版：主卡保留**简述**，同时显示有界的执行内容预览。
 
 真机反馈的原话：「你那个只显示前 80 字有用吗？拉总结不是让你显示所有……
 要看原始指令也不需要看这里，自己就回去他的 Agent 里面看这些指令了，
@@ -11,7 +11,7 @@
 
 **没被删的安全件**（这份测试真正守的东西）：
 
-* 认不出的命令**只报数量**（「要运行 N 条命令，本插件不认识它们」），
+* 认不出的命令**既报数量也显示原文**，但明确标为暂未识别，
   数量就是 B3 的替身——不说"还有第二条"，用户就不知道有第二条；
 * 认得的多段命令，动作行第一条与事实行重复所以收掉，**后面的留着**——
   那是 B3 的「没被描述的动作等于被默认批准」；
@@ -27,6 +27,7 @@ from plugin.plugins.agent_deskmate.approval import (
     ACTION_DENY,
     ACTION_EXPLAIN,
     build_card_html,
+    build_explain_html,
     explain_request,
 )
 
@@ -65,28 +66,24 @@ def test_no_command_length_note_even_for_a_huge_command() -> None:
     assert "x" * 300 not in html
 
 
-def test_the_truncated_raw_text_is_not_what_the_card_shows() -> None:
-    """主卡不许出现原文的任何一段，只许出现人话短语。
-
-    「拉总结不是让你显示所有」——认不出的命令原来会把截到 80 字的原文
-    摊上来，一条占两三行，把决策要用的那行挤到看不见。
-    """
+def test_the_raw_text_is_visible_in_the_preview() -> None:
+    """主卡必须让用户看见执行内容；未识别动作的事实不能被原文掩盖。"""
     html = _card(command="totally-unknown-tool --flag value")
-    assert "totally-unknown-tool" not in html
-    assert "--flag value" not in html
+    assert "totally-unknown-tool --flag value" in html
+    assert "暂未识别出具体动作" in html
 
 
 # ── 2. 认不出的命令：报数量，不摊原文 ───────────────────────────────────
 
 def test_unknown_commands_are_reported_as_a_count_not_as_text() -> None:
-    """两条都认不出 → 一句「要运行 2 条命令，本插件不认识它们」。
+    """两条都认不出 → 报数量、显示预览，并明确标为暂未识别。
 
     这句是 B3 的替身：数量必须报，不说"还有 2 条"，用户就不知道有第二条，
     而那第二条和他点的那一个"允许"绑在一起。
     """
     html = _card(command="foobar x && baz y")
-    assert ("⚠️ 要运行 2 条命令，本插件不认识它们；"
-            "原文在「这是什么」里") in html
+    assert ("⚠️ 要运行 2 条命令，暂未识别出具体动作；"
+            "请看执行内容预览和「这是什么」") in html
     assert 'class="act"' in html
     # 老实现的「未识别的命令：<原文>」整句不许回主卡
     assert "未识别的命令" not in html
@@ -95,9 +92,9 @@ def test_unknown_commands_are_reported_as_a_count_not_as_text() -> None:
 def test_a_single_unknown_command_uses_the_singular() -> None:
     """N==1 时说「它」，不说「它们」——单复数别糊弄。"""
     html = _card(command="foobar x")
-    assert ("⚠️ 要运行 1 条命令，本插件不认识它；"
-            "原文在「这是什么」里") in html
-    assert "不认识它们" not in html
+    assert ("⚠️ 要运行 1 条命令，暂未识别出具体动作；"
+            "请看执行内容预览和「这是什么」") in html
+    assert "要运行 2 条命令" not in html
 
 
 def test_the_unknown_command_card_still_carries_the_scan_marker() -> None:
@@ -117,7 +114,7 @@ def test_the_promised_raw_command_really_is_in_the_explain_card() -> None:
     """
     command = "foobar x && baz y"
     html = _card(command=command)
-    assert "foobar" not in html
+    assert "foobar x &amp;&amp; baz y" in html
     explain = explain_request(tool_name="Bash",
                               tool_summary=f"Bash: {command}",
                               working_directory=WD, rule="some_rule",
@@ -126,6 +123,7 @@ def test_the_promised_raw_command_really_is_in_the_explain_card() -> None:
     assert "foobar x" in explain["does"]
     assert "baz y" in explain["does"]
     assert "这条命令包含多个动作" in explain["does"]
+    assert "foobar x &amp;&amp; baz y" in build_explain_html(explain)
 
 
 # ── 3. 认得出的命令：一句人话简述 ───────────────────────────────────────

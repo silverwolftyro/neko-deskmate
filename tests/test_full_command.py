@@ -173,7 +173,7 @@ def test_the_warning_sits_above_the_buttons() -> None:
         session_id="s", working_directory=None,
         command="npm run build", risk="notice",
     )
-    assert unknown.index("不认识") < unknown.index("允许</button>")
+    assert unknown.index("暂未识别出具体动作") < unknown.index("允许</button>")
 
 
 def test_explain_card_carries_the_complete_long_command() -> None:

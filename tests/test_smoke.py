@@ -89,6 +89,7 @@ def test_events_registered() -> None:
         # `codex_hook_status` 是只读体检，面板是消费者。
         "codex_hook_install", "codex_hook_status", "codex_hook_uninstall",
         "model_test",
+        "onboarding_test_card",
         "pending_list", "audit_list",
         "settings_set_roots", "settings_set_speak", "speak_test",
         "settings_set_broadcast_review", "settings_set_explain_context",
@@ -114,6 +115,7 @@ def test_events_registered() -> None:
     assert registered["hook_uninstall"].event_type == "plugin_entry"
     # 5b：模型建议 + 测试连接
     assert registered["model_test"].event_type == "plugin_entry"
+    assert registered["onboarding_test_card"].event_type == "plugin_entry"
     # 5a：审批待办与审计两个查询入口
     assert registered["pending_list"].event_type == "plugin_entry"
     assert registered["audit_list"].event_type == "plugin_entry"

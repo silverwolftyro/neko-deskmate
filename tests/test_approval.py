@@ -1676,11 +1676,11 @@ def test_every_card_the_user_can_see_has_no_internal_words() -> None:
     assert "决定由你授权并承担后果" in AUTHORIZATION_HEADLINE
 
 
-def test_card_has_no_english_command_tokens() -> None:
-    """规格 P3：除路径外不许出现英文命令 token。"""
+def test_card_shows_the_raw_command_in_its_preview() -> None:
+    """执行内容预览必须让用户看见原文，且只出现一次。"""
     text = _visible(_card(command="rm -rf D:/other/dir"))
-    for token in ("rm -rf", "-rf", "--force", "rm -f", "sudo"):
-        assert token not in text, f"卡片泄了命令 token {token!r}"
+    assert "rm -rf D:/other/dir" in text
+    assert text.count("rm -rf") == 1
 
 
 def test_card_scope_detects_a_system_directory() -> None:
@@ -1704,19 +1704,18 @@ def test_card_unknown_command_is_not_guessed() -> None:
     而空话占着最显眼的位置——那一行让给「这是什么」。
     """
     html = _card(command="npm run build")
-    # 2026-11-30：原文撤出主卡，换成一句人话 + 数量。
-    # 「不猜」这条判据没变——卡上仍然没有任何关于后果的话。
-    assert "不认识" in html
-    assert "npm run build" not in _visible(html), "原文又回到主卡了"
+    # 原文可见，但具体动作仍明确标为未识别；不猜后果，也不给模型结论。
+    assert "暂未识别出具体动作" in html
+    assert "npm run build" in _visible(html)
     assert "建议允许" not in html, "模型结论不该被写进卡片"
 
 
 def test_card_echo_of_a_delete_is_not_a_delete() -> None:
     """规格 §5.2：echo "rm -rf C:\\" 不算删除——误报会训练用户无脑点确认。"""
     html = _card(command='echo "rm -rf C:\\"')
-    # 2026-11-30：只换了认不出时的那句措辞（原文撤出主卡）。
-    # **真正的安全属性是第二条**：echo 里的 rm -rf 不许被当成真删除。
-    assert "不认识" in html
+    # 原文可见，但 echo 里的 rm -rf 仍不许被当成真删除。
+    assert "暂未识别出具体动作" in html
+    assert 'echo "rm -rf' in _visible(html)
     assert "不可恢复" not in html
 
 

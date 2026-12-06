@@ -97,10 +97,9 @@ def test_the_main_card_never_shows_a_conclusion(state: str) -> None:
 def test_an_unknown_command_shows_neither_consequence_nor_scope() -> None:
     """任务书 B7 测试第三条：目标解析失败 → 两行都不显示，也不显示"未知"。"""
     html = _card(command="npm run build")
-    # 2026-11-30：原文从主卡撤了，改成一句人话 + 数量。
-    # 判据没变——认不出就是认不出，只是不再摊原文。
-    assert "不认识" in html
-    assert "npm run build" not in _visible(html), "原文又回到主卡了"
+    # 原文可见，但动作仍未识别；判据没变，也不拿空话当后果。
+    assert "暂未识别出具体动作" in html
+    assert "npm run build" in _visible(html)
     assert "后果：" not in html
     assert "范围：" not in html
     assert "看不出" not in html

@@ -44,6 +44,7 @@ def build_panel_state(
     speak: bool = False,
     sessions: list[dict[str, Any]],
     approvals: list[dict[str, Any]],
+    approval_stats: dict[str, int] | None = None,
     review_log: list[dict[str, Any]] | None = None,
     now: float,
     agents: list[dict[str, Any]] | None = None,
@@ -229,8 +230,18 @@ def build_panel_state(
         })
     agent_rows.sort(key=lambda r: (_BADGE_ORDER.get(r["badge"], 9), r["label"]))
 
+    stats = approval_stats or {}
+    received_request = bool(
+        approvals
+        or stats.get("pending")
+        or any(stats.get(key) for key in (
+            "allow", "deny", "ai", "expired", "host_timeout",
+        ))
+    )
+
     return {
         "running": running,
+        "onboarding": {"received_request": received_request},
         "last_broadcast_at": last_broadcast,
         "hook": hook,
         "roots": list(roots),

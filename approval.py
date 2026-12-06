@@ -1544,6 +1544,8 @@ CARD_CSS = (
     " overflow-wrap: anywhere; word-break: break-all; white-space: normal; }"
     ".hint { color: #aaa; font-size: 12px; margin-top: 8px; max-width: 100%;"
     " overflow-wrap: anywhere; word-break: break-word; }"
+    ".command-preview { max-width: 100%; min-width: 0; margin: 6px 0;"
+    " overflow-wrap: anywhere; word-break: break-word; }"
     ".cmd { font-family: Consolas, 'Courier New', monospace; font-size: 12px;"
     " white-space: pre-wrap; word-break: break-all; background: #f5f5f5;"
     " border-left: 3px solid #ccc; padding: 6px 8px; margin: 6px 0;"
@@ -1714,7 +1716,8 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
                     timeout_seconds: int | None = None,
                     uncertainty_reasons: tuple[str, ...] = (),
                     analysis: Any | None = None,
-                    target_missing: bool | None = None) -> str:
+                    target_missing: bool | None = None,
+                    interactive: bool = True) -> str:
     """审批卡片的 HTML。纯函数——卡片文案是验收项，必须能单测。
 
     **只放决策需要的东西**（2026-11-22 真机反馈：原来半屏是免责声明与
@@ -1863,6 +1866,28 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
             f"命令解析不确定：{_escape(uncertainty_text(uncertainty_reasons))}；"
             "动作清单可能不完整。</div>")
 
+    # 执行内容预览：短命令完整可见，长命令只给有界预览。
+    # 它不替代事实摘要，也不改变分类/门控；只是让用户在点允许前
+    # 至少看得见这次要执行的内容。HTML 必须转义，空白压平只在主卡。
+    preview_html = ""
+    if command:
+        preview = _clip(command, COMMAND_DISPLAY_MAX)
+        truncated = command_length(command) > COMMAND_DISPLAY_MAX
+        preview_note = ("还有未显示部分，全文在「这是什么」" if truncated else "")
+        preview_html = (
+            f'<div class="command-preview" style="{flat_style};max-width:100%;'
+            'min-width:0;padding:6px 8px;border-radius:7px;'
+            'background:var(--neko-hud-subtle-bg,rgba(0,0,0,.05));'
+            'border:1px solid var(--neko-popup-border-color,#e5e7eb)">'
+            '<div style="font-size:10px;opacity:.75;margin-bottom:3px">执行内容预览</div>'
+            f'<code style="display:block;max-width:100%;white-space:pre-wrap;'
+            f'overflow-wrap:anywhere;word-break:break-word;font:11px/1.5 Consolas,Menlo,monospace">'
+            f'{_escape(preview)}</code>'
+            + (f'<div style="font-size:10px;opacity:.75;margin-top:3px">'
+               f'{_escape(preview_note)}</div>' if preview_note else "")
+            + '</div>'
+        )
+
     # 主卡正文（B7 重排）：**空字段不占位，无价值不显示**。
     #
     # 真机反馈：卡片上常年挂着几行没有判定价值的内容——「无法判断，需要你决定」
@@ -1900,8 +1925,8 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     #    （``full_command`` + ``all_actions``），主卡只说数量。
     #
     # **保住的**：B3 的安全件——「没被描述的动作等于被默认批准」。
-    # 认得的动作照旧逐条列人话短语；认不出的报数量（「要运行 2 条命令，
-    # 本插件不认识它们」）。用户因此仍然知道"还有第二条"。
+    # 认得的动作照旧逐条列人话短语；认不出的报数量并显示执行内容预览。
+    # 用户因此仍然知道"还有第二条"，也看得见它是什么。
     auxiliary: list[str] = []
 
     # 认得的动作逐条列 + 认不出的报数量（commands.card_action_split）。
@@ -1943,20 +1968,18 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     action_html = ""
     if total_actions:
         if not all_known_actions and unknown_count:
-            noun = "它" if unknown_count == 1 else "它们"
-            text = (f"⚠️ 要运行 {unknown_count} 条命令，本插件不认识{noun}；"
-                    "原文在「这是什么」里")
+            text = (f"⚠️ 要运行 {unknown_count} 条命令，暂未识别出具体动作；"
+                    "请看执行内容预览和「这是什么」")
         elif lines["known"] and total_actions <= 1 and not unknown_count:
             # 单动作且认得：事实行已经说完了，不再复读。
             text = ""
         else:
             parts = [re.sub(r"^⚠️\s*", "", item) for item in all_known_actions]
             if unknown_count:
-                noun = "它" if unknown_count == 1 else "它们"
-                parts.append(f"{unknown_count} 条命令本插件不认识{noun}")
+                parts.append(f"{unknown_count} 条命令暂未识别出具体动作")
             text = f"⚠️ 共 {total_actions} 个动作：" + "、".join(parts)
             if unknown_count:
-                text += "；原文在「这是什么」里"
+                text += "；请看执行内容预览和「这是什么」"
         if text:
             action_html = (
                 f'<p class="act" style="{flat_style};font-size:12px;{clamp_style}">'
@@ -1964,7 +1987,7 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     if not action_html and not lines["known"] and not total_actions and not dry_run:
         action_html = (
             f'<p class="act" style="{flat_style};font-size:12px;{clamp_style}">'
-            "⚠️ 这条命令本插件不认识</p>")
+            "⚠️ 这条命令暂未识别出具体动作；点「这是什么」查看细节</p>")
     # 允许/拒绝的含义由按钮本身表达；主卡不再重复“允许→执行、拒绝→不执行”
     # 这类零信息量说明。需要完整语义时看「这是什么」的折叠细节。
     outcome_html = ""
@@ -2002,16 +2025,26 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     # 这里按 P2 排，因为 P2 给了理由（误读），P3 只给了内容清单。
     # 事实摘要排在结论之前（§5.1）：结论是别人的判断，事实是自己的依据。
     # 顺序：高风险横幅 → 事实简述 → 目录 → 允许/拒绝 → 多动作摘要。
-    # 高风险永远置顶且不折叠；解释与完整命令不进主卡。
+    # 高风险永远置顶且不折叠；执行内容只给有界预览，完整原文进「这是什么」。
     body_lines = ([warn_html] if warn_html else []) + \
         ([uncertainty_html] if uncertainty_html else []) + \
-        [line for line in (fact_html, cwd_html, outcome_html) if line] + \
+        [line for line in (fact_html, preview_html, cwd_html, outcome_html) if line] + \
         auxiliary + ([action_html] if action_html else [])
 
     # B7 第 3 条：执行者与上游**移出主卡**，进「这是什么」。
     # 它们回答"这是我自己开的吗"，属于定位信息；原来压在卡片最下面两行，
     # 把动作行挤得看不见。（真出现"可疑来源"这类需要警示的情况时，
     # 可以按同样的预算加回来——但那需要一个新的判据，今天没有。）
+    if interactive:
+        approve_attr = f' data-neko-action="{ACTION_APPROVE}"'
+        deny_attr = f' data-neko-action="{ACTION_DENY}"'
+        explain_attr = f' data-neko-action="{ACTION_EXPLAIN}"'
+        disabled_attr = ""
+        inert_style = ""
+    else:
+        approve_attr = deny_attr = explain_attr = ""
+        disabled_attr = " disabled"
+        inert_style = ";opacity:.55;cursor:default"
     footer_text = "规则判断 · " + ("已接模型" if advice_state == ADVICE_STATE_READY
                                    else "未接模型")
     timeout_text = _format_timeout(timeout_seconds)
@@ -2035,15 +2068,15 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
         + "".join(body_lines)
         # 决定按钮只剩两个：允许 / 拒绝。解释降成链接样式，避免误点。
         + f'<div style="{row_style}">'
-        + f'<button data-neko-action="{ACTION_APPROVE}" '
-          f'style="{btn_primary_style}">允许</button>'
-        + f'<button data-neko-action="{ACTION_DENY}" '
-          f'style="{btn_deny_style}">拒绝</button>'
+        + f'<button{approve_attr}{disabled_attr} '
+          f'style="{btn_primary_style}{inert_style}">允许</button>'
+        + f'<button{deny_attr}{disabled_attr} '
+          f'style="{btn_deny_style}{inert_style}">拒绝</button>'
         + "</div>"
-        + f'<button data-neko-action="{ACTION_EXPLAIN}" '
+        + f'<button{explain_attr}{disabled_attr} '
           'style="margin:0;padding:0;border:0;background:transparent;'
           'cursor:pointer;font:inherit;font-size:11px;'
-          'color:var(--neko-popup-accent,#2a7bc4)">这是什么</button>'
+          f'color:var(--neko-popup-accent,#2a7bc4){inert_style}">这是什么</button>'
         + f'<div style="margin-top:3px;font-size:10px;'
           f'color:var(--neko-popup-text-sub,#666)">{_escape(footer_text)}</div>'
         + "</div>"
@@ -2099,8 +2132,8 @@ _ASK_BY_ACTION = {
 }
 
 #: 认不出动作时的那句。**给它一个能做的判断**，而不是又一句"未知"——
-#: 用户面对"未知"只能干瞪着，面对"不确定就拒绝"至少知道该怎么办。
-_UNKNOWN_ASK = "看不出它会动什么，不确定就拒绝。"
+#: 先看执行内容，再决定是否允许；不把拒绝写成默认建议。
+_UNKNOWN_ASK = "先核对执行内容，再决定是否允许。"
 
 
 def _verdict_qualifiers(verdict: str) -> list[str]:
@@ -2203,7 +2236,7 @@ def plain_lines(*, command: str, action: str, target: str,
     name = _plain_target_name(target)
     target_missing = "目标不存在" in file_fact
     if not known:
-        does = "看不出这条命令会动什么东西。"
+        does = "这条命令的具体动作还没有识别出来。"
     elif target_missing:
         does = (f"命令想删除「{name}」，但它现在不存在。" if name
                 else "命令想删除的目标现在不存在。")
@@ -2361,6 +2394,15 @@ def explain_request(*, tool_name: str, tool_summary: str,
         file_fact=file_fact,
     )
     explanation.update(lines)
+    _known_actions, unknown_count = (
+        card_action_split_from_analysis(analysis) if analysis is not None
+        else card_action_split(command, working_directory=working_directory)
+    )
+    explanation["unknown_commands"] = "yes" if unknown_count else ""
+    explanation["uncertain"] = (
+        "yes" if uncertainty_reasons or (analysis is not None and not analysis.certain)
+        else ""
+    )
     everything = (all_action_phrases_from_analysis(analysis)
                   if analysis is not None
                   else all_action_phrases(command, working_directory))
@@ -2531,6 +2573,24 @@ def build_explain_html(explanation: dict[str, str]) -> str:
     if display_conclusion:
         parts.append(f'<p class="verdict"><strong>{_escape(display_conclusion)}</strong></p>')
 
+    full_command = str(explanation.get("full_command") or "")
+    if full_command:
+        truncated = command_length(full_command) > COMMAND_DISPLAY_MAX
+        preview = _clip(full_command, COMMAND_DISPLAY_MAX) if truncated else full_command.strip()
+        parts.append(
+            '<div class="command-preview" style="max-width:100%;min-width:0;'
+            'padding:6px 8px;border-radius:7px;'
+            'background:var(--neko-hud-subtle-bg,rgba(0,0,0,.05));'
+            'border:1px solid var(--neko-popup-border-color,#e5e7eb)">'
+            '<div style="font-size:10px;opacity:.75;margin-bottom:3px">它想运行：</div>'
+            f'<code style="display:block;max-width:100%;white-space:pre-wrap;'
+            f'overflow-wrap:anywhere;word-break:break-word;font:11px/1.5 Consolas,Menlo,monospace">'
+            f'{_escape(preview)}</code>'
+            + ('<div style="font-size:10px;opacity:.75;margin-top:3px">'
+               '还有未显示部分，完整原文在下面「细节」里。</div>' if truncated else "")
+            + '</div>'
+        )
+
     lead = explanation.get("bottom_line") or explanation.get("worst")
     if lead and not dry_run:
         parts.append(f'<p class="lead">{_escape(lead)}</p>')
@@ -2607,7 +2667,6 @@ def build_explain_html(explanation: dict[str, str]) -> str:
                      + rows + "</div>")
 
     detail: list[str] = []
-    full_command = str(explanation.get("full_command") or "")
     if full_command and command_length(full_command) > COMMAND_DISPLAY_MAX:
         detail.append(
             '<p class="tail">完整命令：</p>'

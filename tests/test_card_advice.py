@@ -236,7 +236,7 @@ def test_successful_advice_survives_the_whole_card_path() -> None:
         # 认不出命令时那个扫读标记仍在（2026-11-30：原文收进了
         # 「这是什么」，但「我们看不出这条要干什么」的 ⚠️ 不能丢）
         assert "⚠️" in html
-        assert "不认识" in html
+        assert "暂未识别出具体动作" in html
         # 解释卡上必须有——信息不丢，搬个地方而已
         explanation = explain_request(
             tool_name="Bash", tool_summary="Bash: ls", working_directory=None,
@@ -836,16 +836,8 @@ def test_explain_entry_passes_the_full_command_through() -> None:
         gateway.stop()
 
 
-def test_explain_card_does_not_reprint_a_short_command() -> None:
-    """短命令不复印全文：那一半用户本来就读过了，再印一遍是白付的认知成本。
-
-    2026-11-29 加。与上一条是同一条保证的两半——上条管"长命令别丢尾部"，
-    这条管"短命令别重复印"。合起来才是"两处拼得起全文，且不多印一字"。
-
-    注意别指望裸命令出现在卡上：``rm -rf ~`` 会被 ``_plain_target_name``
-    翻成「你的用户主目录」，那是 2026-11-29 刻意加的翻译（``~`` 当文件夹名
-    显示，用户看不懂）。所以断言的是"没被原文复印"，同时钉住人话还在。
-    """
+def test_explain_card_shows_a_short_command_and_keeps_the_plain_lines() -> None:
+    """短命令也要可见，同时保留人话翻译；不再把原文藏起来。"""
     gateway = _gateway()
     try:
         plugin, ctx, pending = _approval_card_ctx(gateway)
@@ -855,11 +847,10 @@ def test_explain_card_does_not_reprint_a_short_command() -> None:
 
         assert len(ctx.cards) == 2
         html = ctx.cards[1]["html"]
-        # 没有等宽块：短命令不存在"上面没显示的部分"
+        # 短命令没有“完整命令”折叠块，但必须出现在执行内容预览里。
         assert 'class="cmd"' not in html
-        # 也不在别处被原文复印一遍
-        assert _html.escape("rm -rf ~", quote=True) not in html
-        # 但不等于没信息——三句人话照旧，用户照样能决定
+        assert _html.escape("rm -rf ~", quote=True) in html
+        # 原文不替代人话——三句照旧，用户照样能决定。
         assert "用户主目录" in html
         assert "你还要这个文件夹吗？" in html
     finally:
