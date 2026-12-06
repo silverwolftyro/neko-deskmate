@@ -5,8 +5,9 @@ import time
 from collections import deque
 from types import SimpleNamespace
 
-import plugin.plugins.agent_deskmate as module
 import pytest
+
+import plugin.plugins.agent_deskmate as module
 from plugin.plugins.agent_deskmate import AgentDeskmatePlugin, _NoticeJob, _PushJob
 
 
@@ -49,6 +50,22 @@ def test_notice_is_recorded_in_hub_only_after_success(monkeypatch: pytest.Monkey
     assert _NoticeJob(plugin, notice, created_at=time.time(),
                       voice_on=False, has_key=False)() == "dropped"
     assert list(plugin._recent_notices) == ["跑完了"]
+
+
+def test_recent_notice_lines_keep_only_latest_per_session() -> None:
+    host = object.__new__(AgentDeskmatePlugin)
+    host._recent_notices = deque(maxlen=5)
+    host._recent_notice_records = deque([
+        (("claude-code", "s1"), "s1 旧完成"),
+        (("claude-code", "s2"), "s2 完成"),
+        (("claude-code", "s1"), "s1 最新完成"),
+        (("claude-code", "s3"), "s3 完成"),
+        (("claude-code", "s4"), "s4 完成"),
+        (("claude-code", "s5"), "s5 完成"),
+        (("claude-code", "s6"), "s6 完成"),
+    ], maxlen=20)
+    assert host._recent_notice_lines() == [
+        "s1 最新完成", "s3 完成", "s4 完成", "s5 完成", "s6 完成"]
 
 
 def test_voice_decision_is_made_at_execution_time(monkeypatch: pytest.MonkeyPatch) -> None:

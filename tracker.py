@@ -50,6 +50,9 @@ class TrackerConfig:
     unclosed_action_seconds: float = 300.0
     # 两次 boundary 间隔超过它才值得说「这一轮跑完了」（防滴答感）。
     boundary_round_seconds: float = 600.0
+    # 显式 end_turn 后，安静多久确认一次完成。独立于旧 boundary 门槛，
+    # 避免用户已有配置里的 600 秒继续推迟完成播报。
+    completion_quiet_seconds: float = 30.0
     # **契约默认之外，还要开口的角色**。
     #
     # ``progress.NOTIFY_DEFAULTS`` 把 BOUNDARY 定为默认关，理由原话是
@@ -129,6 +132,8 @@ class Notice:
     # 路径与会话 id 是给人**复制粘贴**的，不是给人**听**的。
     # 这一项空着表示"没有专门的口语句"，调用方退回 headline。
     spoken: str = ""
+    # 同一失败 incident 的后续升级只出文字，不再让 YUI 重复开口。
+    voice_allowed: bool = True
 
     def lines(self) -> tuple[str, ...]:
         """固定三行，不加第四行（B12 P0-2 定稿）。"""
@@ -179,14 +184,22 @@ class SessionState:
     # 钉着）。"它干了什么"只能由类别回答——``bash 7 次、edit 4 次``
     # 是有信息量的概括，``rm -rf …`` 不是我们能碰的东西。
     round_kinds: dict[str, int] = field(default_factory=dict)
-    fail_streak: dict[str, int] = field(default_factory=dict)
-    ok_streak: dict[str, int] = field(default_factory=dict)
+    # 失败链按 (类别, 子代理或父会话) 分桶，避免不同子代理互相清零/混责。
+    fail_streak: dict[tuple[str, str], int] = field(default_factory=dict)
+    ok_streak: dict[tuple[str, str], int] = field(default_factory=dict)
     waiting_episode: float | None = None
     waiting_escalated: bool = False
-    # 待确认的失败：kind -> [首次失败时间, 连续次数]。
+    # 待确认的失败：(kind, 子代理或父会话) -> [首次失败时间, 连续次数]。
     # **失败不立刻播**——先看 Agent 能不能自己恢复（见 config 里的实测依据）。
-    # 任何一次成功都会把整个表清空：它在往前走，就不是卡住。
-    pending_failures: dict[str, list] = field(default_factory=dict)
+    # 成功只清自己那一条链，不能把其他工具仍未恢复的失败一起抹掉。
+    pending_failures: dict[tuple[str, str], list] = field(default_factory=dict)
+    # 已播过主通知的 incident；同一次失败不再补一条“出事了”。
+    reported_incidents: set[tuple[str, str]] = field(default_factory=set)
+    failure_notified: dict[tuple[str, str], float] = field(default_factory=dict)
+    failure_voice_at: dict[tuple[str, str], float] = field(default_factory=dict)
+    last_failure_voice_at: float = 0.0
+    # 转录 system error 与网关同一模型请求过去重。
+    last_model_failure: tuple[float, str] | None = None
     # 刚跑完的那一轮的快照：(轮号, 步数, {类别: 次数}, 结束时刻)。
     # None = 没有待报的一轮。
     #
@@ -223,7 +236,11 @@ class SessionState:
     # 指纹 → 上次播报时间。去重只此一处。
     fingerprints: dict[str, float] = field(default_factory=dict)
     # 升级过的重试链档位，到过就再也不升。
-    retry_reported: set[int] = field(default_factory=set)
+    retry_reported: set[tuple[tuple[str, str], int]] = field(default_factory=set)
+    # 显式回合结束后的完成确认与交互等待状态。
+    completion_due_at: float | None = None
+    waiting_kind: str = ""
+    waiting_action_id: str | None = None
 
     def key(self) -> tuple[str, str]:
         return (self.agent, self.session)
@@ -240,7 +257,7 @@ SUBAGENT_ID_SHOWN = 8
 SUBAGENT_BLAME_MIN_SHARE = 0.5
 
 
-def _subagent_clause(state: "SessionState", kind: str) -> str:
+def _subagent_clause(state: "SessionState", kind: str, subagent: str = "") -> str:
     """「主要是子代理 xxx」那半句。说不清就返回空串——**不猜是谁**。
 
     判据两条，都要过：
@@ -254,7 +271,7 @@ def _subagent_clause(state: "SessionState", kind: str) -> str:
     取最大值而不是第一个：并派出去好几个子代理时，
     连续失败最多的那个才是"在兜圈子"的那个。
     """
-    total = state.fail_streak.get(kind, 0)
+    total = state.fail_streak.get((kind, subagent), 0)
     if total <= 0:
         return ""
     best, best_n = "", 0
@@ -280,7 +297,7 @@ class ProgressTracker:
     def sessions(self) -> list[SessionState]:
         """全部会话，按「欠你的」排序：🟡 顶最上，然后 🔴，然后 🟢。"""
         order = {Light.WAITING: 0, Light.ERROR: 1, Light.RUNNING: 2,
-                 Light.IDLE: 3}
+                 Light.IDLE: 3, Light.STOPPED: 4}
         return sorted(self._sessions.values(),
                       key=lambda s: (order.get(s.light, 9), -s.last_event_at))
 
@@ -289,7 +306,8 @@ class ProgressTracker:
 
     def counts(self) -> dict[str, int]:
         """几个在跑 / 几个在等你 / 几个出事。`status` 入口用，永不推送。"""
-        result = {"running": 0, "waiting": 0, "error": 0, "idle": 0}
+        result = {"running": 0, "waiting": 0, "error": 0, "idle": 0,
+                  "stopped": 0}
         for state in self._sessions.values():
             result[state.light.value] = result.get(state.light.value, 0) + 1
         return result
@@ -303,6 +321,8 @@ class ProgressTracker:
             state = SessionState(agent=signal.agent, session=signal.session)
             self._sessions[signal.key()] = state
 
+        if state.light is Light.STOPPED:
+            return []
         if signal.workspace and not state.workspace:
             state.workspace = signal.workspace
         state.last_event_at = max(state.last_event_at, signal.at)
@@ -376,6 +396,29 @@ class ProgressTracker:
                  and not state.pending_failures]
         for key in stale:
             del self._sessions[key]
+
+    def stop(self, agent: str, session: str, at: float) -> bool:
+        """SessionEnd：会话已关闭，清理所有会在超时后误报的未结状态。"""
+        state = self._sessions.get((agent, session))
+        if state is None:
+            # SessionEnd 可能比转录轮询先到。先记墓碑，后到的迟到事件
+            # 才会被 feed() 忽略，而不是把已关闭会话重新打开。
+            state = SessionState(agent=agent, session=session)
+            self._sessions[(agent, session)] = state
+        elif state.light is Light.STOPPED:
+            return False
+        state.light = Light.STOPPED
+        state.last_event_at = max(state.last_event_at, at)
+        state.open_actions.clear()
+        state.unclosed_reported.clear()
+        state.pending_failures.clear()
+        state.reported_incidents.clear()
+        state.completion_due_at = None
+        state.last_round = None
+        state.waiting_episode = None
+        state.waiting_kind = ""
+        state.waiting_action_id = None
+        return True
 
     def release_gate(self, keys: Container[tuple[str, str]]) -> dict[tuple[str, str], int]:
         """闸门挂起解除：作废这些会话里仍未闭环的动作。返回各会话作废数。
@@ -492,53 +535,30 @@ class ProgressTracker:
 
     def _settle_finished_round(self, state: SessionState,
                                now: float) -> list[Notice]:
-        """会话真安静下来了，才说「这一轮跑完了」。
-
-        **这是 2026-11-27 那次误报的修法。** 原先每一轮 ``turn_end`` 都发一条
-        「这一轮跑完了」并把灯按成 IDLE，结果用户还在跑的时候 Yui 说
-        「已经跑完闲着啦」。用户原话：「不可能跑完一条你就死了，
-        需要整体跑完才算结束」。
-
-        Claude Code 不发射「任务结束」，唯一能用的判据就是**安静多久**。
-        门槛用 ``boundary_round_seconds``——配置里它的语义本来就是
-        「两轮之间安静这么久算上一轮结束了」（见 config.example.toml），
-        不用另立一个。
-
-        三条限定：
-
-        1. **只在灯还亮着的时候过渡**。IDLE 是目标态；WAITING / ERROR 有
-           自己的语义（在等人 / 出事了），不该被"安静"覆盖。
-        2. **每条只报一次**。``_emit`` 的指纹带轮号，天然去重；
-           报过就把 ``last_round`` 清掉，下一轮结束再攒一条。
-        3. **灯按灭之后再安静也不会重播**——``last_round`` 已经没了。
-        """
+        """显式 end_turn 等短静默确认；旧 boundary 仍沿用长静默门槛。"""
         if state.last_round is None:
             return []
-        if state.light in (Light.IDLE, Light.WAITING, Light.ERROR):
+        if state.light in (Light.IDLE, Light.ERROR, Light.STOPPED):
             return []
-        rounds, actions, ranked, ended_at = state.last_round
-        # **按 last_activity_at 判，不按 ended_at**。两者在边界那一刻相等，
-        # 但之后每来一个新动作 last_activity_at 就往前走而 ended_at 不动——
-        # 按 ended_at 判会出现"第二轮跑了十分钟，第一轮的跑完了才姗姗来迟"。
-        # 按 last_activity_at 判等价于"整整 600 秒没有真的动手"，
-        # 那才是"整体跑完了"唯一能用的判据。
-        #
-        # 2026-11-29 从 last_event_at 改成 last_activity_at：网关每一行都映射成
-        # boundary（``events.py:472``），而 Claude Code 的后台收尾请求也是一行
-        # （真机：1 token in / 89 out）。按 last_event_at 判时，那个后台请求
-        # 把静音时钟整个重置——用户 19:13 干完，「跑完了」19:26 才响。
-        #
-        # **没有活动过的会话不报**：last_activity_at 还是 0 时，now - 0 大得
-        # 离谱，看着像"早就安静了"。那种会话我们根本判断不了它什么时候完，
-        # 所以宁可不说——说错比不说糟（2026-11-27 就是这么栽的）。
-        if state.last_activity_at <= 0:
-            return []
-        if now - state.last_activity_at < self._config.boundary_round_seconds:
+        if state.waiting_kind in {"plan_review", "question", "approval"}:
             return []
 
-        # 先清后发：发不出去（被去重挡了）也不该赖在原地，
-        # 否则下一轮又要从头判一次。
+        rounds, actions, ranked, _ended_at = state.last_round
+        if state.completion_due_at is not None:
+            if state.light is not Light.WAITING or state.waiting_kind != "input":
+                return []
+            due = state.completion_due_at
+        else:
+            if state.light is not Light.RUNNING or state.last_activity_at <= 0:
+                return []
+            due = state.last_activity_at + self._config.boundary_round_seconds
+        if now < due:
+            return []
+
         state.last_round = None
+        state.completion_due_at = None
+        state.waiting_kind = ""
+        state.waiting_action_id = None
         state.light = Light.IDLE
 
         tally = ", ".join(f"{name} {count} 次"
@@ -553,17 +573,19 @@ class ProgressTracker:
             state, now,
             role=Role.BOUNDARY, light=Light.IDLE,
             fingerprint=f"round|{state.agent}|{state.session}|{rounds}",
-            # **agent 放在目录前面**。对"跑完了"这件事，先问的是"谁跑的"——
-            # 尤其是多个 Agent 同时在看时。
             headline=f"{state.agent} · {self._who(state)} 这一轮跑完了",
             detail=detail,
             spoken=_spoken_line(state.agent, actions, ranked),
         )
-        # 开不开由 extra_notify_roles 决定（2026-11-26 起产品默认开）：
-        # 契约默认仍是关，见 progress.NOTIFY_DEFAULTS 与 test_progress.py。
         return [notice] if notice is not None else []
 
     def _on_action(self, state: SessionState, signal: Signal) -> list[Notice]:
+        # Agent 继续执行就是恢复信号。一次诊断命令失败后，只要它又发起
+        # 新动作，就不该在 120 秒后补报「出事了」；真正停下不恢复的失败
+        # 仍会留在 pending_failures 里，由 _confirm_failures 提醒。
+        state.pending_failures.clear()
+        if state.light is Light.ERROR:
+            state.light = Light.RUNNING
         state.actions += 1
         state.round_actions += 1
         if signal.kind:
@@ -576,6 +598,11 @@ class ProgressTracker:
         if state.light is Light.WAITING:
             state.waiting_episode = None
             state.waiting_escalated = False
+        state.waiting_kind = ""
+        state.waiting_action_id = None
+        if state.completion_due_at is not None:
+            state.last_round = None
+        state.completion_due_at = None
         if state.light is not Light.ERROR:
             state.light = Light.RUNNING
         # action 默认不播（见 progress.NOTIFY_DEFAULTS）。留这条分支
@@ -584,132 +611,187 @@ class ProgressTracker:
 
     def _on_outcome(self, state: SessionState, signal: Signal) -> list[Notice]:
         action_id = signal.action_id
-        # 配对成功才闭环。配不上也照样处理失败——漏一次失败比留一个
-        # 幽灵 open_action 更糟（那个幽灵会在超时后变成"未回包"假警报）。
         if action_id and action_id in state.open_actions:
             kind = state.open_actions.pop(action_id)[0] or signal.kind
             state.unclosed_reported.discard(action_id)
         else:
             kind = signal.kind
 
-        # ── 自伤失败：只闭环，不当成 Agent 的失败 ──
-        # P1c。审批到期/拒绝后 Claude 收到的那条 tool_result is_error 是
-        # **插件自己的闸门造成的**：工具根本没跑，Agent 没坏。
-        # 2026-11-24 真机：三条「出事了 / 它没自己恢复」全是这么来的，
-        # 而用户越忙没点卡，通知越多、越像 Agent 坏了。
-        #
-        # 三件事都必须不做：不进 pending_failures（否则 120 秒后播"出事了"）、
-        # 不动 fail_streak（否则攒够 3 次播"在兜圈子"）、不染红灯。
-        # **也刻意不清 pending_failures / 不改灯**——那会把同会话里一次
-        # 真实的未恢复失败一起抹掉，用漏报换漏报不叫修。
+        # 审批闸门自己造成的失败只闭环，不当成 Agent 的失败。
         if signal.self_inflicted:
             return []
 
+        # Agent 自己的交互工具返回了：用户已经回到会话并完成操作。
+        if ((state.waiting_action_id and action_id == state.waiting_action_id)
+                or (state.waiting_kind == "input" and action_id)):
+            state.waiting_episode = None
+            state.waiting_escalated = False
+            state.waiting_kind = ""
+            state.waiting_action_id = None
+            if state.light is Light.WAITING:
+                state.light = Light.RUNNING
+        if state.completion_due_at is not None:
+            state.last_round = None
+        state.completion_due_at = None
+
         ok = bool(signal.ok)
-        # ── 子代理那一路的记账（F 批） ──
-        # 与上面的 `fail_streak` / `ok_streak` 平行，只管"是谁"。
-        # **父会话口径一个字不改**：子代理的步数今天算进父会话，
-        # 用户看到的「共 M 步」不能因为加了这一维就变小。
+        if ok:
+            # 并行工具里只要有一个成功 outcome，就说明会话仍在推进。
+            # 取消此前尚未确认的失败，避免把一次已恢复的命令错误报成
+            # 整个会话「出事」。连续失败链保留，靠它识别真正的兜圈子。
+            state.pending_failures.clear()
+            if state.light is Light.ERROR:
+                state.light = Light.RUNNING
         subagent = signal.subagent_id
         if subagent:
             state.subagent_seen[subagent] = signal.at
             if ok:
                 state.subagent_fail[subagent] = 0
             else:
-                state.subagent_fail[subagent] = \
-                    state.subagent_fail.get(subagent, 0) + 1
+                state.subagent_fail[subagent] = (
+                    state.subagent_fail.get(subagent, 0) + 1)
                 state.subagent_kind[subagent] = kind
 
-        streak = state.ok_streak if ok else state.fail_streak
-        streak[kind] = streak.get(kind, 0) + 1
-        # 成功把失败的连续记录清零：失败三次后成功一次，不算"又失败"
-        if ok:
-            state.fail_streak[kind] = 0
-        else:
-            state.ok_streak[kind] = 0
+        key = (kind, subagent)
+        # 同一模型请求可能同时写进转录 system error 与网关账本；不同来源
+        # 在 5 秒内出现时只计一次，避免“出事了”被双份证据放大。
+        if not ok and not action_id and kind == "模型请求":
+            previous = state.last_model_failure
+            if (previous is not None and abs(signal.at - previous[0]) <= 5.0
+                    and previous[1] != signal.source_type):
+                return []
+            state.last_model_failure = (signal.at, signal.source_type)
 
+        streak = state.ok_streak if ok else state.fail_streak
+        streak[key] = streak.get(key, 0) + 1
         if ok:
-            # 成功的 outcome 默认不播。但它做三件重要的事：
-            # 1. 把灯从 🔴 拉回 🟢——否则一次失败之后灯就再也不变了；
-            # 2. 清空待确认的失败——它自己恢复了，那些不是用户的事；
-            # 3. 清零该类别的失败连续记录。
-            state.pending_failures.clear()
-            state.fail_streak[kind] = 0
-            if state.light is Light.ERROR:
+            state.fail_streak[key] = 0
+            state.pending_failures.pop(key, None)
+            state.reported_incidents.discard(key)
+            state.failure_notified.pop(key, None)
+            state.failure_voice_at.pop(key, None)
+            state.retry_reported = {item for item in state.retry_reported
+                                    if item[0] != key}
+            if state.light is Light.ERROR and not state.pending_failures:
                 state.light = Light.RUNNING
             return []
 
-        # ── 失败 ──
-        # 灯先亮（它确实出了错），但**通知先不发**。
-        # 读/找类失败（grep 无匹配、文件不存在）连灯都不该染红——
-        # 那是搜索的正常结果，是狼来了。
-        #
-        # 重试链对任何类别都成立：同一个东西连着失败 N 次，
-        # 无论它是什么工具，都已经是"它在兜圈子"而不是"搜索结果"。
-        # 重复本身就是异常信号，与工具语义无关。
         notices: list[Notice] = []
-        streak_n = state.fail_streak.get(kind, 0)
+        streak_n = state.fail_streak.get(key, 0)
         loud = failure_is_loud(kind)
         if loud:
             state.light = Light.ERROR
-            # 记账，等确认。已有一个待确认的就累加次数，不重置时间——
-            # 否则"每 120 秒失败一次"会无限期推后首次确认。
-            pending = state.pending_failures.get(kind)
+            pending = state.pending_failures.get(key)
             if pending is None:
-                state.pending_failures[kind] = [signal.at, 1]
+                state.pending_failures[key] = [signal.at, 1]
             else:
                 pending[1] += 1
 
-        for threshold in self._config.retry_escalate_at:
-            if streak_n < threshold or threshold in state.retry_reported:
-                continue
-            state.retry_reported.add(threshold)
-            state.light = Light.ERROR
-            notice = self._emit(
-                state, signal.at,
-                role=Role.OUTCOME, light=Light.ERROR,
-                fingerprint=f"retry|{state.agent}|{state.session}|{kind}|{threshold}",
-                headline=f"{self._who(state)} 在兜圈子",
-                detail=(f"{kind or '同一步'} 连续失败 {streak_n} 次，"
-                        "它可能在原地打转" + _subagent_clause(state, kind)),
-                spoken=self._says(
-                    state, f"在兜圈子，同一步连着失败 {streak_n} 次。"),
-                kind=kind,
-            )
-            if notice is not None:
-                notices.append(notice)
+        # 空 kind 不知道是不是“同一步”，不能升级成兜圈子。
+        if kind:
+            for threshold in self._config.retry_escalate_at:
+                marker = (key, threshold)
+                if streak_n < threshold or marker in state.retry_reported:
+                    continue
+                state.retry_reported.add(marker)
+                last = state.failure_notified.get(key)
+                if (key in state.reported_incidents and last is not None
+                        and signal.at - last < self._config.fail_coalesce_seconds):
+                    continue
+                state.light = Light.ERROR
+                voice = (state.last_failure_voice_at == 0.0
+                         or signal.at - state.last_failure_voice_at
+                         >= self._config.fail_coalesce_seconds)
+                notice = self._emit(
+                    state, signal.at,
+                    role=Role.OUTCOME, light=Light.ERROR,
+                    fingerprint=(f"retry|{state.agent}|{state.session}|{kind}|"
+                                 f"{subagent}|{threshold}"),
+                    headline=f"{self._who(state)} 在兜圈子",
+                    detail=(f"{kind} 连续失败 {streak_n} 次，"
+                            "它可能在原地打转" + _subagent_clause(state, kind, subagent)),
+                    spoken=self._says(
+                        state, f"在兜圈子，同一步连着失败 {streak_n} 次。"),
+                    kind=kind,
+                    voice_allowed=voice,
+                )
+                if notice is not None:
+                    notices.append(notice)
+                    state.reported_incidents.add(key)
+                    state.failure_notified[key] = signal.at
+                    if voice:
+                        state.failure_voice_at[key] = signal.at
+                        state.last_failure_voice_at = signal.at
         return notices
 
     def _confirm_failures(self, state: SessionState,
                           now: float) -> list[Notice]:
-        """确认窗口过了还没恢复的失败，这才开口。
-
-        **这是"失败不立刻播"的另一半。** 只在 `tick()` 里跑——
-        和未回包一样，它没有事件触发源（恢复与否要等下一件事发生）。
-        """
+        """确认窗口过了还没恢复的失败，才发一条主通知。"""
         cfg = self._config
         notices: list[Notice] = []
-        for kind in sorted(state.pending_failures):
-            first_at, count = state.pending_failures[kind]
+        for key in sorted(state.pending_failures):
+            kind, subagent = key
+            first_at, count = state.pending_failures[key]
             if now - first_at < cfg.failure_confirm_seconds:
                 continue
-            # 先删再发：发不出去（被去重挡了）也不该赖在原地
-            del state.pending_failures[kind]
+            del state.pending_failures[key]
+            # 同一 incident 已经报过“兜圈子”，不再补一条“出事了”。
+            if key in state.reported_incidents:
+                continue
+            voice = (state.last_failure_voice_at == 0.0
+                     or now - state.last_failure_voice_at >= cfg.fail_coalesce_seconds)
             notice = self._emit(
                 state, now,
                 role=Role.OUTCOME, light=Light.ERROR,
-                fingerprint=f"fail|{state.agent}|{state.session}|{kind}",
+                fingerprint=f"fail|{state.agent}|{state.session}|{kind}|{subagent}",
                 window=cfg.fail_coalesce_seconds,
                 headline=f"{self._who(state)} 出事了",
                 detail=f"{kind or '有一步'} 执行失败，它没自己恢复",
                 spoken=self._says(state, "出事了，它没自己恢复。"),
                 kind=kind,
+                voice_allowed=voice,
             )
             if notice is not None:
                 notices.append(notice)
+                state.reported_incidents.add(key)
+                state.failure_notified[key] = now
+                if voice:
+                    state.failure_voice_at[key] = now
+                    state.last_failure_voice_at = now
         return notices
 
+    def _wait_for_input(self, state: SessionState, at: float, *,
+                        has_round: bool) -> None:
+        """显式回合结束：立即显示等你输入，完成播报再等短静默确认。"""
+        if state.light in (Light.ERROR, Light.STOPPED) or state.pending_failures:
+            return
+        state.light = Light.WAITING
+        state.waiting_kind = "input"
+        state.waiting_action_id = None
+        state.waiting_episode = None
+        state.waiting_escalated = False
+        # 真实 Claude end_turn 会依次产生 boundary + waiting_input：前者
+        # 已经设好 30 秒完成确认，后者只负责立即显示「等你输入」，不能把
+        # 这个计时清空，否则会退回 boundary_round_seconds=600 秒。
+        # 只有显式 boundary 才启动计时；单独的 waiting_input 不启动。
+        if has_round:
+            state.completion_due_at = at + self._config.completion_quiet_seconds
+
     def _on_boundary(self, state: SessionState, signal: Signal) -> list[Notice]:
+        # 网关每一行成功请求都映射 turn_end；它不是 Claude 的回合结束，
+        # 不能把会话切成“等你输入”或重置完成确认。
+        if signal.source_type == "proxy_request_logs":
+            # 网关成功请求说明模型调用已恢复；清掉同一请求尚未确认的
+            # 失败和跨来源去重记忆，避免纯文字重试成功后补报「出事」。
+            state.pending_failures.pop(("模型请求", ""), None)
+            state.last_model_failure = None
+            if state.light is Light.ERROR and not state.pending_failures:
+                state.light = Light.RUNNING
+            return []
+        if signal.subagent_id:
+            # 子代理也写 end_turn，但它不代表父会话在等用户输入。
+            state.subagent_seen[signal.subagent_id] = signal.at
+            return []
         # 「间隔不够就不说」那道闸**不在这里**，在 ``_settle_finished_round``
         # （按 ``last_event_at`` 安静多久判）。理由不变：低于
         # ``boundary_round_seconds`` 的"跑完了"是噪音，不是进度。
@@ -735,7 +817,8 @@ class ProgressTracker:
         # 任何工具调用。按累计 actions 判时这道门永远开着——于是每个网关请求
         # 都算"一轮"，rounds 被撑到 703（真机：694 行网关记录）。
         if state.round_actions <= 0:
-            # 不设 IDLE：这一轮刚结束，下一轮可能下一秒就开始。
+            # 纯文字回合也显示等你输入，但不播“共 0 步”。
+            self._wait_for_input(state, signal.at, has_round=False)
             return []
 
         state.rounds += 1
@@ -781,25 +864,45 @@ class ProgressTracker:
                             signal.at)
         state.round_kinds = {}
         state.round_actions = 0
-        # 灯不设 IDLE：真正闲着是由 _tick_one 按时间判的。
+        self._wait_for_input(state, signal.at, has_round=True)
         return []
 
     def _on_waiting(self, state: SessionState, signal: Signal) -> list[Notice]:
-        # 每个"等你" episode 只报一次。已经在等就不是新 episode。
-        if state.waiting_episode is not None:
+        if signal.subagent_id:
+            state.subagent_seen[signal.subagent_id] = signal.at
+            return []
+        kind = signal.waiting_kind or "approval"
+        if kind == "input":
+            self._wait_for_input(state, signal.at, has_round=False)
+            return []
+        if state.waiting_episode is not None and state.waiting_kind == kind:
             return []
         state.waiting_episode = signal.at
         state.waiting_escalated = False
+        state.waiting_kind = kind
+        state.waiting_action_id = signal.waiting_action_id
+        state.completion_due_at = None
         state.light = Light.WAITING
+        if kind == "plan_review":
+            headline = f"{self._who(state)} 计划已写好"
+            detail = "请回到 Claude Code 审阅计划，确认后再继续"
+            spoken = self._says(state, "计划写好了，回到 Claude Code 审阅吧。")
+        elif kind == "question":
+            headline = f"{self._who(state)} 有问题等你回答"
+            detail = "请回到 Claude Code 回答它的问题"
+            spoken = self._says(state, "有问题等你回答，回到 Claude Code 吧。")
+        else:
+            headline = f"{self._who(state)} 在等你"
+            detail = signal.reason or "它停在那儿，需要你处理才能继续"
+            spoken = self._says(state, "在等你，它停住了。")
         notice = self._emit(
             state, signal.at,
             role=Role.WAITING, light=Light.WAITING,
-            fingerprint=f"wait|{state.agent}|{state.session}",
-            headline=f"{self._who(state)} 在等你",
-            detail=signal.reason or "它停在那儿，需要你处理才能继续",
-            # 原因**刻意不进语音**：它是自由文本（审批那条路会带 judge_reason），
-            # 长度与内容都不可控，而念出来的东西必须短。要原因去看聊天文字。
-            spoken=self._says(state, "在等你，它停住了。"),
+            fingerprint=(f"wait|{state.agent}|{state.session}|{kind}|"
+                         f"{signal.waiting_action_id or ''}"),
+            headline=headline,
+            detail=detail,
+            spoken=spoken,
         )
         return [notice] if notice is not None else []
 
@@ -829,7 +932,7 @@ class ProgressTracker:
     def _emit(self, state: SessionState, at: float, *, role: Role,
               light: Light, fingerprint: str, headline: str, detail: str,
               kind: str = "", window: float | None = None,
-              spoken: str = "") -> Notice | None:
+              spoken: str = "", voice_allowed: bool = True) -> Notice | None:
         """构造一条通知，过三道闸：默认开关、指纹去重。
 
         返回 None 表示"这条不该开口"。**三道闸任何一道挡住都返回 None**，
@@ -844,7 +947,7 @@ class ProgressTracker:
         previous = state.fingerprints.get(fingerprint)
         if previous is not None:
             span = window if window is not None else self._config.fail_coalesce_seconds
-            if at - previous < span:
+            if at - previous < span and voice_allowed:
                 return None
 
         state.fingerprints[fingerprint] = at
@@ -855,7 +958,7 @@ class ProgressTracker:
             workspace=state.workspace,
             headline=headline, detail=detail,
             at=at, fingerprint=fingerprint, kind=kind,
-            spoken=spoken,
+            spoken=spoken, voice_allowed=voice_allowed,
         )
 
 

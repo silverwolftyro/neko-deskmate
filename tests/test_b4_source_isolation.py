@@ -20,8 +20,9 @@ import sqlite3
 import time
 from pathlib import Path
 
-import plugin.plugins.agent_deskmate as module
 import pytest
+
+import plugin.plugins.agent_deskmate as module
 from plugin.plugins.agent_deskmate import (
     SOURCE_ERROR_LOG_EVERY,
     AgentDeskmatePlugin,
@@ -96,6 +97,7 @@ class WatcherHost:
     _ensure_watchers = AgentDeskmatePlugin._ensure_watchers
     _poll_source = AgentDeskmatePlugin._poll_source
     _poll_once = AgentDeskmatePlugin._poll_once
+    _drain_session_ends = AgentDeskmatePlugin._drain_session_ends
     _sync_tracker_config = AgentDeskmatePlugin._sync_tracker_config
     _sync_merge_window = AgentDeskmatePlugin._sync_merge_window
     _feed_tracker = AgentDeskmatePlugin._feed_tracker
@@ -126,6 +128,7 @@ class WatcherHost:
         self._tracker = ProgressTracker()
         self._tracker_cfg = None
         self._pending_pushes: list = []
+        self._session_end_queue = queue.SimpleQueue()
         self.logger = ListLogger()
         self.push_message = RecordingPush()
         # 审批网关没起来 → 没有会话被阻塞（真插件 _approval 的初值是 None）。

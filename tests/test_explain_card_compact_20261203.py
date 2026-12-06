@@ -175,6 +175,7 @@ def test_explain_html_hides_unsure_and_generic_noise() -> None:
     assert "是否必要" not in markup
     assert "无法判断" not in markup
     assert "复核说明" not in markup
+    assert "任务说明" not in markup
     assert "与初始任务" not in markup
     assert "允许后" not in markup
     assert "模型给的理由" not in markup
@@ -207,6 +208,28 @@ def test_model_and_rule_conflict_are_both_visible() -> None:
     assert "无法判断" not in markup
 
 
+def test_fallback_rule_conclusion_maps_internal_values_to_plain_copy() -> None:
+    """展示层把内部判定值换成人话，记录里的值保持不变。"""
+    for internal, display in (
+        ("建议拒绝", "建议先别执行"),
+        ("谨慎确认", "请先确认"),
+        ("需你确认", "需要你确认"),
+    ):
+        explanation = explain_request(
+            tool_name="Bash", tool_summary="Bash: rm -rf build/",
+            working_directory=r"D:\repo", rule="delete", severity="critical",
+            command="rm -rf build/", analysis=analyze_command("rm -rf build/"))
+        explanation.update({
+            "rule_conclusion": internal,
+            "review_state": "fallback",
+            "review_model_recommendation": "",
+        })
+        markup = build_explain_html(explanation)
+        assert f"风险提示：{display}" in markup
+        assert f"本地规则：{internal}" not in markup
+        assert explanation["rule_conclusion"] == internal
+
+
 def test_model_deny_conflicts_with_rule_continue_at_the_top() -> None:
     explanation = explain_request(
         tool_name="Bash",
@@ -224,7 +247,7 @@ def test_model_deny_conflicts_with_rule_continue_at_the_top() -> None:
         "review_reason": "与用户当前任务无关",
     })
     markup = build_explain_html(explanation)
-    assert "需你确认：规则与模型冲突" in markup
+    assert "需要你确认：规则与模型意见不同" in markup
 
 
 def test_incomplete_model_warning_is_not_hidden() -> None:
@@ -361,6 +384,7 @@ def test_cmd_delayed_expansion_target_is_not_reported_missing() -> None:
 def test_parent_relative_target_is_not_claimed_inside_workspace() -> None:
     scope = scope_line(translate("rm -rf ../definitely-missing-neko-691"), r"D:\workspace\N.E.K.O")
     assert "工作目录之内" not in scope
+    assert "当前目录之内" not in scope
     assert "之外" in scope or "不确定" in scope
 
 

@@ -232,3 +232,37 @@ def refine_with_relay(health: HookHealth, *, script: str | None,
         )
 
     return health
+
+
+def classify_session_end_hook(installed: dict[str, Any] | None, *,
+                              target: str, expected_port: int) -> HookHealth:
+    """SessionEnd 单独体检；缺失不否定审批 hook 可用。"""
+    if installed is None:
+        return HookHealth(
+            state=MISSING, tone="warning",
+            title="会话关闭状态未连接",
+            detail="重新连接 Claude Code 后，手动关闭会话才会显示“已关闭”，不会误报未回包。",
+            action="hook_install",
+            log_method="warning",
+            log_message="Claude Code settings 里没有 SessionEnd hook（{}），关闭状态未确认",
+            log_args=(target,),
+        )
+    if installed.get("port") != int(expected_port):
+        return HookHealth(
+            state=PORT_MISMATCH, tone="warning",
+            title="关闭提醒连接已过期",
+            detail="重新连接 Claude Code，补齐会话关闭状态通知。",
+            action="hook_install",
+            log_method="warning",
+            log_message="SessionEnd hook 端口不一致（{}，应为 {}），请重新连接",
+            log_args=(installed.get("port"), expected_port),
+        )
+    return HookHealth(
+        state=OK, tone="success",
+        title="关闭状态已连接",
+        detail="手动关闭会话会显示“已关闭”。",
+        action=None,
+        log_method="info",
+        log_message="SessionEnd hook 已连接（{}）",
+        log_args=(target,),
+    )

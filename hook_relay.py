@@ -451,6 +451,23 @@ def _forward(port: str, body: bytes, token: str, *,
     _emit(decision)
 
 
+def _forward_session_end(port: str, body: bytes, token: str) -> None:
+    """SessionEnd 不需要决定；任何结果都输出空对象并退出 0。"""
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/hook/session-end",
+        data=body,
+        headers={"Content-Type": "application/json",
+                 HEALTH_TOKEN_HEADER: token},
+        method="POST",
+    )
+    try:
+        with _OPENER.open(request, timeout=2.0) as response:
+            response.read(MAX_HEALTH_BYTES)
+    except Exception:  # noqa: BLE001  会话关闭通知绝不能阻断 Claude 退出
+        pass
+    _emit({})
+
+
 def main(argv: list[str]) -> int:
     if "--selfcheck" in argv:
         _emit({"ok": True, "script": __file__})
@@ -484,7 +501,14 @@ def main(argv: list[str]) -> int:
     if not _alive(port, token):
         _emit({})
         return 0
-    _forward(port, body, token)
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        payload = {}
+    if isinstance(payload, dict) and payload.get("hook_event_name") == "SessionEnd":
+        _forward_session_end(port, body, token)
+    else:
+        _forward(port, body, token)
     return 0
 
 

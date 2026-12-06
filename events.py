@@ -28,7 +28,7 @@ from typing import Any, Iterable
 
 from pydantic import BaseModel, Field, model_validator
 
-# 统一事件的四种类型（任务书规定的枚举，不自创）
+# 统一事件类型。waiting / waiting_input 用于把 Agent 自己的交互引导回会话。
 EVENT_TOOL_USE = "tool_use"
 EVENT_TURN_END = "turn_end"
 EVENT_ERROR = "error"
@@ -36,7 +36,10 @@ EVENT_ERROR = "error"
 # ——30 个转录文件里 3724 个 tool_result 块，其中 is_error=true 有 161 个。
 # 「命令失败了但没报 error」这种最常见的失败，之前一条都看不见。
 EVENT_TOOL_RESULT = "tool_result"
-EVENT_TYPES = (EVENT_TOOL_USE, EVENT_TURN_END, EVENT_ERROR, EVENT_TOOL_RESULT)
+EVENT_WAITING = "waiting"
+EVENT_WAITING_INPUT = "waiting_input"
+EVENT_TYPES = (EVENT_TOOL_USE, EVENT_TURN_END, EVENT_ERROR, EVENT_TOOL_RESULT,
+               EVENT_WAITING, EVENT_WAITING_INPUT)
 
 # summary 里工具输入摘要的最大长度。命令可能含敏感信息，一律截断。
 #
@@ -428,10 +431,12 @@ def parse_transcript_line(line: str) -> list[UnifiedEvent]:
             if not isinstance(block, dict) or block.get("type") != "tool_use":
                 continue
             name = str(block.get("name") or "")
+            interaction = name in {"ExitPlanMode", "AskUserQuestion"}
             events.append(UnifiedEvent(
-                event=EVENT_TOOL_USE,
+                event=EVENT_WAITING if interaction else EVENT_TOOL_USE,
                 tool=name or None,
-                summary=_tool_summary(name, block.get("input")),
+                summary=("等待用户回到 Agent 交互" if interaction
+                         else _tool_summary(name, block.get("input"))),
                 # 完整命令单独放一份：summary 截断后规则会漏判长命令里的 rm
                 command=_full_command(name, block.get("input")),
                 tool_use_id=_clean(block.get("id")),
@@ -441,6 +446,8 @@ def parse_transcript_line(line: str) -> list[UnifiedEvent]:
     if message.get("stop_reason") == "end_turn":
         events.append(UnifiedEvent(event=EVENT_TURN_END, tool=None,
                                    summary="这一轮说完了", **common))
+        events.append(UnifiedEvent(event=EVENT_WAITING_INPUT, tool=None,
+                                   summary="等待用户输入", **common))
     return events
 
 

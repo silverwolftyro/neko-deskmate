@@ -184,6 +184,7 @@ _STATUS = {
     "error": ("出事了", "err"),
     "idle": ("闲着", "idle"),
     "done": ("已完成", "done"),
+    "stopped": ("已关闭", "idle"),
 }
 
 
@@ -261,6 +262,7 @@ class SessionCard:
     #: 所以"点了跳前台"这条路插件侧走不通，能做的就是把命令摆在这儿让用户
     #: 自己复制——总比给一串看不出是谁的 8 位哈希强。
     resume: str = ""
+    waiting_kind: str = ""
 
     @property
     def waiting(self) -> bool:
@@ -287,7 +289,7 @@ class SessionCard:
                 # 这三个也必须进签名：它们变了屏幕上那一行就变了
                 # （「正在执行 Bash」出现/消失、目录换了、命令文案换了），
                 # 不进签名就不会重画——和 0.6.31 修的年龄冻结同一类病。
-                self.doing, self.resume, self.workspace)
+                self.doing, self.resume, self.workspace, self.waiting_kind)
 
 
 @dataclass(frozen=True)
@@ -374,7 +376,8 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
             cards.append(SessionCard(agent=key[0], session=key[1],
                                      status="waiting", elapsed=0.0,
                                      summary="", approvals=rows,
-                                     resume=_resume_command(key[0], key[1])))
+                                     resume=_resume_command(key[0], key[1]),
+                                     waiting_kind="approval"))
             continue
         elapsed = max(0.0, now - float(getattr(state, "last_event_at", 0) or 0))
         light = str(getattr(getattr(state, "light", ""), "value",
@@ -401,6 +404,7 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
             workspace=str(getattr(state, "workspace", "") or ""),
             doing=_doing_now(state),
             resume=_resume_command(key[0], key[1]),
+            waiting_kind=str(getattr(state, "waiting_kind", "") or ""),
         ))
 
     # 有待决的排前面；同一档里**风险最高的排最前**，再按等待时间。
@@ -419,7 +423,9 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
                     3 if row.target_missing else risk_rank.get(row.risk, 98)
                     for row in card.approvals))
 
-    cards.sort(key=lambda c: (not c.waiting, card_risk(c), -c.elapsed))
+    # 已关闭会话仍可见，但不能把仍运行/等待的会话挤出版面。
+    cards.sort(key=lambda c: (c.status == "stopped", not c.waiting,
+                              card_risk(c), -c.elapsed))
     return tuple(cards[:max_sessions])
 
 
@@ -547,7 +553,10 @@ def build_waiting_html(state: WaitingState) -> str:
     # 一次只展开第一张待审批卡（风险最高 / 最旧），其余折成一行。
     # SDK 视图没有 JavaScript 运行时，所以不做"点开"假交互——
     # 展开哪张由后端按风险与等待时间决定，用户看这一张就够。
-    expanded = bool(state.cards and state.cards[0].waiting)
+    first = state.cards[0] if state.cards else None
+    expanded = bool(first and (first.waiting or (
+        first.status == "waiting"
+        and first.waiting_kind in {"plan_review", "question"})))
     body = "".join(
         _session_html(card, expanded=(expanded and index == 0))
         for index, card in enumerate(state.cards)
@@ -574,6 +583,9 @@ def _cwd_html(path: str) -> str:
 
 def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
     label, css = _STATUS.get(card.status, _STATUS["idle"])
+    if card.status == "waiting":
+        label = {"input": "等你输入", "plan_review": "计划待审阅",
+                 "question": "等你回答"}.get(card.waiting_kind, label)
     who = f"{html.escape(card.agent or '未知')}"
     short = card.session[:8]
     if short:
@@ -603,6 +615,10 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
         else:
             risk_badge = ""
         detail = card.doing or card.summary
+        if not detail and card.waiting_kind == "plan_review":
+            detail = "计划已写好 · 回到 Claude Code 审阅"
+        elif not detail and card.waiting_kind == "question":
+            detail = "有问题 · 回到 Claude Code 回答"
         summary = f" · {html.escape(detail)}" if detail else ""
         return (
             f'<div class="session collapsed {css}">'
@@ -620,6 +636,14 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
                  if meta else "")
     doing_html = (f'<p class="doing">{html.escape(card.doing)}</p>'
                   if card.doing else "")
+    guidance_html = ""
+    if card.status == "waiting" and card.waiting_kind in {"plan_review", "question"}:
+        action = ("审阅计划" if card.waiting_kind == "plan_review" else "回答问题")
+        guidance_html = (
+            f'<p class="doing">请回到 Claude Code {action}：'
+            f'<code>{html.escape(card.resume)}</code></p>'
+            if card.resume else
+            f'<p class="doing">请回到 Claude Code {action}</p>')
     where_html = _cwd_html(card.workspace)
     asks = "".join(_ask_html(row) for row in card.approvals)
     real_high_risk = any(
@@ -632,7 +656,7 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
     all_dry = bool(card.approvals) and all(row.dry_run for row in card.approvals)
     all_missing = bool(card.approvals) and all(row.target_missing for row in card.approvals)
     if real_high_risk:
-        risk_html = '<div class="risk-banner">本地规则：建议拒绝</div>'
+        risk_html = '<div class="risk-banner">风险提示：建议先别执行</div>'
     elif all_dry:
         risk_html = '<div class="notice-banner">只预览，不删除。</div>'
     elif all_missing:
@@ -640,13 +664,13 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
     elif any(row.opaque_target or row.uncertain for row in card.approvals):
         risk_html = '<div class="notice-banner">目标或命令不确定，先确认。</div>'
     elif any(not row.dry_run and not row.target_missing for row in card.approvals):
-        risk_html = '<div class="notice-banner">本地规则：谨慎确认。</div>'
+        risk_html = '<div class="notice-banner">风险提示：请先确认。</div>'
     else:
         risk_html = ""
     return (f'<div class="session expanded {css}">'
             f'<p class="who">{who}'
             f'<span class="badge {css}">{label}</span></p>'
-            f"{risk_html}{doing_html}{meta_html}{where_html}{asks}</div>")
+            f"{risk_html}{doing_html}{guidance_html}{meta_html}{where_html}{asks}</div>")
 
 
 def _ask_html(row: ApprovalRow) -> str:
@@ -697,5 +721,5 @@ def build_waiting_summary(state: WaitingState) -> str:
     if state.count:
         return (f"{state.count} 个审批在等你 · 最久的已等 "
                 f"{_elapsed(state.oldest_age)}")
-    running = len(state.cards)
+    running = sum(card.status == "running" for card in state.cards)
     return f"{running} 个会话在跑" if running else "没有在跑的会话"

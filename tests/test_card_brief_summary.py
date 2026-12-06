@@ -83,7 +83,7 @@ def test_unknown_commands_are_reported_as_a_count_not_as_text() -> None:
     """
     html = _card(command="foobar x && baz y")
     assert ("⚠️ 要运行 2 条命令，暂未识别出具体动作；"
-            "请看执行内容预览和「这是什么」") in html
+            "先看下面要执行的内容，再点「这是什么」") in html
     assert 'class="act"' in html
     # 老实现的「未识别的命令：<原文>」整句不许回主卡
     assert "未识别的命令" not in html
@@ -93,7 +93,7 @@ def test_a_single_unknown_command_uses_the_singular() -> None:
     """N==1 时说「它」，不说「它们」——单复数别糊弄。"""
     html = _card(command="foobar x")
     assert ("⚠️ 要运行 1 条命令，暂未识别出具体动作；"
-            "请看执行内容预览和「这是什么」") in html
+            "先看下面要执行的内容，再点「这是什么」") in html
     assert "要运行 2 条命令" not in html
 
 

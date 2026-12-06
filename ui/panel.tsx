@@ -310,12 +310,12 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
 
   const onInstallHook = async () => {
     const ok = await confirm({
-      title: t("panel.action.install", { defaultValue: "装配" }) + " hook",
+      title: "连接 Claude Code",
       message:
         "会写入 Claude Code 的 ~/.claude/settings.json（写之前先备份），" +
-        "并重启 Claude Code 后生效。插件没启动时中继输出空对象，" +
-        "Claude Code 回退原生权限弹窗，不会卡住你。",
-      confirmLabel: t("panel.action.install", { defaultValue: "装配" }),
+        "连接审批请求与会话关闭状态。重启 Claude Code 后生效；" +
+        "插件没启动时会交还给 Claude Code 原生权限弹窗，不会卡住你。",
+      confirmLabel: "连接",
     })
     if (!ok) return
     try {
@@ -328,7 +328,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       const msg =
         res && typeof res === "object" && "message" in res
           ? String((res as any).message)
-          : "已装配。重启 Claude Code 后生效。"
+          : "已连接。重启 Claude Code 后生效。"
       toast.success(msg)
     } catch (err: any) {
       toast.error(installErrorText(err, running))
@@ -559,7 +559,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
             tone={hookTone}
             label={
               hook.state === "ok"
-                ? t("panel.hook.ok", { defaultValue: "已装配" })
+                ? t("panel.hook.ok", { defaultValue: "已连接" })
                 : t("panel.hook.broken", { defaultValue: "需要装配" })
             }
           />
@@ -608,7 +608,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     <Inline gap="sm">
       {hasAction("hook_install") && hook.state !== "ok" ? (
         <Button tone="primary" onClick={onInstallHook} disabled={!running}>
-          {t("panel.action.install", { defaultValue: "装配" })} hook
+          连接 Claude Code
         </Button>
       ) : null}
       {/* Codex 那条并排：两个 agent 各写一个文件、各有一道授信门，
@@ -767,7 +767,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       <Stack gap="sm">
         <Text>
           {t("panel.onboarding.hint", {
-            defaultValue: "先确认插件在运行、审批 Hook 已装配，再让 Agent 触发一次真实审批。",
+            defaultValue: "先确认插件在运行、审批连接已就绪，再让 Agent 触发一次真实审批。",
           })}
         </Text>
         <Inline gap="sm">
@@ -791,11 +791,11 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
               ? t("panel.onboarding.done", { defaultValue: "已完成" })
               : t("panel.onboarding.todo", { defaultValue: "待完成" })}
           />
-          <Text>{t("panel.onboarding.step_hook", { defaultValue: "审批 Hook 已装配" })}</Text>
+          <Text>{t("panel.onboarding.step_hook", { defaultValue: "审批连接已就绪" })}</Text>
         </Inline>
         <Text>
           {t("panel.onboarding.step_hook_hint", {
-            defaultValue: "点上面的装配按钮；Codex 需另外完成装配与授信，并重启对应 Agent。",
+            defaultValue: "点上面的连接按钮；Codex 需要另外授权并重启。",
           })}
         </Text>
         <Inline gap="sm">
@@ -1094,7 +1094,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       {hasAction("settings_set_explain_context") ? (
         <Card
           title={t("panel.settings.explain_context", {
-            defaultValue: "复核时附带任务上下文",
+            defaultValue: "解释时参考任务上下文",
           })}
         >
           <Stack gap="sm">
@@ -1105,7 +1105,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
                 onClick={() => onSetExplainContext(false)}
               >
                 {t("panel.settings.explain_context.off", {
-                  defaultValue: "关闭，不读转录",
+                  defaultValue: "关闭，不读取对话记录",
                 })}
               </Button>
               <Button
@@ -1114,7 +1114,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
                 onClick={() => onSetExplainContext(true)}
               >
                 {t("panel.settings.explain_context.on", {
-                  defaultValue: "开启，附带任务上下文",
+                  defaultValue: "已开启，解释时参考任务上下文",
                 })}
               </Button>
             </Inline>
@@ -1123,17 +1123,17 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
               label={
                 state.explain_include_context
                   ? t("panel.settings.explain_context.on", {
-                      defaultValue: "开启，附带任务上下文",
+                      defaultValue: "已开启，解释时参考任务上下文",
                     })
                   : t("panel.settings.explain_context.off", {
-                      defaultValue: "关闭，不读转录",
+                      defaultValue: "关闭，不读取对话记录",
                     })
               }
             />
             <Text>
               {t("panel.settings.explain_context_help", {
                 defaultValue:
-                  "支持 Claude Code 与 Codex。开启后只读 hook 指定转录的尾部并定位当前调用，把你的最近真实消息和 agent 调用前说明（各至多 500 字）发给复核模型；不保存、不缓存、不写盘。关闭时完全不读转录文件。",
+                  "支持 Claude Code 与 Codex。开启后，解释时会参考你最近的消息和 Agent 调用前的说明（各最多 500 字）；不保存、不缓存、不写盘。关闭时不读取对话记录。",
               })}
             </Text>
           </Stack>

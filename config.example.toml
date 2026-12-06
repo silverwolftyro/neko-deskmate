@@ -78,6 +78,9 @@ wait_escalate_seconds = 180
 unclosed_action_seconds = 300
 # 两轮之间安静这么久算上一轮结束了；那一轮里还没回包的动作不再算卡住。
 boundary_round_seconds = 600
+# Claude 明确结束一个回合后，先显示“等你输入”；安静这么久再播报一次完成。
+# 期间有新活动就取消，下一次回合结束重新计时。独立于上面的旧边界门槛。
+completion_quiet_seconds = 30
 # 「这一轮跑完了」要不要说。**默认开**（2026-11-26 起）。
 # 契约层原本默认关，理由是"每一轮结束都响，正是训练用户忽略插件的那个"——
 # 但跑完时 Yui 说一声是这个插件的正事，所以产品默认反过来了。
@@ -164,12 +167,12 @@ auto_decide = "off"
 auto_decide_max_severity = "notice"
 
 # 「这是什么」讲多细：brief（只讲结论与最坏结果）|
-# standard（加上范围与规则判据，默认）| detailed（再叠加模型给的理由与依据）。
+# standard（加上范围与风险提示，默认）| detailed（再叠加模型给的理由与依据）。
 explain_verbosity = "standard"
 
-# Claude Code / Codex：复核时附带任务上下文。开启后只读 hook 提供的
-# transcript_path 尾部 256 KiB，定位当前调用，并把最近真实用户消息与调用前
-# 说明（各至多 500 字）发给复核模型；不保存、不缓存、不写盘。关闭时完全不读。
+# Claude Code / Codex：解释时参考任务上下文。开启后只读取当前会话尾部，
+# 定位本次调用，并把最近真实用户消息与调用前说明（各至多 500 字）发给模型；
+# 不保存、不缓存、不写盘。关闭时不读取对话记录。
 explain_include_context = false
 
 # 播报方式：false（默认）= ai_behavior="blind"，只出文字，角色不开口；

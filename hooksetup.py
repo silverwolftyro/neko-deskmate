@@ -35,8 +35,10 @@ from typing import Any
 
 # Claude Code 的 PermissionRequest 事件名。
 EVENT_NAME = "PermissionRequest"
+SESSION_END_EVENT_NAME = "SessionEnd"
 # 我们那条 hook 的标记。卸载与重复装配都靠它识别"这是我的"。
 RELAY_MARKER = "neko-deskmate-approval-relay"
+SESSION_END_MARKER = "neko-deskmate-session-end-relay"
 RELAY_SCRIPT_NAME = "hook_relay.py"
 RELAY_TOKEN_FILENAME = ".agent_deskmate-relay-token"
 # 老形状（5a 之前）的 http hook：直接挂回环地址 + onFailure:"block"。
@@ -66,6 +68,7 @@ HOOK_TYPE = "command"
 # 万一 command hook 的默认值是 60s，570s 的审批窗口会先被砍断，
 # 症状是"卡片还没点，Claude Code 那边已经报超时了"——那种故障极难归因。
 HOOK_TIMEOUT_SECONDS = 600
+SESSION_END_TIMEOUT_SECONDS = 10
 
 
 def settings_path() -> Path:
@@ -194,7 +197,8 @@ def relay_command(relay_path: Any, port: int) -> str:
     return relay_command_for(RELAY_INTERPRETER, str(Path(relay_path)), port)
 
 
-def relay_command_for(interpreter: str, script: str, port: int) -> str:
+def relay_command_for(interpreter: str, script: str, port: int, *,
+                     marker: str = RELAY_MARKER) -> str:
     """Claude Code 与 Codex 共用的 fail-open hook 命令。
 
     ``script`` 由调用方按目标平台预先转好正斜杠或反斜杠；这里不再用
@@ -203,7 +207,7 @@ def relay_command_for(interpreter: str, script: str, port: int) -> str:
     ``||``——Git Bash 与 cmd 对退出语义不同，不能把正确性押在壳上。
     """
     return (f'{interpreter} -c "{RELAY_RUNNER}" "{script}" '
-            f"{int(port)} --marker {RELAY_MARKER}")
+            f"{int(port)} --marker {marker}")
 
 
 def _split_command_tokens(text: str) -> list[str]:
@@ -283,7 +287,8 @@ def parse_relay_command(command: Any) -> dict[str, Any]:
 
 def is_ours(command: Any) -> bool:
     """这条 command hook 是不是我们装的。按标记认，不按端口认——端口会变。"""
-    return isinstance(command, str) and RELAY_MARKER in command
+    return isinstance(command, str) and (RELAY_MARKER in command
+                                         or SESSION_END_MARKER in command)
 
 
 def is_our_hook(hook: Any) -> bool:
@@ -340,11 +345,11 @@ def read_settings(path: Any) -> tuple[dict[str, Any], str]:
     return data, error
 
 
-def _entries_of(data: dict[str, Any]) -> list[Any]:
+def _entries_of(data: dict[str, Any], event: str = EVENT_NAME) -> list[Any]:
     hooks = data.get("hooks")
     if not isinstance(hooks, dict):
         return []
-    entries = hooks.get(EVENT_NAME)
+    entries = hooks.get(event)
     return list(entries) if isinstance(entries, list) else []
 
 
@@ -365,7 +370,8 @@ def _strip_our_hooks(entries: list[Any]) -> tuple[list[Any], int]:
     return kept, removed
 
 
-def installed_hook(path: Any, data_dir: Any) -> dict[str, Any] | None:
+def installed_hook(path: Any, data_dir: Any, *,
+                  event: str = EVENT_NAME) -> dict[str, Any] | None:
     """已装配的那条 hook 的详情；没装过返回 None。
 
     **两种形状都认**（``is_our_hook``）：command 带标记 / 老的 http 指向本机。
@@ -380,7 +386,7 @@ def installed_hook(path: Any, data_dir: Any) -> dict[str, Any] | None:
     data, error = read_settings(path)
     if error:
         return None
-    for entry in _entries_of(data):
+    for entry in _entries_of(data, event):
         if not isinstance(entry, dict):
             continue
         for hook in entry.get("hooks") or []:
@@ -517,25 +523,28 @@ def _strip_ours(path: Path, backup_dir: Any) -> tuple[int, Path | None, str]:
     if error:
         return 0, None, error
     hooks = data.get("hooks")
-    if not isinstance(hooks, dict) or EVENT_NAME not in hooks:
+    if not isinstance(hooks, dict):
         return 0, None, ""
-    kept, removed = _strip_our_hooks(_entries_of(data))
-    if removed == 0:
+    total = 0
+    for event in (EVENT_NAME, SESSION_END_EVENT_NAME):
+        kept, removed = _strip_our_hooks(_entries_of(data, event))
+        total += removed
+        if kept:
+            hooks[event] = kept
+        else:
+            hooks.pop(event, None)
+    if total == 0:
         return 0, None, ""
     backup = _backup(path, backup_dir) if backup_dir is not None else None
     if path.is_file() and backup_dir is not None and backup is None:
         return 0, None, "备份失败，拒绝修改 settings"
-    if kept:
-        hooks[EVENT_NAME] = kept
-    else:
-        del hooks[EVENT_NAME]
-        if not hooks:
-            data.pop("hooks", None)
+    if not hooks:
+        data.pop("hooks", None)
     try:
         _write_atomic(path, data, expected_bytes=original_bytes)
     except OSError as exc:
         return 0, backup, f"写不进 {path}（{type(exc).__name__}）：{exc}"
-    return removed, backup, ""
+    return total, backup, ""
 
 
 def install_hook(plugin_dir: Any, port: int, *, settings: Any = None,
@@ -588,6 +597,15 @@ def install_hook(plugin_dir: Any, port: int, *, settings: Any = None,
                     "hooks": [{"type": HOOK_TYPE, "command": command,
                                "timeout": HOOK_TIMEOUT_SECONDS}]})
     hooks[EVENT_NAME] = entries
+    end_entries, end_replaced = _strip_our_hooks(
+        _entries_of(data, SESSION_END_EVENT_NAME))
+    end_command = relay_command_for(
+        RELAY_INTERPRETER, str(target), int(port), marker=SESSION_END_MARKER)
+    end_entries.append({"matcher": "", "hooks": [{
+        "type": HOOK_TYPE, "command": end_command,
+        "timeout": SESSION_END_TIMEOUT_SECONDS,
+    }]})
+    hooks[SESSION_END_EVENT_NAME] = end_entries
 
     try:
         _write_atomic(path, data, expected_bytes=original_bytes)
@@ -614,10 +632,11 @@ def install_hook(plugin_dir: Any, port: int, *, settings: Any = None,
     return {
         "ok": True, "action": "install", "settings_file": str(path),
         "backup": str(backup) if backup else None,
-        "command": command, "port": int(port),
+        "command": command, "session_end_command": end_command, "port": int(port),
         "relay_file": str(target),
         "entries_for_event": len(entries),
         "replaced_here": replaced,
+        "session_end_replaced": end_replaced,
         "cleaned_elsewhere": cleaned,
         "note": ("已写入。重启 Claude Code 后生效；插件没启动时中继会输出空对象，"
                  "Claude Code 回退原生权限弹窗，不会卡住你。"),
@@ -634,47 +653,45 @@ def _is_our_entry(entry: dict[str, Any]) -> bool:
     for hook in entry.get("hooks") or []:
         if is_our_hook(hook):
             return True
-    return RELAY_MARKER in json.dumps(entry, ensure_ascii=False)
+    packed = json.dumps(entry, ensure_ascii=False)
+    return RELAY_MARKER in packed or SESSION_END_MARKER in packed
 
 
 def uninstall_hook(*, settings: Any = None,
-              backup_dir: Any = None) -> dict[str, Any]:
-    """把中继 hook 从 settings.json 里摘掉。别人的 hook 一律不动。"""
+                   backup_dir: Any = None) -> dict[str, Any]:
+    """把本方 hook 从 settings.json 里摘掉。别人的 hook 一律不动。"""
     path = Path(settings) if settings is not None else settings_path()
     data, original_bytes, error = _read_settings_bytes(path)
     if error:
         return {"ok": False, "action": "uninstall", "settings_file": str(path),
                 "reason": error}
-
     hooks = data.get("hooks")
-    if not isinstance(hooks, dict) or EVENT_NAME not in hooks:
+    if not isinstance(hooks, dict):
         return {"ok": True, "action": "uninstall", "settings_file": str(path),
                 "removed": 0, "note": "本来就没装，什么都不用做"}
-
-    kept, removed = _strip_our_hooks(_entries_of(data))
-
+    removed = 0
+    for event in (EVENT_NAME, SESSION_END_EVENT_NAME):
+        kept, count = _strip_our_hooks(_entries_of(data, event))
+        removed += count
+        if kept:
+            hooks[event] = kept
+        else:
+            hooks.pop(event, None)
     if removed == 0:
         return {"ok": True, "action": "uninstall", "settings_file": str(path),
                 "removed": 0, "note": "没找到我们装的那条，可能已被手工删除"}
-
     backup = _backup(path, backup_dir) if backup_dir is not None else None
     if path.is_file() and backup_dir is not None and backup is None:
         return {"ok": False, "action": "uninstall", "settings_file": str(path),
                 "removed": 0, "reason": "备份失败，拒绝修改 settings"}
-    if kept:
-        hooks[EVENT_NAME] = kept
-    else:
-        del hooks[EVENT_NAME]
-        if not hooks:
-            data.pop("hooks", None)
-
+    if not hooks:
+        data.pop("hooks", None)
     try:
         _write_atomic(path, data, expected_bytes=original_bytes)
     except OSError as exc:
         return {"ok": False, "action": "uninstall", "settings_file": str(path),
                 "reason": f"写不进 {path}（{type(exc).__name__}）：{exc}",
                 "backup": str(backup) if backup else None}
-
     return {
         "ok": True, "action": "uninstall", "settings_file": str(path),
         "removed": removed, "backup": str(backup) if backup else None,

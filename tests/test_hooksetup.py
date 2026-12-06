@@ -22,6 +22,7 @@ import types
 from pathlib import Path
 
 import pytest
+
 from plugin.plugins.agent_deskmate import (
     AgentDeskmatePlugin,
     hooksetup,
@@ -337,7 +338,7 @@ def test_uninstall_removes_only_ours(settings: Path, backups: Path) -> None:
     result = uninstall_hook(settings=settings, backup_dir=backups)
 
     assert result["ok"] is True
-    assert result["removed"] == 1
+    assert result["removed"] == 2
     entries = _entries(settings)
     assert len(entries) == 1
     assert entries[0]["hooks"][0]["command"] == "echo 别人的"
@@ -373,7 +374,7 @@ def test_uninstall_recognises_our_entry_after_the_plugin_moved(
 
     result = uninstall_hook(settings=settings, backup_dir=backups)
 
-    assert result["removed"] == 1
+    assert result["removed"] == 2
     assert _entries(settings) == []
 
 

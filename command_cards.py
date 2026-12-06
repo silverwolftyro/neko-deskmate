@@ -150,7 +150,7 @@ def all_action_phrases_from_analysis(analysis: CommandAnalysis) -> list[str]:
 
 # B7：这两句是"说不出具体内容"时的占位。它们不许出现在卡片上——
 # 用户读到的是没有信息量的一句话，而它占的位置本可以放有用的东西。
-# 真正影响判定的那句（"这个文件在它的工作目录之外"）**不算**占位，照常显示。
+# 真正影响判定的那句（"这个文件在它的当前目录之外"）**不算**占位，照常显示。
 NON_SPECIFIC_SCOPES = frozenset({
     "看不出它会影响哪些文件",
     "影响范围不止一个文件",
@@ -205,9 +205,9 @@ def scope_line(facts: CommandFacts, working_directory: str | None) -> str:
                 for target in targets
             )
             if outside:
-                return "至少一个目标在工作目录之外"
+                return "至少一个目标在当前目录之外"
             if uncertain:
-                return "影响范围包含工作目录外或不确定目标"
+                return "影响范围包含当前目录外或不确定目标"
         return "影响多个目标，范围不止一个文件"
     target = targets[0] if targets else ""
     if not target:
@@ -215,15 +215,15 @@ def scope_line(facts: CommandFacts, working_directory: str | None) -> str:
     if _is_system_path(target):
         return "这是系统目录，改坏了系统起不来"
     if not working_directory:
-        return "不知道它的工作目录，说不清在不在范围内"
+        return "不知道它的当前目录，说不清在不在范围内"
     if not _is_absolute(target):
         if ".." in target.replace("\\", "/").split("/"):
-            return "这个目标在工作目录之外或范围不确定"
+            return "这个目标在当前目录之外或范围不确定"
         # 普通相对路径：相对于会话的工作目录，所以算在内
-        return "在它的工作目录之内，含它下面的所有内容" \
-            if "目录" in facts.action else "在它的工作目录之内"
+        return "在它的当前目录之内，含它下面的所有内容" \
+            if "目录" in facts.action else "在它的当前目录之内"
     inside = _under(target, working_directory)
-    where = "在它的工作目录之内" if inside else "这个文件在它的工作目录之外"
+    where = "在它的当前目录之内" if inside else "这个文件在它的当前目录之外"
     # 递归删除时补一句"含子目录"——影响面和单文件不一样
     return (f"{where}，含它下面的所有内容"
             if "目录" in facts.action else where)
@@ -234,7 +234,7 @@ def scope_line(facts: CommandFacts, working_directory: str | None) -> str:
 # 用户原话：第一行必须是能扫读的事实摘要，不是「建议拒绝 / 属于高风险」。
 # 理由：用户要决策的是「这个文件删了要不要紧」，不是「这条被标了什么档」。
 #
-# 形态：``删除文件：<目标>（本会话工作目录内 · 不递归 · 13 B · 未被 git 跟踪）``
+# 形态：``删除文件：<目标>（当前目录内 · 不递归 · 13 B · 未被 git 跟踪）``
 # 括号里是**这条请求独有**的判据；每张卡都重复的那句话（"高风险"）不放这里。
 #
 # **只描述能从命令本身推出来的事实，不碰文件系统**：本模块是纯函数层，
@@ -281,7 +281,7 @@ def _compact_qualifiers(facts: CommandFacts, scope: str,
     if "系统目录" in scope:
         out.append("系统目录")
     elif working_directory:
-        out.append("本会话工作目录内" if "之内" in scope else "工作目录之外")
+        out.append("当前目录内" if "之内" in scope else "当前目录之外")
     # 递不递归只对删除类有意义（用户示例：`删 1 个文件 · 不递归`——
     # 那是在说"只动这一个，不殃及里面"）。非删除动作提它是句废话。
     if "删除" in facts.action:

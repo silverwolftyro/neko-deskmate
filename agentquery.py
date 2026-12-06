@@ -128,6 +128,7 @@ _STATUS_WORDS = {
     "waiting": "在等人",
     "error": "出事了",
     "idle": "闲着",
+    "stopped": "已关闭",
 }
 
 
@@ -298,6 +299,10 @@ def summarize(*, sessions: list, approvals: list, notices: list,
             agent = str(getattr(state, "agent", "") or "未知")
             light = _light_of(state)
             status = _STATUS_WORDS.get(light, light)
+            if light == "waiting":
+                status = {"input": "等你输入", "plan_review": "计划待审阅",
+                          "question": "等你回答"}.get(
+                              getattr(state, "waiting_kind", ""), status)
             age = now - float(getattr(state, "last_event_at", 0) or 0)
             kinds = getattr(state, "round_kinds", None) or {}
             tally = ", ".join(

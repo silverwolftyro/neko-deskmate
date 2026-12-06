@@ -10,6 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+
 from plugin.plugins.agent_deskmate import hookhealth
 from plugin.plugins.agent_deskmate.hookhealth import (
     COMMAND_OUTDATED,
@@ -24,6 +25,7 @@ from plugin.plugins.agent_deskmate.hookhealth import (
     SCRIPT_MISSING,
     SERVICE_DOWN,
     classify_hook,
+    classify_session_end_hook,
     refine_with_relay,
 )
 from plugin.plugins.agent_deskmate.hooksetup import RELAY_INTERPRETER, relay_command_for
@@ -259,3 +261,12 @@ def test_service_down_is_not_an_install_problem() -> None:
     assert SERVICE_DOWN != OK
     # 面板对任何非 ok 状态都会着色，所以它必须有个能看的标题
     assert SERVICE_DOWN
+
+
+def test_session_end_health_is_separate_from_approval_health() -> None:
+    missing = classify_session_end_hook(None, target=TARGET, expected_port=48921)
+    assert missing.state == MISSING
+    assert missing.tone == "warning"
+    connected = classify_session_end_hook(
+        {"port": 48921}, target=TARGET, expected_port=48921)
+    assert connected.state == OK

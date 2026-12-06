@@ -18,11 +18,11 @@
 - 确认 Python 3 已在 `PATH` 上，且命令名 `python` 可用（当前 hook 自检固定调用 `python`）。
 - 启动后打开同桌猫面板，确认状态显示运行中。
 
-## 装配
+## 连接
 
-1. Claude Code 在同桌猫面板点击「装配审批 Hook」；Codex 点击「装配并授信」。
-2. 装配会自检中继脚本；自检失败时不会写入配置。
-3. Claude Code 只修改用户级 `~/.claude/settings.json`；Codex 写 `~/.codex/hooks.json` 与对应授信记录。两者写入前都会备份，并只替换同桌猫自己的 hook。
+1. Claude Code 在同桌猫面板点击「连接 Claude Code」；Codex 点击「装配并授信」。
+2. 连接时会自检中继脚本；自检失败时不会写入配置。
+3. Claude Code 只修改用户级 `~/.claude/settings.json`（审批与 SessionEnd 关闭提醒）；Codex 写 `~/.codex/hooks.json` 与对应授信记录。两者写入前都会备份，并只替换同桌猫自己的 hook。
 
 > **升级后必须重新装配 hook。** Claude Code 与 Codex 的 hook 命令都参与各自配置识别；Codex 还会把命令内容计入授信哈希，因此重新装配后要再次授信，并重启对应 Agent。只升级插件而保留旧 hook，不能保证新兜底与安全边界生效。Claude Code 面板现在会把旧 runner 形状标为“hook 命令形态过期”，不再误报健康。
 
@@ -39,7 +39,7 @@ Codex 侧同理：只有进入 Codex `PermissionRequest` hook 的请求才会来
 
 ## 自检
 
-1. 在同桌猫面板查看插件状态与 hook 状态。
+1. 在同桌猫面板查看插件状态与审批连接状态。
 2. 在 Claude Code 触发一次普通权限请求。
 3. 预期：N.E.K.O 弹出同桌猫审批卡；拒绝或允许后，Agent 能继续。
 4. 插件未启动或中继异常时，会回退到 Agent 原生权限流程，不会静默放行。
@@ -47,7 +47,7 @@ Codex 侧同理：只有进入 Codex `PermissionRequest` hook 的请求才会来
 
 ## 卸载
 
-1. Codex 在同桌猫面板点击「卸载 Codex 审批 hook」。Claude Code 在插件管理器中打开「同桌猫」详情，进入「入口点」，找到「卸载审批 hook」并点击「触发」（需插件正在运行）。Codex 卸载会同时清理对应授信记录，其他 hook 与配置不动。
+1. Codex 在同桌猫面板点击「卸载 Codex 审批 hook」。Claude Code 在插件管理器中打开「同桌猫」详情，进入「入口点」，找到「断开 Claude Code」并点击「触发」（需插件正在运行）。Codex 卸载会同时清理对应授信记录，其他 hook 与配置不动。
 2. 再在插件管理器中卸载同桌猫。
 3. 确认 Claude Code 与 Codex 都已恢复原生权限流程，并重启对应 Agent。
 
@@ -68,9 +68,9 @@ Codex 侧同理：只有进入 Codex `PermissionRequest` hook 的请求才会来
 
 ## 常见问题
 
-- **装好了但不弹卡**：先确认插件已启动，再点「装配审批 Hook」，然后重启 Claude Code。
-- **提示找不到 python**：让命令名固定为 `python` 的可执行文件在 `PATH` 上可用，再重新装配；只安装 `python3` 命令不够。
-- **想恢复原生权限**：分别卸载 Claude Code / Codex 的审批 hook，再重启对应 Agent。
+- **连接好了但不弹卡**：先确认插件已启动，再点「连接 Claude Code」，然后重启 Claude Code。
+- **提示找不到 python**：让命令名固定为 `python` 的可执行文件在 `PATH` 上可用，再重新连接；只安装 `python3` 命令不够。
+- **想恢复原生权限**：分别断开 Claude Code / Codex 的审批连接，再重启对应 Agent。
 - **复杂命令经常询问**：这是保守设计；解析不确定或高风险命令不会自动放行。
 
 ## 模型审查性能参考

@@ -324,12 +324,12 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
 
   const onInstallHook = async () => {
     const ok = await confirm({
-      title: t("panel.action.install", { defaultValue: "装配" }) + " hook",
+      title: "Connect Claude Code",
       message:
         "会写入 Claude Code 的 ~/.claude/settings.json（写之前先备份），" +
-        "并重启 Claude Code 后生效。插件没启动时中继输出空对象，" +
-        "Claude Code 回退原生权限弹窗，不会卡住你。",
-      confirmLabel: t("panel.action.install", { defaultValue: "装配" }),
+        "连接审批请求与会话关闭状态。重启 Claude Code 后生效；" +
+        "插件没启动时会交还给 Claude Code 原生权限弹窗，不会卡住你。",
+      confirmLabel: "Connect",
     })
     if (!ok) return
     try {
@@ -342,7 +342,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       const msg =
         res && typeof res === "object" && "message" in res
           ? String((res as any).message)
-          : "已装配。重启 Claude Code 后生效。"
+          : "Connected. Restart Claude Code to apply."
       toast.success(msg)
     } catch (err: any) {
       toast.error(installErrorText(err, running))
@@ -579,7 +579,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
             tone={hookTone}
             label={
               hook.state === "ok"
-                ? t("panel.hook.ok", { defaultValue: "已装配" })
+                ? t("panel.hook.ok", { defaultValue: "Connected" })
                 : t("panel.hook.broken", { defaultValue: "需要装配" })
             }
           />
@@ -629,7 +629,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     <Inline gap="sm">
       {hasAction("hook_install") && hook.state !== "ok" ? (
         <Button tone="primary" onClick={onInstallHook} disabled={!running}>
-          {t("panel.action.install", { defaultValue: "装配" })} hook
+          Connect Claude Code
         </Button>
       ) : null}
       {/* The Codex one sits next to it: each agent writes its own file and
@@ -778,65 +778,65 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
 
   const hookReady = hook.state === "ok" || codexStatus?.state === "ready"
   const onboardingCard = (
-    <Card title={t("panel.onboarding.title", { defaultValue: "三步开始使用" })}>
+    <Card title={t("panel.onboarding.title", { defaultValue: "Get started in three steps" })}>
       <Stack gap="sm">
         <Text>
           {t("panel.onboarding.hint", {
-            defaultValue: "先确认插件在运行、审批 Hook 已装配，再让 Agent 触发一次真实审批。",
+            defaultValue: "Confirm the plugin is running and the approval connection is ready, then let your Agent trigger one real approval.",
           })}
         </Text>
         <Inline gap="sm">
           <StatusBadge
             tone={running ? "success" : "warning"}
             label={running
-              ? t("panel.onboarding.done", { defaultValue: "已完成" })
-              : t("panel.onboarding.todo", { defaultValue: "待完成" })}
+              ? t("panel.onboarding.done", { defaultValue: "Done" })
+              : t("panel.onboarding.todo", { defaultValue: "To do" })}
           />
-          <Text>{t("panel.onboarding.step_running", { defaultValue: "插件已启动" })}</Text>
+          <Text>{t("panel.onboarding.step_running", { defaultValue: "Plugin started" })}</Text>
         </Inline>
         <Text>
           {t("panel.onboarding.step_running_hint", {
-            defaultValue: "没在运行时，先去插件管理器启动同桌猫。",
+            defaultValue: "If it is not running, start Deskmate from the plugin manager first.",
           })}
         </Text>
         <Inline gap="sm">
           <StatusBadge
             tone={hookReady ? "success" : "warning"}
             label={hookReady
-              ? t("panel.onboarding.done", { defaultValue: "已完成" })
-              : t("panel.onboarding.todo", { defaultValue: "待完成" })}
+              ? t("panel.onboarding.done", { defaultValue: "Done" })
+              : t("panel.onboarding.todo", { defaultValue: "To do" })}
           />
-          <Text>{t("panel.onboarding.step_hook", { defaultValue: "审批 Hook 已装配" })}</Text>
+          <Text>{t("panel.onboarding.step_hook", { defaultValue: "Approval connection ready" })}</Text>
         </Inline>
         <Text>
           {t("panel.onboarding.step_hook_hint", {
-            defaultValue: "点上面的装配按钮；Codex 需另外完成装配与授信，并重启对应 Agent。",
+            defaultValue: "Use the connect button above. Codex needs its own authorization step and restart.",
           })}
         </Text>
         <Inline gap="sm">
           <StatusBadge
             tone={receivedRequest ? "success" : "warning"}
             label={receivedRequest
-              ? t("panel.onboarding.done", { defaultValue: "已完成" })
-              : t("panel.onboarding.todo", { defaultValue: "待完成" })}
+              ? t("panel.onboarding.done", { defaultValue: "Done" })
+              : t("panel.onboarding.todo", { defaultValue: "To do" })}
           />
-          <Text>{t("panel.onboarding.step_request", { defaultValue: "已收到一次真实审批" })}</Text>
+          <Text>{t("panel.onboarding.step_request", { defaultValue: "One real approval received" })}</Text>
         </Inline>
         <Text>
           {t("panel.onboarding.step_request_hint", {
-            defaultValue: "让 Agent 触发一次普通权限请求；测试卡不算真实审批。",
+            defaultValue: "Let your Agent trigger a normal permission request. A test card does not count.",
           })}
         </Text>
         {hasAction("onboarding_test_card") ? (
           <Button onClick={onSendTestCard} disabled={!running || sendingTestCard}>
             {sendingTestCard
-              ? t("panel.onboarding.sending", { defaultValue: "发送中…" })
-              : t("panel.onboarding.send_test", { defaultValue: "弹一张测试卡" })}
+              ? t("panel.onboarding.sending", { defaultValue: "Sending…" })
+              : t("panel.onboarding.send_test", { defaultValue: "Show a test card" })}
           </Button>
         ) : null}
         <Text>
           {t("panel.onboarding.test_note", {
-            defaultValue: "测试卡只验证聊天卡能否弹出，不代表 Agent 审批链路已经打通；重载插件后，真实审批计数会重置。",
+            defaultValue: "The test card only verifies chat-card display; it does not prove the Agent approval path works. Reloading the plugin resets the real-approval count.",
           })}
         </Text>
       </Stack>
@@ -1112,7 +1112,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       {hasAction("settings_set_explain_context") ? (
         <Card
           title={t("panel.settings.explain_context", {
-            defaultValue: "Include task context in review",
+            defaultValue: "Use task context in explanations",
           })}
         >
           <Stack gap="sm">
@@ -1123,7 +1123,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
                 onClick={() => onSetExplainContext(false)}
               >
                 {t("panel.settings.explain_context.off", {
-                  defaultValue: "Off, do not read transcripts",
+                  defaultValue: "Off, do not read conversation records",
                 })}
               </Button>
               <Button
@@ -1132,7 +1132,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
                 onClick={() => onSetExplainContext(true)}
               >
                 {t("panel.settings.explain_context.on", {
-                  defaultValue: "On, include task context",
+                  defaultValue: "On, use task context in explanations",
                 })}
               </Button>
             </Inline>
@@ -1141,17 +1141,17 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
               label={
                 state.explain_include_context
                   ? t("panel.settings.explain_context.on", {
-                      defaultValue: "On, include task context",
+                      defaultValue: "On, use task context in explanations",
                     })
                   : t("panel.settings.explain_context.off", {
-                      defaultValue: "Off, do not read transcripts",
+                      defaultValue: "Off, do not read conversation records",
                     })
               }
             />
             <Text>
               {t("panel.settings.explain_context_help", {
                 defaultValue:
-                  "Claude Code and Codex. When on, review reads only the tail of the hook-provided transcript, locates the current call, and sends your latest real message and the agent's preceding explanation (up to 500 characters each) to the review model. Nothing is saved or cached. When off, transcripts are not read.",
+                  "Claude Code and Codex. When on, explanations can use your latest message and the agent's preceding explanation (up to 500 characters each). Nothing is saved or cached. When off, conversation records are not read.",
               })}
             </Text>
           </Stack>

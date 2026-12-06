@@ -40,6 +40,7 @@ def test_missing_target_card_leads_with_fact_and_has_no_generic_outcome(tmp_path
     assert "允许 → 执行这次操作" not in html
     assert "拒绝 → 这次调用不执行" not in html
     assert "工作目录之外" not in html
+    assert "当前目录之外" not in html
     assert "不可恢复" not in html
 
 
@@ -75,7 +76,7 @@ def test_multi_target_delete_does_not_get_false_reassurance(tmp_path) -> None:
         working_directory=str(tmp_path), command=command, rule="delete",
         risk="critical", action_class=ACTION_CLASS_IRREVERSIBLE,
     )
-    assert "本地规则：建议拒绝" in html
+    assert "风险提示：建议先别执行" in html
 
 
 def test_hub_missing_target_uses_neutral_badge_not_high_risk_banner() -> None:

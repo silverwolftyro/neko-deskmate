@@ -24,6 +24,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+
 from plugin.plugins.agent_deskmate.waiting_view import (
     IDLE_AFTER_SECONDS,
     MAX_SESSIONS,
@@ -426,7 +427,7 @@ def test_irreversible_warn_is_expanded_before_recoverable_critical() -> None:
     assert cards[0].session == "b"
     html = build_waiting_html(_state(cards))
     assert html.count('class="session expanded') == 1
-    assert "本地规则：建议拒绝" in html
+    assert "风险提示：建议先别执行" in html
 
 
 def test_a_recoverable_notice_request_has_no_banner() -> None:
@@ -734,3 +735,14 @@ def test_a_high_risk_row_keeps_once_allow_and_explain() -> None:
     assert "once_r1" in keys
     assert any(k.startswith("deny_") for k in keys)
     assert any(k.startswith("explain_") for k in keys)
+
+
+def test_stopped_sessions_do_not_push_active_sessions_out_of_the_card() -> None:
+    cards = session_cards(
+        approvals=[],
+        sessions=[_session(session="old", light="running", age=60),
+                  _session(session="closed", light="stopped", age=1)],
+        now=NOW,
+        max_sessions=1,
+    )
+    assert [card.session for card in cards] == ["old"]

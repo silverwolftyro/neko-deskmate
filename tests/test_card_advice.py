@@ -243,7 +243,7 @@ def test_successful_advice_survives_the_whole_card_path() -> None:
             rule="", severity="warn", command="ls",
             conclusion=pending.advice["conclusion"],
             advice_state=pending.advice["state"])
-        assert explanation["conclusion"] == f"模型的判断：{CONCLUSION_ALLOW}"
+        assert explanation["conclusion"] == f"模型建议：{CONCLUSION_ALLOW}"
         # 动作行以 ⚠️ 开头（这条是未识别命令，所以走兜底文案）
         assert "⚠️" in html
         # B7：认不出命令时后果/范围都是空话，**两行都不上卡片**
@@ -463,7 +463,7 @@ def test_every_known_state_renders_a_legal_conclusion() -> None:
             conclusion=CONCLUSION_ALLOW, advice_state=state,
             model_note=(advice_text(state) if state != ADVICE_STATE_READY else ""))
         if state == ADVICE_STATE_READY:
-            assert f"模型的判断：{CONCLUSION_ALLOW}" == explanation.get("conclusion"), state
+            assert f"模型建议：{CONCLUSION_ALLOW}" == explanation.get("conclusion"), state
         else:
             # 建议层不就绪 → 没有结论，也**没有结论行**
             assert "conclusion" not in explanation, (
@@ -772,7 +772,7 @@ def test_short_command_card_stays_clean() -> None:
             command="rm -rf build/",
             conclusion=pending.advice["conclusion"],
             advice_state=pending.advice["state"])
-        assert explanation["conclusion"] == f"模型的判断：{CONCLUSION_ALLOW}"
+        assert explanation["conclusion"] == f"模型建议：{CONCLUSION_ALLOW}"
     finally:
         server.shutdown()
         server.server_close()
@@ -847,7 +847,7 @@ def test_explain_card_shows_a_short_command_and_keeps_the_plain_lines() -> None:
 
         assert len(ctx.cards) == 2
         html = ctx.cards[1]["html"]
-        # 短命令没有“完整命令”折叠块，但必须出现在执行内容预览里。
+        # 短命令没有“完整命令”折叠块，但必须出现在它准备执行里。
         assert 'class="cmd"' not in html
         assert _html.escape("rm -rf ~", quote=True) in html
         # 原文不替代人话——三句照旧，用户照样能决定。
@@ -962,7 +962,7 @@ def test_a_deny_on_a_critical_request_still_shows_deny() -> None:
             command="rm -rf build/",
             conclusion=pending.advice["conclusion"],
             advice_state=pending.advice["state"])
-        assert explanation["conclusion"] == f"模型的判断：{CONCLUSION_DENY}"
+        assert explanation["conclusion"] == f"模型建议：{CONCLUSION_DENY}"
         assert not pending.advice["conflict"]
     finally:
         server.shutdown()

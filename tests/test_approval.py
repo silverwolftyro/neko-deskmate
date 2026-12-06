@@ -26,6 +26,7 @@ import urllib.request
 from pathlib import Path
 
 import pytest
+
 from plugin.plugins.agent_deskmate.approval import (
     ACTION_APPROVE,
     ACTION_AUTH_CANCEL,
@@ -59,6 +60,7 @@ from plugin.plugins.agent_deskmate.approval import (
     ENTRY_DECIDE,
     ENTRY_EXPLAIN,
     HOOK_PATH,
+    SESSION_END_PATH,
     TIER_EXTREME,
     TIER_UNKNOWN,
     WARNING_BANNER,
@@ -1446,6 +1448,19 @@ def test_payload_without_session_still_works(port: int) -> None:
 
 # ── HTTP 边界 ───────────────────────────────────────────────────────────────
 
+def test_session_end_route_calls_handler_without_creating_pending(port: int) -> None:
+    seen = []
+    gateway = _gateway(port, session_end_handler=lambda *args: seen.append(args))
+    try:
+        status, body = _post(port, {"session_id": "s1", "reason": "prompt_input_exit"},
+                             path=SESSION_END_PATH)
+        assert status == 200 and body == {"ok": True}
+        assert seen == [("claude-code", "s1", "prompt_input_exit")]
+        assert gateway.undecided_count() == 0
+    finally:
+        gateway.stop()
+
+
 def test_wrong_path_is_404(port: int) -> None:
     gateway = _gateway(port)
     try:
@@ -1677,7 +1692,7 @@ def test_every_card_the_user_can_see_has_no_internal_words() -> None:
 
 
 def test_card_shows_the_raw_command_in_its_preview() -> None:
-    """执行内容预览必须让用户看见原文，且只出现一次。"""
+    """它准备执行必须让用户看见原文，且只出现一次。"""
     text = _visible(_card(command="rm -rf D:/other/dir"))
     assert "rm -rf D:/other/dir" in text
     assert text.count("rm -rf") == 1
@@ -1693,7 +1708,7 @@ def test_card_scope_detects_a_system_directory() -> None:
 
 def test_card_scope_says_inside_the_working_directory() -> None:
     html = _card(command="rm -rf D:/demo/build")
-    assert "本会话工作目录内" in html
+    assert "当前目录内" in html
     assert "范围：" not in html
 
 
@@ -1729,7 +1744,7 @@ def test_card_highlights_high_risk_in_red() -> None:
     """
     html = _card(action_class=ACTION_CLASS_IRREVERSIBLE)
     assert 'class="risk"' in html
-    assert "本地规则：建议拒绝" in html
+    assert "风险提示：建议先别执行" in html
     assert "任何配置都不会" not in html
     assert "永远不会" not in html
 
@@ -1821,7 +1836,7 @@ def test_explain_delete_leads_with_facts_not_a_verdict() -> None:
     assert "删除" in explanation["verdict"]
     assert "x" in explanation["verdict"]
     # 括号里跟的是这条请求独有的判据，不是每张卡都重复的那句话
-    assert "工作目录" in explanation["verdict"]
+    assert "当前目录" in explanation["verdict"]
     assert "高风险。" not in explanation["verdict"]
     assert "当前请求正在等待你确认" in explanation["extra"]
 
@@ -1922,7 +1937,7 @@ def test_explain_html_escapes() -> None:
 def test_reassuring_facts_are_split_out_of_why(tmp_path: Path) -> None:
     """缺陷一：「不递归」和文件大小曾排在「为什么拦你」里。
 
-    真机那条是「工作目录之外；不递归；不可恢复；8.1 KiB」——一条抬高风险、
+    真机那条是「当前目录之外；不递归；不可恢复；8.1 KiB」——一条抬高风险、
     一条让人安心，并列在一行里读起来自相矛盾。现在拆成两行。
     """
     target = tmp_path / "activity.xlsx"
@@ -1939,7 +1954,7 @@ def test_reassuring_facts_are_split_out_of_why(tmp_path: Path) -> None:
     assert "KiB" in explanation["also"]
     assert "KiB" not in explanation["why"]
     # 在工作目录内是好事，不是拦你的理由
-    assert "本会话工作目录内" in explanation["also"]
+    assert "当前目录内" in explanation["also"]
 
 
 def test_being_inside_the_working_directory_is_not_a_reason_to_stop(
@@ -1957,12 +1972,12 @@ def test_being_inside_the_working_directory_is_not_a_reason_to_stop(
         tool_name="Bash", tool_summary=f"Bash: rm -f {target}",
         working_directory=str(tmp_path), rule="delete", severity="critical",
         command=f"rm -f {target}")
-    assert "本会话工作目录内" not in explanation["why"]
+    assert "当前目录内" not in explanation["why"]
     assert explanation["why"], "没有抬高风险的判据时 why 该是空的"
 
 
 def test_the_verdict_is_not_hidden_inside_details() -> None:
-    """缺陷二：「模型的判断」曾折在折叠块里，等于几乎看不到。
+    """缺陷二：「模型建议」曾折在折叠块里，等于几乎看不到。
 
     它可能恰恰是用户最想看的那句。现在渲染在 ask 之后、细节之前——
     仍然排在"你自己要判断什么"后面（0.6.24：结论是别人的判断，
@@ -1973,7 +1988,7 @@ def test_the_verdict_is_not_hidden_inside_details() -> None:
         working_directory=r"D:\demo", rule="delete", severity="critical",
         command="rm -rf build/", model_reason="只读命令，无副作用",
         conclusion=CONCLUSION_DENY, advice_state=ADVICE_STATE_READY)
-    assert explanation["conclusion"], "这条用例没产出模型的判断，测试没意义"
+    assert explanation["conclusion"], "这条用例没产出模型建议，测试没意义"
     html = build_explain_html(explanation)
     head, _, details = html.partition("<details>")
     assert explanation["conclusion"] in head, "结论被折进 details 了"
@@ -1983,7 +1998,7 @@ def test_the_verdict_is_not_hidden_inside_details() -> None:
 
 
 def test_no_advice_means_no_verdict_line() -> None:
-    """没拿到模型建议时，「模型的判断」整行不出现。
+    """没拿到模型建议时，「模型建议」整行不出现。
 
     建议层降级（没 key / 没签字 / 调用失败 / 状态未知）时说"建议允许"
     是替用户省掉最不该省的那一步。这条守着新位置没把闸门绕过去。
@@ -2020,7 +2035,7 @@ def test_the_bottom_line_does_not_repeat_no_recycle_bin(tmp_path: Path) -> None:
     # 但两种情况下第一行都不该出现"没有回收站"——does 那一行已经说了。
     assert explanation["bottom_line"] in (
         "删了就找不回来。", "它不在你的项目里。")
-    assert "工作目录之外" in explanation["why"]
+    assert "当前目录之外" in explanation["why"]
 
 
 def test_a_long_path_is_not_reported_as_missing(tmp_path: Path) -> None:

@@ -235,7 +235,7 @@ def test_card_and_gate_agree_on_the_same_command(tmp_path) -> None:
     cases = (("rm -rf src", False), ("rm -rf ../other", True))
     for command, outside in cases:
         facts = local_facts_for(_record(command, cwd))
-        assert ("在工作目录外" in facts) is outside, facts
+        assert ("在当前目录外" in facts) is outside, facts
         assert (tier_for_command(command, cwd) == TIER_EXTREME) is outside, command
 
 

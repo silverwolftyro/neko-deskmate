@@ -67,7 +67,8 @@ LIGHT_IDLE = "idle"        # 静默：没有未闭环的事
 LIGHT_RUNNING = "running"  # 🟢 在跑
 LIGHT_WAITING = "waiting"  # 🟡 在等你
 LIGHT_ERROR = "error"      # 🔴 出事了
-LIGHTS = (LIGHT_IDLE, LIGHT_RUNNING, LIGHT_WAITING, LIGHT_ERROR)
+LIGHT_STOPPED = "stopped"  # ⚪ 已关闭（含用户主动退出）
+LIGHTS = (LIGHT_IDLE, LIGHT_RUNNING, LIGHT_WAITING, LIGHT_ERROR, LIGHT_STOPPED)
 
 
 class Light(str, Enum):
@@ -75,6 +76,7 @@ class Light(str, Enum):
     RUNNING = LIGHT_RUNNING
     WAITING = LIGHT_WAITING
     ERROR = LIGHT_ERROR
+    STOPPED = LIGHT_STOPPED
 
 
 # ── 字段长度上限 ──────────────────────────────────────────────────────────
@@ -127,13 +129,18 @@ class Signal:
     # 「在兜圈子」原来只能说到会话一级，而本机一个会话挂 26 个子代理时，
     # 那句话等于没说（2026-11-29 真机截图反馈）。
     #
-    # 空串 = 父会话自己的事件。**只有 action / outcome 有意义**——
-    # 边界是会话级的，挂个子代理 id 上去会让人以为那一轮是它自己的。
+    # 空串 = 父会话自己的事件。action / outcome 用它指名失败链；
+    # waiting / boundary 用它识别子代理回合，避免误改成父会话等待状态。
     subagent_id: str = ""
     # P1c：这次失败是**插件自己的闸门造成的**（审批到期/拒绝后 Claude 收到的
     # 那条 tool_result is_error）。 tracker 只闭环、不当成 Agent 的失败记账。
     # 默认 False——绝大多数失败都是真实的，需要调用方显式指认。
     self_inflicted: bool = False
+    # 等待类型与关联工具调用：只用于把 Agent 自己的交互引导回对应会话。
+    waiting_kind: str = ""
+    waiting_action_id: str | None = None
+    # 来源类型用于同一模型请求在转录与网关两侧去重。
+    source_type: str = ""
 
     def __post_init__(self) -> None:
         role = self.role
@@ -162,16 +169,16 @@ class Signal:
         if self.reason is not None:
             _require_text("reason", self.reason, REASON_MAX, allow_empty=False)
         _require_text("kind", self.kind, KIND_MAX, allow_empty=True)
-        # 子代理 id 只在 action / outcome 上有意义（边界是会话级的）。
+        # 子代理 id 在动作与回合边界上都有意义。
         # 不限长度上限不行吗——不行，它要进通知文案与指纹，
         # 一个几百字节的怪值会把通知撑变形。
         if self.subagent_id:
             _require_text("subagent_id", self.subagent_id, KIND_MAX,
                           allow_empty=False)
-            if self.role not in (Role.ACTION, Role.OUTCOME):
+            if self.role not in (Role.ACTION, Role.OUTCOME,
+                                 Role.WAITING, Role.BOUNDARY):
                 raise ValueError(
-                    f"subagent_id 只有 action / outcome 有意义，"
-                    f"{self.role.value} 上不许填")
+                    f"subagent_id 在 {self.role.value} 上没有意义")
 
         # 字段归属：只有该用它的角色能填。这是"结构即约束"的一部分——
         # 一条 action 上挂个 ok=True 是适配器写错了，让它当场炸，
@@ -181,6 +188,16 @@ class Signal:
         if self.action_id is not None and role not in (Role.ACTION, Role.OUTCOME):
             raise ValueError(
                 f"action_id 只有 action / outcome 有意义，{role.value} 上不许填")
+        if self.waiting_kind:
+            _require_text("waiting_kind", self.waiting_kind, KIND_MAX,
+                          allow_empty=False)
+            if role is not Role.WAITING:
+                raise ValueError("waiting_kind 只有 waiting 有意义")
+        if self.waiting_action_id is not None:
+            _require_text("waiting_action_id", self.waiting_action_id,
+                          SESSION_MAX, allow_empty=False)
+            if role is not Role.WAITING:
+                raise ValueError("waiting_action_id 只有 waiting 有意义")
         if role is not Role.WAITING and self.reason is not None:
             raise ValueError(f"reason 只有 waiting 有意义，{role.value} 上不许填")
         # 同 ok：自伤只在"失败了"这件事上有意义。一条 action 上挂 self_inflicted
@@ -365,6 +382,7 @@ def signal_from_event(event: Any, *, self_inflicted: bool = False) -> Signal | N
             action_id=action_id,
             kind=_clip(tool),
             subagent_id=_clip(getattr(event, "subagent_id", "")),
+            source_type=_text(getattr(event, "source_type", "")),
         )
 
     if role is Role.OUTCOME:
@@ -383,6 +401,31 @@ def signal_from_event(event: Any, *, self_inflicted: bool = False) -> Signal | N
             kind=_outcome_kind(event),
             self_inflicted=bool(self_inflicted),
             subagent_id=_clip(getattr(event, "subagent_id", "")),
+            source_type=_text(getattr(event, "source_type", "")),
+        )
+
+    if role is Role.WAITING:
+        event_kind = str(getattr(event, "event", "") or "")
+        tool = _clip(tool)
+        if event_kind == "waiting_input":
+            waiting_kind = "input"
+        elif tool == "ExitPlanMode":
+            waiting_kind = "plan_review"
+        elif tool == "AskUserQuestion":
+            waiting_kind = "question"
+        else:
+            waiting_kind = "approval"
+        return Signal(
+            role=role,
+            agent=_text(getattr(event, "agent", "")),
+            session=_text(getattr(event, "session", "")),
+            workspace=_optional(getattr(event, "working_directory", None)),
+            at=at,
+            kind=tool,
+            waiting_kind=waiting_kind,
+            waiting_action_id=_optional(getattr(event, "tool_use_id", None)),
+            subagent_id=_clip(getattr(event, "subagent_id", "")),
+            source_type=_text(getattr(event, "source_type", "")),
         )
 
     # boundary：不带 action_id、不带 ok。它标记的是"这一轮交接了"，
@@ -394,12 +437,16 @@ def signal_from_event(event: Any, *, self_inflicted: bool = False) -> Signal | N
         workspace=_optional(getattr(event, "working_directory", None)),
         at=at,
         kind=_clip(tool),
+        subagent_id=_clip(getattr(event, "subagent_id", "")),
+        source_type=_text(getattr(event, "source_type", "")),
     )
 
 
 _ROLE_FOR_EVENT = {
     "tool_use": Role.ACTION,
     "turn_end": Role.BOUNDARY,
+    "waiting_input": Role.WAITING,
+    "waiting": Role.WAITING,
     "error": Role.OUTCOME,
     "tool_result": Role.OUTCOME,
 }

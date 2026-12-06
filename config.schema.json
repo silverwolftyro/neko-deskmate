@@ -253,6 +253,22 @@
               "minimum": 60,
               "maximum": 86400
             },
+            "completion_quiet_seconds": {
+              "type": "integer",
+              "title": "Quiet confirmation before completion notice (seconds)",
+              "description": "After Claude explicitly ends a turn, wait this long without new activity before announcing completion once.",
+              "x-title-i18n": {
+                "en": "Quiet confirmation before completion notice (seconds)",
+                "zh-CN": "完成播报前的安静确认（秒）"
+              },
+              "x-description-i18n": {
+                "en": "After Claude explicitly ends a turn, wait this long without new activity before announcing completion once.",
+                "zh-CN": "Claude 明确结束一个回合后，安静这么久才播报一次完成；期间有新活动就取消。"
+              },
+              "default": 30,
+              "minimum": 0,
+              "maximum": 600
+            },
             "boundary_notify": {
               "type": "boolean",
               "title": "Announce when a round finishes",
@@ -478,14 +494,14 @@
             "explain_verbosity": {
               "type": "string",
               "title": "Detail level for explanations",
-              "description": "How much the What-is-this card explains. Brief: only the conclusion and the worst outcome. Standard: adds the scope and the rule verdict. Detailed: also adds the model's reason and the evidence it cited.",
+              "description": "How much the What-is-this card explains. Brief: only the conclusion and the worst outcome. Standard: adds the scope and the risk warning. Detailed: also adds the model's reason and the evidence it cited.",
               "x-title-i18n": {
                 "en": "Detail level for explanations",
                 "zh-CN": "解释的详细程度"
               },
               "x-description-i18n": {
-                "en": "How much the What-is-this card explains. Brief: only the conclusion and the worst outcome. Standard: adds the scope and the rule verdict. Detailed: also adds the model's reason and the evidence it cited.",
-                "zh-CN": "点「这是什么」时讲多细。简短：只讲结论和最坏结果。标准：再加上影响范围和规则判断。详细：再叠加模型给的理由和依据。"
+                "en": "How much the What-is-this card explains. Brief: only the conclusion and the worst outcome. Standard: adds the scope and the risk warning. Detailed: also adds the model's reason and the evidence it cited.",
+                "zh-CN": "点「这是什么」时讲多细。简短：只讲结论和最坏结果。标准：再加上影响范围和风险提示。详细：再叠加模型给的理由和依据。"
               },
               "default": "standard",
               "enum": [
@@ -496,15 +512,15 @@
             },
             "explain_include_context": {
               "type": "boolean",
-              "title": "Include task context in review",
-              "description": "Claude Code and Codex. When on, review reads only the tail of the hook-provided transcript, locates the current call, and sends your latest real message and the agent's preceding explanation (up to 500 characters each) to the review model. Nothing is saved or cached. When off, the plugin does not read transcripts.",
+              "title": "Use task context in explanations",
+              "description": "Claude Code and Codex. When on, explanations can use your latest message and the agent's preceding explanation (up to 500 characters each). Nothing is saved or cached. When off, conversation records are not read.",
               "x-title-i18n": {
-                "en": "Include task context in review",
-                "zh-CN": "复核时附带任务上下文"
+                "en": "Use task context in explanations",
+                "zh-CN": "解释时参考任务上下文"
               },
               "x-description-i18n": {
-                "en": "Claude Code and Codex. When on, review reads only the tail of the hook-provided transcript, locates the current call, and sends your latest real message and the agent's preceding explanation (up to 500 characters each) to the review model. Nothing is saved or cached. When off, the plugin does not read transcripts.",
-                "zh-CN": "支持 Claude Code 与 Codex。开启后只读 hook 指定转录的尾部并定位当前调用，把你最近一条真实消息和 agent 调用前说明（各至多 500 字）发给复核模型；不保存、不缓存、不写盘。关闭时完全不读转录文件。"
+                "en": "Claude Code and Codex. When on, explanations can use your latest message and the agent's preceding explanation (up to 500 characters each). Nothing is saved or cached. When off, conversation records are not read.",
+                "zh-CN": "支持 Claude Code 与 Codex。开启后，解释时会参考你最近的消息和 Agent 调用前的说明（各最多 500 字）；不保存、不缓存、不写盘。关闭时不读取对话记录。"
               },
               "default": false
             },

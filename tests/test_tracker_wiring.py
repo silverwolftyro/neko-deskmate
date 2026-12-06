@@ -21,8 +21,9 @@ import time
 from collections import deque
 from datetime import datetime, timezone
 
-import plugin.plugins.agent_deskmate as plugin_module
 import pytest
+
+import plugin.plugins.agent_deskmate as plugin_module
 from plugin.plugins.agent_deskmate import (
     MAX_BROADCAST_PER_TICK,
     MAX_PENDING_PUSHES,
@@ -168,6 +169,7 @@ class _Host:
     _ensure_watchers = AgentDeskmatePlugin._ensure_watchers
     _poll_source = AgentDeskmatePlugin._poll_source
     _poll_once = AgentDeskmatePlugin._poll_once
+    _drain_session_ends = AgentDeskmatePlugin._drain_session_ends
     _sync_tracker_config = AgentDeskmatePlugin._sync_tracker_config
     _sync_merge_window = AgentDeskmatePlugin._sync_merge_window
     _feed_tracker = AgentDeskmatePlugin._feed_tracker
@@ -208,6 +210,7 @@ class _Host:
         self._tracker = ProgressTracker()
         self._tracker_cfg: TrackerConfig | None = None
         self._pending_pushes: list = []
+        self._session_end_queue = queue.SimpleQueue()
         # 0.6.26 任务卡的"最近发生"流水。真插件 __init__ 建它，
         # 这里手搭一份——少一个属性就是 27 个测试一起红。
         self._recent_notices: deque = deque(maxlen=5)
@@ -357,19 +360,19 @@ def test_a_notice_that_cannot_be_pushed_does_not_raise() -> None:
 
 # ── C. 配置进状态机 ───────────────────────────────────────────────────────
 
-def test_all_five_thresholds_are_read_from_the_config() -> None:
+def test_all_six_thresholds_are_read_from_the_config() -> None:
     """config.example.toml 的约定：每个键都必须被代码真正读取。
 
     比较式里带 ``extra_notify_roles``：产品默认把「这一轮跑完了」开着
     （2026-11-26），所以解析结果不再等于数据类的中立默认。
     """
     section = {"wait_escalate_seconds": 11, "unclosed_action_seconds": 22,
-               "boundary_round_seconds": 33, "fail_coalesce_seconds": 44,
-               "failure_confirm_seconds": 55}
+               "boundary_round_seconds": 33, "completion_quiet_seconds": 34,
+               "fail_coalesce_seconds": 44, "failure_confirm_seconds": 55}
     assert _tracker_config(_tracker_section({"progress": section})) == TrackerConfig(
         wait_escalate_seconds=11.0, unclosed_action_seconds=22.0,
-        boundary_round_seconds=33.0, fail_coalesce_seconds=44.0,
-        failure_confirm_seconds=55.0,
+        boundary_round_seconds=33.0, completion_quiet_seconds=34.0,
+        fail_coalesce_seconds=44.0, failure_confirm_seconds=55.0,
         extra_notify_roles=frozenset({ROLE_BOUNDARY}))
 
 

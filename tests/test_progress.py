@@ -12,6 +12,7 @@ import ast
 from pathlib import Path
 
 import pytest
+
 from plugin.plugins.agent_deskmate.events import (
     EVENT_ERROR,
     EVENT_TOOL_RESULT,
@@ -55,6 +56,7 @@ from plugin.plugins.agent_deskmate.progress import (
 EXPECTED_FIELDS = (
     "role", "agent", "session", "workspace", "at",
     "action_id", "ok", "reason", "kind", "subagent_id", "self_inflicted",
+    "waiting_kind", "waiting_action_id", "source_type",
 )
 
 # 名字里带这些的字段，本质都是"装内容的口子"。
@@ -92,7 +94,7 @@ def _signal(**kwargs) -> Signal:
 
 # ── 1. 契约层没有内容字段 ─────────────────────────────────────────────────
 
-def test_signal_field_set_is_exactly_these_eleven() -> None:
+def test_signal_field_set_is_exactly_these_fourteen() -> None:
     assert signal_fields() == EXPECTED_FIELDS
 
 def test_no_field_name_is_a_content_hatch() -> None:
@@ -446,10 +448,10 @@ def _docstring_nodes(tree: ast.AST) -> set[int]:
     return found
 
 
-def test_the_roles_and_lights_are_the_documented_four_and_three() -> None:
+def test_the_roles_and_lights_are_the_documented_sets() -> None:
     assert [r.value for r in Role] == ["action", "outcome", "boundary", "waiting"]
     assert [light.value for light in Light] == [
-        "idle", "running", "waiting", "error"]
+        "idle", "running", "waiting", "error", "stopped"]
 
 
 # ── 6c. kind 为空时按来源给类别壳（2026-11-24 真机验收 §4.4）────────────

@@ -10,7 +10,7 @@
 预算：**动作（1–2 行）+ 至多两行辅助 + 三个按钮**，超出一律进「这是什么」。
 辅助行按信息价值排：结论 > 「你看全了吗」> 范围 > 后果。
 范围排在后果前面，是因为删除类的后果基本是同一句（"删了找不回来"），
-而范围（"这个文件在它的工作目录之外"）才是这条请求独有的判据。
+而范围（"这个文件在它的当前目录之外"）才是这条请求独有的判据。
 """
 
 from __future__ import annotations
@@ -121,12 +121,12 @@ def test_a_delete_still_shows_its_scope() -> None:
     2026-11-24 真机验收 §5.1 起它不再是独立一行，折进事实行的小括号
     （长句压成能并排读的短语）。判据没变，位置变了。"""
     html = _card(command="rm -rf D:/other/x.txt")
-    assert "工作目录之外" in html
+    assert "当前目录之外" in html
     assert "范围：" not in html
 
 
 def test_the_specificity_predicates() -> None:
-    assert scope_is_specific("这个文件在它的工作目录之外") is True
+    assert scope_is_specific("这个文件在它的当前目录之外") is True
     assert scope_is_specific("这是系统目录，改坏了系统起不来") is True
     assert scope_is_specific("看不出它会影响哪些文件") is False
     assert scope_is_specific("影响范围不止一个文件") is False

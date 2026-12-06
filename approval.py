@@ -225,6 +225,7 @@ AUTHORIZATION_FOOTER = (
 )
 
 HOOK_PATH = "/hook/permission"
+SESSION_END_PATH = "/hook/session-end"
 # 探活端点。中继转发之前先打这里；插件没起来时中继据此交还原生权限流程。
 HEALTH_PATH = "/health"
 MAX_BODY_BYTES = 256 * 1024
@@ -558,7 +559,7 @@ def local_facts_for(record: Any) -> str:
         kind = "目录" if path.is_dir() else "文件"
         inside = ""
         if cwd:
-            inside = "，在工作目录内" if _is_under(path, cwd) else "，在工作目录外"
+            inside = "，在当前目录内" if _is_under(path, cwd) else "，在当前目录外"
         bits.append(f"{target}：{kind}，约 {size} 字节{inside}")
     return "；".join(bits)
 
@@ -570,7 +571,7 @@ def _is_under(path: Path, root: str) -> bool:
 
     1. ``resolve()`` 对**相对路径按进程当前目录**解，而 N.E.K.O 的进程目录
        与会话工作目录没有关系——于是每条相对路径的删除，卡片都说
-       "在工作目录外"；
+       "在当前目录外"；
     2. 更根本的：闸门（``commands._under``）与卡片这里是**两份判据**，
        而同一条命令两个答案，用户只能不信其中一边。
 
@@ -1343,7 +1344,7 @@ WARNING_BADGE = "⚠ 高风险"
 # 辅助行按**信息价值**排序，不是按规格 P3 的列举顺序：
 #   结论（有确定结论时）> 「你看全了吗」> 范围 > 后果。
 # 范围排在后果前面，是因为删除类的后果基本是同一句（"删了找不回来"），
-# 而范围（"这个文件在它的工作目录之外"）才是**这条请求独有**的判据——
+# 而范围（"这个文件在它的当前目录之外"）才是**这条请求独有**的判据——
 # 每张卡都重复的那句话，正是 B7 说的"没有判定价值"。
 # 被挤掉的一律进「这是什么」，那里没有行数限制。
 MAX_CARD_AUX_LINES = 2
@@ -1850,13 +1851,13 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
                      'border:1px solid var(--neko-popup-error-border,rgba(220,38,38,.2));'
                      'color:var(--neko-popup-error,#dc2626);'
                      f'{whole_style}">'
-                     '<strong>本地规则：建议拒绝</strong></div>')
+                     '<strong>风险提示：建议先别执行</strong></div>')
     elif warn_kind == "badge":
         warn_html = (f'<div style="{flat_style};{whole_style}">'
                      '<span class="badge" style="'
                      'color:var(--neko-popup-error,#dc2626);'
                      'border-color:var(--neko-popup-error,#dc2626)">'
-                     '本地规则：谨慎确认</span></div>')
+                     '风险提示：请先确认</span></div>')
     else:
         warn_html = ""
     uncertainty_html = ""
@@ -1866,7 +1867,7 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
             f"命令解析不确定：{_escape(uncertainty_text(uncertainty_reasons))}；"
             "动作清单可能不完整。</div>")
 
-    # 执行内容预览：短命令完整可见，长命令只给有界预览。
+    # 它准备执行：短命令完整可见，长命令只给有界预览。
     # 它不替代事实摘要，也不改变分类/门控；只是让用户在点允许前
     # 至少看得见这次要执行的内容。HTML 必须转义，空白压平只在主卡。
     preview_html = ""
@@ -1879,7 +1880,7 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
             'min-width:0;padding:6px 8px;border-radius:7px;'
             'background:var(--neko-hud-subtle-bg,rgba(0,0,0,.05));'
             'border:1px solid var(--neko-popup-border-color,#e5e7eb)">'
-            '<div style="font-size:10px;opacity:.75;margin-bottom:3px">执行内容预览</div>'
+            '<div style="font-size:10px;opacity:.75;margin-bottom:3px">它准备执行</div>'
             f'<code style="display:block;max-width:100%;white-space:pre-wrap;'
             f'overflow-wrap:anywhere;word-break:break-word;font:11px/1.5 Consolas,Menlo,monospace">'
             f'{_escape(preview)}</code>'
@@ -1925,7 +1926,7 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     #    （``full_command`` + ``all_actions``），主卡只说数量。
     #
     # **保住的**：B3 的安全件——「没被描述的动作等于被默认批准」。
-    # 认得的动作照旧逐条列人话短语；认不出的报数量并显示执行内容预览。
+    # 认得的动作照旧逐条列人话短语；认不出的报数量并显示它准备执行。
     # 用户因此仍然知道"还有第二条"，也看得见它是什么。
     auxiliary: list[str] = []
 
@@ -1969,7 +1970,7 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     if total_actions:
         if not all_known_actions and unknown_count:
             text = (f"⚠️ 要运行 {unknown_count} 条命令，暂未识别出具体动作；"
-                    "请看执行内容预览和「这是什么」")
+                    "先看下面要执行的内容，再点「这是什么」")
         elif lines["known"] and total_actions <= 1 and not unknown_count:
             # 单动作且认得：事实行已经说完了，不再复读。
             text = ""
@@ -1979,7 +1980,7 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
                 parts.append(f"{unknown_count} 条命令暂未识别出具体动作")
             text = f"⚠️ 共 {total_actions} 个动作：" + "、".join(parts)
             if unknown_count:
-                text += "；请看执行内容预览和「这是什么」"
+                text += "；先看下面要执行的内容，再点「这是什么」"
         if text:
             action_html = (
                 f'<p class="act" style="{flat_style};font-size:12px;{clamp_style}">'
@@ -2045,12 +2046,12 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
         approve_attr = deny_attr = explain_attr = ""
         disabled_attr = " disabled"
         inert_style = ";opacity:.55;cursor:default"
-    footer_text = "规则判断 · " + ("已接模型" if advice_state == ADVICE_STATE_READY
-                                   else "未接模型")
+    footer_text = "风险提示 · " + ("已启用模型建议" if advice_state == ADVICE_STATE_READY
+                                   else "未启用模型建议")
     timeout_text = _format_timeout(timeout_seconds)
     if timeout_text:
         # 到期不等于拒绝（项目红线）：只说"到期"，不说"自动拒绝"。
-        footer_text += f" | {timeout_text} 后到期"
+        footer_text += f" | {timeout_text} 后停止等待"
     return (
         "<section>"
         # 官方那张卡的根节点自己带样式；``<section>`` 这里必须保持光秃秃的
@@ -2184,7 +2185,7 @@ def _bottom_line(file_fact: str, qualifiers: list[str]) -> str:
         # 只说"找不回来"——"没有回收站"由第二行 does 说，这儿重复一遍
         # 就是让用户读同一件事两次（真机截图：两行都带"不进回收站"）。
         return "删了就找不回来。"
-    if "工作目录之外" in qualifiers:
+    if "当前目录之外" in qualifiers:
         return "它不在你的项目里。"
     return ""
 
@@ -2196,7 +2197,7 @@ _SIZE_QUALIFIER = re.compile(r"^\d+(?:\.\d+)?\s*(?:B|KiB|MiB|GiB|TiB)$")
 #: 其余一律进「为什么拦你」。这个默认方向是刻意的：反向默认（认不出来就
 #: 当安心话）会在以后新增风险判据时把它静默降级成安慰——那是安全方向的错，
 #: 而"多一条红字"只是难看。
-_REASSURING_QUALIFIERS = ("本会话工作目录内", "不递归", "目标不存在")
+_REASSURING_QUALIFIERS = ("当前目录内", "不递归", "目标不存在")
 
 
 def _is_reassuring(qualifier: str) -> bool:
@@ -2256,7 +2257,7 @@ def plain_lines(*, command: str, action: str, target: str,
         worst = "当前没有可删除内容，不会影响现有文件。"
     elif "不可恢复" in qualifiers:
         worst = "删了就找不回来，没有第二次机会。"
-    elif "工作目录之外" in qualifiers:
+    elif "当前目录之外" in qualifiers:
         worst = "它不在你的项目里。"
     else:
         worst = ""
@@ -2510,7 +2511,7 @@ def explain_request(*, tool_name: str, tool_summary: str,
             and conclusion in CONCLUSIONS
             and conclusion != CONCLUSION_UNSURE
             and not (command and command_length(command) > COMMAND_DISPLAY_MAX)):
-        explanation["conclusion"] = f"模型的判断：{conclusion}"
+        explanation["conclusion"] = f"模型建议：{conclusion}"
     if model_reason and not target_missing:
         explanation["model_reason"] = f"模型给的理由：{model_reason}"
     if basis and not target_missing:
@@ -2561,13 +2562,18 @@ def build_explain_html(explanation: dict[str, str]) -> str:
     elif "目标路径不确定" in str(explanation.get("bottom_line") or ""):
         display_conclusion = "先确认：目标路径不确定"
     elif model_recommendation == "deny" and rule_conclusion == "建议拒绝":
-        display_conclusion = "建议拒绝：规则与模型一致"
+        display_conclusion = "建议先别执行：规则与模型意见一致"
     elif model_recommendation == "allow" and rule_conclusion == "建议拒绝":
-        display_conclusion = "需你确认：规则与模型冲突"
+        display_conclusion = "需要你确认：规则与模型意见不同"
     elif model_recommendation == "deny" and rule_conclusion in {"可继续", "谨慎确认"}:
-        display_conclusion = "需你确认：规则与模型冲突"
+        display_conclusion = "需要你确认：规则与模型意见不同"
     elif rule_conclusion:
-        display_conclusion = f"本地规则：{rule_conclusion}"
+        rule_display = {
+            "建议拒绝": "建议先别执行",
+            "谨慎确认": "请先确认",
+            "需你确认": "需要你确认",
+        }.get(rule_conclusion, rule_conclusion)
+        display_conclusion = f"风险提示：{rule_display}"
     else:
         display_conclusion = ""
     if display_conclusion:
@@ -2637,7 +2643,7 @@ def build_explain_html(explanation: dict[str, str]) -> str:
             review_rows.append(("更安全做法", alternative))
         rule_reason = review_value("review_rule_reason")
         if rule_reason:
-            review_rows.append(("本地规则", rule_reason))
+            review_rows.append(("判断依据", rule_reason))
         for key, label in (
             ("review_origin", "怎么来的"),
             ("review_retention", "还要保留吗"),
@@ -2652,7 +2658,7 @@ def build_explain_html(explanation: dict[str, str]) -> str:
     if not model_ready:
         note = review_value("review_note")
         if note:
-            extra_review_rows.append(("复核说明", note))
+            extra_review_rows.append(("任务说明", note))
         detail = review_value("review_detail")
         if detail:
             extra_review_rows.append(("失败原因", detail))
@@ -2683,7 +2689,7 @@ def build_explain_html(explanation: dict[str, str]) -> str:
             f'{_escape(value)}</p>'
             for label, value in extra_review_rows
         )
-        detail.append(f'<div class="review"><strong>补充</strong>{rows}</div>')
+        detail.append(f'<div class="review"><strong>任务说明</strong>{rows}</div>')
     if detail:
         parts.append("<details><summary>细节</summary>" + "".join(detail)
                      + "</details>")
@@ -2945,8 +2951,10 @@ class ApprovalGateway:
                  advice_backend_ready: bool = False,
                  judge: Any = None,
                  reviewer: Any = None,
-                 relay_token: str | None = None) -> None:
+                 relay_token: str | None = None,
+                 session_end_handler: Any = None) -> None:
         self._logger = logger
+        self._session_end_handler = session_end_handler
         self._port = int(port)
         self._timeout_seconds = float(timeout_seconds)
         self._retention_seconds = float(retention_seconds)
@@ -4034,7 +4042,8 @@ class _HookHandler(BaseHTTPRequestHandler):
         self._respond(200, {"ok": True, "service": HEALTH_SERVICE})
 
     def do_POST(self) -> None:  # noqa: N802  标准库命名
-        if self.path.split("?", 1)[0] != HOOK_PATH:
+        path = self.path.split("?", 1)[0]
+        if path not in (HOOK_PATH, SESSION_END_PATH):
             self._respond(404, {"ok": False, "reason": "not_found"})
             return
         if self.gateway._relay_auth_required:
@@ -4043,6 +4052,9 @@ class _HookHandler(BaseHTTPRequestHandler):
                     or not hmac.compare_digest(supplied, self.gateway._relay_token)):
                 self._respond(403, {"ok": False, "reason": "unauthorized"})
                 return
+        if path == SESSION_END_PATH:
+            self._handle_session_end()
+            return
         # 挂起数量有上限（见 MAX_INFLIGHT）。拿不到额度就回 503：
         # 中继把 503 当"插件没有决定"，于是交还原生权限流程——
         # 用户照样能批准，只是不走我们的卡片。
@@ -4055,6 +4067,33 @@ class _HookHandler(BaseHTTPRequestHandler):
             # 必须在 submit 返回之后放：它要阻塞到用户点按钮或到期，
             # 提前放就等于没限流。
             self.gateway.release_slot()
+
+    def _handle_session_end(self) -> None:
+        """接收 Claude SessionEnd；不占审批额度，也不返回审批决定。"""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > MAX_BODY_BYTES:
+            self._respond(400, {"ok": False, "reason": "bad_length"})
+            return
+        try:
+            payload = json.loads(self.rfile.read(length))
+        except (ValueError, OSError):
+            self._respond(400, {"ok": False, "reason": "bad_json"})
+            return
+        if not isinstance(payload, dict):
+            self._respond(400, {"ok": False, "reason": "bad_json"})
+            return
+        session = str(payload.get("session_id") or "").strip()
+        reason = str(payload.get("reason") or "other").strip()
+        if not session or len(session) > 128:
+            self._respond(400, {"ok": False, "reason": "bad_session"})
+            return
+        if self.gateway._session_end_handler is not None:
+            self.gateway._session_end_handler(  # noqa: SLF001  同类回调边界
+                AGENT_CLAUDE_CODE, session, reason[:64])
+        self._respond(200, {"ok": True})
 
     def _handle_post(self) -> None:
         if self.path.split("?", 1)[0] != HOOK_PATH:

@@ -35,6 +35,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
 
+from pydantic import BaseModel, Field
+
 from plugin.sdk.plugin import (
     CardSubmissionError,
     Err,
@@ -49,7 +51,6 @@ from plugin.sdk.plugin import (
     tr,
     ui,
 )
-from pydantic import BaseModel, Field
 
 from . import hookhealth
 from .adapters import (
@@ -155,8 +156,9 @@ from .gated import (
     MODE_DEGRADED,
     GatedFailureLog,
 )
-from .hookhealth import SERVICE_DOWN, classify_hook, refine_with_relay
+from .hookhealth import SERVICE_DOWN, classify_hook, classify_session_end_hook, refine_with_relay
 from .hooksetup import (
+    SESSION_END_EVENT_NAME,
     ensure_relay_token,
     install_hook,
     installed_hook,
@@ -217,7 +219,7 @@ from .waiting_view import (
 from .warncount import COUNTS_FILENAME
 
 
-def _speak_notice(push, notice, *, source: str, logger) -> str:
+def _speak_notice(push, notice, *, source: str, logger) -> tuple[str, str]:
     """把一条通知**让她念出来**（0.6.14 起：「这一轮跑完了」的正确形状）。
 
     为什么不能给 ``broadcast_notice`` 传 ``ai_behavior="respond"`` 了事：
@@ -244,7 +246,7 @@ def _speak_notice(push, notice, *, source: str, logger) -> str:
         tag=_light_key(notice.light),
         keep="\n".join(notice.lines()),
     )
-    return said if said == "sent" else kept
+    return said, kept
 
 
 # 聊天里显示的来源标签。红线 1：source 必须显式传，不能用默认空串。
@@ -284,7 +286,8 @@ def _prune_pending_jobs(jobs: list[Callable[[], str]], now: float) -> list[Calla
     """丢掉超过 TTL 的旧任务，避免恢复时集中释放。"""
     return [
         job for job in jobs
-        if now - float(getattr(job, "created_at", now)) <= PUSH_JOB_TTL_SECONDS
+        if getattr(job, "persistent", False)
+        or now - float(getattr(job, "created_at", now)) <= PUSH_JOB_TTL_SECONDS
     ]
 
 
@@ -309,14 +312,15 @@ class _NoticeJob:
         self.created_at = created_at
         self.voice_on = voice_on
         self.has_key = has_key
+        self.persistent = notice.role in {ROLE_BOUNDARY, ROLE_WAITING}
 
     def __call__(self) -> str:
         plugin = self.plugin
         broadcaster = plugin._broadcaster
         if broadcaster is None:
             return "dropped"
-        speakable = (_should_speak(self.notice) and self.has_key
-                     and self.voice_on and broadcaster.speak)
+        speakable = (_should_speak(self.notice) and getattr(self.notice, "voice_allowed", True)
+                     and self.has_key and self.voice_on and broadcaster.speak)
         behavior = broadcaster.resolve_ai_behavior() if speakable else "blind"
         if speakable and behavior == "respond":
             result = _speak_notice(
@@ -332,6 +336,11 @@ class _NoticeJob:
             sent = result == "sent"
         if sent:
             plugin._recent_notices.append(self.notice.headline)
+            records = getattr(plugin, "_recent_notice_records", None)
+            if records is not None:
+                key = (str(getattr(self.notice, "agent", "") or ""),
+                       str(getattr(self.notice, "session", "") or ""))
+                records.append((key, self.notice.headline))
             return "sent"
         return "dropped"
 
@@ -625,6 +634,8 @@ def _tracker_config(section: dict[str, Any]) -> TrackerConfig:
             section.get("unclosed_action_seconds"), DEFAULT_CONFIG.unclosed_action_seconds),
         boundary_round_seconds=_to_number(
             section.get("boundary_round_seconds"), DEFAULT_CONFIG.boundary_round_seconds),
+        completion_quiet_seconds=_to_number(
+            section.get("completion_quiet_seconds"), DEFAULT_CONFIG.completion_quiet_seconds),
         fail_coalesce_seconds=_to_number(
             section.get("fail_coalesce_seconds"), DEFAULT_CONFIG.fail_coalesce_seconds),
         failure_confirm_seconds=_to_number(
@@ -1137,6 +1148,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # 最近几条通知，喂 AgentHUD 任务卡的"最近发生"那一块。
         # **只存 Notice**（detail 本来就是类别级、不含命令行），不存命令原文。
         self._recent_notices: deque = deque(maxlen=5)
+        # 带会话键的最近通知：Hub「最近发生」按会话去重，每个会话只留
+        # 最新一条，全局再限制 5 条，避免同一会话的完成播报刷满列表。
+        self._recent_notice_records: deque[tuple[tuple[str, str], str]] = deque(
+            maxlen=20)
         self._last_auto_allow_notice_at = 0.0
         # 「在等你」面板的总开关。**在 _poll_once 里刷新而不是 approval_tick
         # 里读**：approval_tick 是 1 秒一轮，每轮 dump 一次配置会把
@@ -1209,6 +1224,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # 塞在它后半段的初始化会被缓存路径整条绕过，第一次 poll 就 AttributeError。
         self._tracker = ProgressTracker()
         self._tracker_cfg: TrackerConfig | None = None
+        # SessionEnd 来自 HTTP handler 线程；只在 poll 线程排空，避免跨线程改状态机。
+        self._session_end_queue: queue.SimpleQueue = queue.SimpleQueue()
         # 本轮没发完的推送。**这个字段修的是一个已发布 bug**：0.3.2 在
         # 条数上限处直接 `return`，而适配器的 offset 在那之前已经推进过了，
         # 于是日志写"余下留待下一轮"、实际那条通知永久消失。
@@ -1257,6 +1274,9 @@ class AgentDeskmatePlugin(NekoPluginBase):
         self._review_log: deque[dict[str, Any]] = deque(maxlen=REVIEW_LOG_LIMIT)
         # 恢复/重载不继承旧播报队列与 Hub 流水，避免打开瞬间集中释放。
         self._recent_notices.clear()
+        records = getattr(self, "_recent_notice_records", None)
+        if records is not None:
+            records.clear()
         self._last_auto_allow_notice_at = 0.0
         self._waiting_signature = None
         self._waiting_failed_at = 0.0
@@ -1324,6 +1344,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
             self.logger,
             port=port,
             relay_token=ensure_relay_token(self.data_path()),
+            session_end_handler=lambda agent, session, reason: self._session_end_queue.put(
+                (agent, session, reason, time.time())),
             timeout_seconds=max(1.0, timeout),
             retention_seconds=max(60.0, retention),
             ai_judgement=_to_bool(section.get("ai_judgement"), False),
@@ -1375,6 +1397,13 @@ class AgentDeskmatePlugin(NekoPluginBase):
             health, script=installed.get("script") if installed else None,
             plugin_dir=self.plugin_dir,
         )
+        end_installed = installed_hook(
+            target, self.data_path(), event=SESSION_END_EVENT_NAME)
+        end_health = classify_session_end_hook(
+            end_installed, target=target, expected_port=port)
+        if end_health.state != hookhealth.OK:
+            getattr(self.logger, end_health.log_method)(
+                end_health.log_message, *end_health.log_args)
 
         # 过期：启动时自动修（这是启动自检的传统行为），修不好才报错。
         if health.state == hookhealth.OUTDATED:
@@ -1777,10 +1806,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
         self._tracker = ProgressTracker(cfg)
         self.logger.info(
             "进度状态机阈值就绪 等待升级={:g}s 未回包={:g}s 回合静默={:g}s "
-            "合并={:g}s 失败确认={:g}s",
+            "完成确认={:g}s 合并={:g}s 失败确认={:g}s",
             cfg.wait_escalate_seconds, cfg.unclosed_action_seconds,
-            cfg.boundary_round_seconds, cfg.fail_coalesce_seconds,
-            cfg.failure_confirm_seconds)
+            cfg.boundary_round_seconds, cfg.completion_quiet_seconds,
+            cfg.fail_coalesce_seconds, cfg.failure_confirm_seconds)
         self._sync_merge_window(_tracker_section(config))
 
     def _sync_merge_window(self, section: dict[str, Any]) -> None:
@@ -1960,6 +1989,15 @@ class AgentDeskmatePlugin(NekoPluginBase):
         """丢掉超过 TTL 的旧任务，避免恢复时集中释放。"""
         self._pending_pushes = _prune_pending_jobs(self._pending_pushes, now)
 
+    def _drain_session_ends(self) -> None:
+        """把 HTTP 线程收到的 SessionEnd 在 poll 线程应用到状态机。"""
+        while True:
+            try:
+                agent, session, _reason, at = self._session_end_queue.get_nowait()
+            except queue.Empty:
+                return
+            self._tracker.stop(agent, session, at)
+
     def _poll_once(self, config: dict[str, Any]) -> list[str]:
         """扫一轮观测源 → 跑规则 → 喂状态机 → 播报。同步函数，由 timer 丢进线程执行。
 
@@ -2014,6 +2052,9 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # 顺序反过来会出这种事：规则层撞上限提前 return，tick 一次没跑，
         # "未回包"整整晚一个回合才发现。
         self._sync_tracker_config(config)
+        # HTTP 线程只入队；SessionEnd 必须在读转录前应用到状态机，
+        # 否则已关闭会话会被本轮迟到事件重新打开。
+        self._drain_session_ends()
         # P1c：先登记、后喂事件。顺序反了的话，「到期」和「tool_result 落进
         # 转录」出现在同一轮时，那条 tool_result 就来不及被认成自伤——
         # 而它 120 秒后照样播一条「出事了」。
@@ -2094,6 +2135,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 jobs.append(_PushJob(partial(
                     broadcaster.broadcast,
                     _downgrade_unconfirmed_critical(hit)), now))
+        notices.sort(key=lambda n: 0 if n.role in {ROLE_BOUNDARY, ROLE_WAITING} else 1)
         for notice in notices:
             # 执行时才决定语音、发送成功后才记 Hub；恢复时过期任务不会留下流水。
             jobs.append(_NoticeJob(
@@ -2292,6 +2334,17 @@ class AgentDeskmatePlugin(NekoPluginBase):
         except Exception as exc:  # noqa: BLE001  一轮失败不能杀死 timer
             self.logger.warning("审批卡片处理异常（{}）：{}", type(exc).__name__, exc)
 
+    def _recent_notice_lines(self, limit: int = 5) -> list[str]:
+        """每个会话只保留最新一条，再按全局上限截断。"""
+        records = getattr(self, "_recent_notice_records", None)
+        if records is None:
+            return list(self._recent_notices)[-limit:]
+        latest: dict[tuple[str, str], str] = {}
+        for key, text in records:
+            latest.pop(key, None)
+            latest[key] = text
+        return list(latest.values())[-limit:]
+
     async def _sync_waiting_view(self, now: float,
                                  lanlan: str | None = None) -> None:
         """「在等你」常驻面板。**有按钮**——它就是审批卡的一键放行面。
@@ -2346,7 +2399,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         state = WaitingState(
             cards=session_cards(approvals=self._approval.snapshot(),
                                 sessions=tracker_sessions, now=now),
-            notices=tuple(self._recent_notices),
+            notices=tuple(self._recent_notice_lines()),
         )
         signature = state.signature()
         if signature == self._waiting_signature:
@@ -2693,7 +2746,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
                     if intent is None:
                         result = {
                             "state": "no_context",
-                            "note": "复核上下文已开启，但当前调用无法定位任务；只展示本地事实。",
+                            "note": "任务上下文已开启，但暂时找不到对应任务；先显示命令和文件信息。",
                         }
                 if not context_enabled or intent is not None:
                     loop = asyncio.get_running_loop()
@@ -2852,7 +2905,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
                      if self._approval is not None else [])
         answer = summarize(
             sessions=sessions, approvals=approvals,
-            notices=list(self._recent_notices), now=time.time(),
+            notices=self._recent_notice_lines(), now=time.time(),
             # 「项目名怎么给模型」。默认给末级目录名——用户在问"我在弄
             # 哪个项目"，没这个名字她答不了。想更严就设成 label
             # （只说「项目 A」）。见 ``agentquery._scrub`` 与 README。
@@ -3290,7 +3343,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         description=tr(
             "entry.onboarding_test_card.description",
             default="在聊天里弹一张同桌猫测试卡，只验证 N.E.K.O 卡片显示；"
-                    "不会执行命令、创建待审批、写审计或测试 Agent hook。",
+                    "不会执行命令、创建待审批、写审计或测试 Agent 审批连接。",
         ),
     )
     async def onboarding_test_card(self, **_):
@@ -3398,6 +3451,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 plugin_dir=self.plugin_dir,
             )
             hook_health = health.as_dict()
+            end_installed = installed_hook(
+                settings_path(), self.data_path(), event=SESSION_END_EVENT_NAME)
+            hook_health["session_end"] = classify_session_end_hook(
+                end_installed, target=settings_path(),
+                expected_port=self._approval.port).as_dict()
 
         # 本机 Agent 发现 + 会话清单。**两者都只读元数据**：
         # discovery 只判目录存在，sessions 只 stat 文件 / 聚合查询 sqlite。
@@ -3840,16 +3898,14 @@ class AgentDeskmatePlugin(NekoPluginBase):
     # 暴露成 ui.action 是为了设置面板能一键调用（API 规定「A surface cannot
     # call arbitrary entries」）。入口点 tab 仍可用——两个装饰器叠加，
     # 不是替换。
-    @ui.action(id="hook_install", label=tr("entry.hook_install.name", default="装配审批 hook"))
+    @ui.action(id="hook_install", label=tr("entry.hook_install.name", default="连接 Claude Code"))
     @plugin_entry(
         id="hook_install",
-        name=tr("entry.hook_install.name", default="装配审批 hook"),
+        name=tr("entry.hook_install.name", default="连接 Claude Code"),
         description=tr(
             "entry.hook_install.description",
-            default="把审批中继装进 Claude Code 的 ~/.claude/settings.json。"
-                    "装的是 command hook：插件没启动时中继输出空对象，"
-                    "Claude Code 回退原生权限弹窗，不会卡住你。"
-                    "返回里带改了哪个文件和备份在哪。",
+            default="把同桌猫接到 Claude Code 的审批请求与会话关闭状态上。"
+                    "同桌猫没启动时会自动交还给 Claude Code 原生弹窗，不会卡住你。",
         ),
     )
     async def hook_install(self, **_):
@@ -3863,7 +3919,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         权限请求都看一次报错，比不装更糟。
         """
         if self._approval is None:
-            return Err(SdkError("审批服务未运行，先启动插件再装 hook"))
+            return Err(SdkError("审批服务没启动，先启动同桌猫再连接 Claude Code。"))
         port = self._approval.port
         result = await asyncio.to_thread(
             install_hook, self.plugin_dir, port,
@@ -3873,7 +3929,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         )
         if not result.get("ok"):
             self.logger.error("hook 装配失败：{}", result.get("reason"))
-            return Err(SdkError(str(result.get("reason") or "装配失败")))
+            return Err(SdkError(str(result.get("reason") or "连接失败")))
         self.logger.info(
             "hook 已装配到 {}（端口 {}，备份 {}）。重启 Claude Code 后生效",
             result["settings_file"], port, result.get("backup") or "无（原本没有该文件）",
@@ -3885,17 +3941,16 @@ class AgentDeskmatePlugin(NekoPluginBase):
             "port": port,
             "command": result["command"],
             "relay_file": result.get("relay_file"),
-            "message": ("已写入。重启 Claude Code 后生效；"
-                        "插件没启动时中继会输出空对象，Claude Code 回退原生权限弹窗。"),
+            "message": ("已连接审批与关闭状态提醒。重启 Claude Code 后生效；"
+                        "同桌猫没启动时会交还给 Claude Code 原生弹窗。"),
         })
 
     @plugin_entry(
         id="hook_uninstall",
-        name=tr("entry.hook_uninstall.name", default="卸载审批 hook"),
+        name=tr("entry.hook_uninstall.name", default="断开 Claude Code"),
         description=tr(
             "entry.hook_uninstall.description",
-            default="从 Claude Code 的 ~/.claude/settings.json 里摘掉审批中继。"
-                    "只摘我们装的那条，别人的 hook 不动。",
+            default="只移除同桌猫接到 Claude Code 的审批与关闭状态连接，不改其他配置。",
         ),
     )
     async def hook_uninstall(self, **_):
@@ -3907,7 +3962,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         )
         if not result.get("ok"):
             self.logger.error("hook 卸载失败：{}", result.get("reason"))
-            return Err(SdkError(str(result.get("reason") or "卸载失败")))
+            return Err(SdkError(str(result.get("reason") or "断开失败")))
         self.logger.info("hook 已卸载（{}，移除 {} 条）",
                          result["settings_file"], result.get("removed", 0))
         return Ok({
@@ -3915,7 +3970,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
             "settings_file": result["settings_file"],
             "backup": result.get("backup"),
             "removed": result.get("removed", 0),
-            "message": "已摘掉。Claude Code 恢复原生权限流程。",
+            "message": "已断开。Claude Code 恢复原生权限流程。",
         })
 
     # ── 5a-2：Codex 的审批 hook ──────────────────────────────────────────
@@ -3953,7 +4008,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         就是把 Codex 那次 `t` 的同意搬到产品里做一次。
         """
         if self._approval is None:
-            return Err(SdkError("审批服务未运行，先启动插件再装 hook"))
+            return Err(SdkError("审批服务没启动，先启动同桌猫再连接 Claude Code。"))
         port = self._approval.port
         # **两份都要同步**：`codex_hook_relay.py` 是个壳，它
         # `import hook_relay` 拿探活/转发/形状校验/纯 ASCII 输出那一套。
@@ -3980,7 +4035,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         )
         if not result.get("ok"):
             self.logger.error("Codex hook 装配失败：{}", result.get("reason"))
-            return Err(SdkError(str(result.get("reason") or "装配失败")))
+            return Err(SdkError(str(result.get("reason") or "连接失败")))
         self.logger.info("Codex hook 已装配到 {}（端口 {}，备份 {}）",
                          result["config_file"], port,
                          result.get("backup") or "无（原本没有该文件）")

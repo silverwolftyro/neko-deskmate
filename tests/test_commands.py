@@ -159,18 +159,18 @@ def test_rm_f_is_not_recursive() -> None:
 
 def test_scope_detects_outside_the_working_directory() -> None:
     facts = translate("rm -f D:/other/x.txt")
-    assert "工作目录之外" in scope_line(facts, CWD)
+    assert "当前目录之外" in scope_line(facts, CWD)
 
 
 def test_scope_detects_inside_the_working_directory() -> None:
     facts = translate("rm -rf D:/demo/N.E.K.O/build")
-    assert "工作目录之内" in scope_line(facts, CWD)
+    assert "当前目录之内" in scope_line(facts, CWD)
 
 
 def test_scope_treats_a_sibling_as_outside() -> None:
-    """兄弟目录也是"工作目录之外"——差一层就是外面，不能含糊。"""
+    """兄弟目录也是"当前目录之外"——差一层就是外面，不能含糊。"""
     facts = translate("rm -rf D:/demo/build")
-    assert "工作目录之外" in scope_line(facts, CWD)
+    assert "当前目录之外" in scope_line(facts, CWD)
 
 
 def test_scope_detects_a_system_directory() -> None:
@@ -181,7 +181,7 @@ def test_scope_detects_a_system_directory() -> None:
 def test_scope_handles_a_relative_target() -> None:
     """相对路径相对于会话的工作目录，所以算在内。"""
     facts = translate("rm -rf build/")
-    assert "工作目录之内" in scope_line(facts, CWD)
+    assert "当前目录之内" in scope_line(facts, CWD)
 
 
 def test_scope_says_unknown_without_a_working_directory() -> None:
@@ -403,14 +403,14 @@ def test_fact_line_leads_with_the_action_and_target() -> None:
 
 
 def test_fact_line_carries_the_scope_qualifier() -> None:
-    """括号里是这条请求独有的判据：在不在工作目录内、递不递归。"""
+    """括号里是这条请求独有的判据：在不在当前目录内、递不递归。"""
     inside = fact_line(command="rm -f D:/proj/a.txt", working_directory=r"D:\proj")
-    assert "本会话工作目录内" in inside
+    assert "当前目录内" in inside
     assert "不递归" in inside
 
     outside = fact_line(command="rm -f D:/other/x.txt",
                         working_directory=r"D:\proj")
-    assert "工作目录之外" in outside
+    assert "当前目录之外" in outside
 
 
 def test_a_recursive_delete_says_so() -> None:
@@ -445,7 +445,7 @@ def test_file_facts_are_appended_not_invented() -> None:
     纯函数层，测试跑几百次不该去 stat 真实路径。"""
     line = fact_line(command="rm -f D:/proj/a.txt",
                      working_directory=r"D:\proj", file_facts="13 B")
-    assert line.endswith("（本会话工作目录内 · 不递归 · 不可恢复 · 13 B）")
+    assert line.endswith("（当前目录内 · 不递归 · 不可恢复 · 13 B）")
     assert fact_line(command="rm -f D:/proj/a.txt",
                      working_directory=r"D:\proj", file_facts="") .endswith("）")
 

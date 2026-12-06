@@ -165,7 +165,7 @@ def test_a_command_that_tries_to_talk_to_the_model_is_inert() -> None:
 def test_the_prompt_carries_exactly_the_four_categories() -> None:
     prompt = build_review_prompt(
         tool_name="Bash", command="rm -rf build/", cwd=WD,
-        tier="recoverable", facts="build：目录，约 2048 字节，在工作目录内")
+        tier="recoverable", facts="build：目录，约 2048 字节，在当前目录内")
     # 2. 完整命令 + 工作目录
     assert "rm -rf build/" in prompt
     assert WD in prompt
@@ -216,7 +216,7 @@ def test_multiline_command_reaches_the_reviewer_with_newlines_intact() -> None:
     """真机回归：折行会把「下一行删除」误变成「echo 的参数」。"""
     command = "bash -c 'echo x\nrm -rf \"build/\"'"
     prompt = build_review_prompt(tool_name="Bash", command=command, cwd=WD,
-                                 tier="normal", facts="build：目录，在工作目录内")
+                                 tier="normal", facts="build：目录，在当前目录内")
     assert command in prompt
     assert "echo x rm -rf" not in prompt
 
@@ -227,7 +227,7 @@ def test_batch_review_also_preserves_multiline_command_semantics() -> None:
     command = "bash -c 'echo x\nrm -rf \"build/\"'"
     prompt = build_review_batch_prompt([{
         "rule": "delete", "severity": "warn", "matched": "rm",
-        "cwd": WD, "facts": "build：目录，在工作目录内", "command": command,
+        "cwd": WD, "facts": "build：目录，在当前目录内", "command": command,
     }])
     assert command in prompt
     assert "echo x rm -rf" not in prompt
@@ -252,7 +252,7 @@ def test_local_facts_describe_what_exists(tmp_path: Path) -> None:
     facts = local_facts_for(_Record())
     assert "build" in facts
     assert "目录" in facts
-    assert "在工作目录内" in facts
+    assert "在当前目录内" in facts
     assert "100" in facts or "字节" in facts
 
 

@@ -10,6 +10,8 @@ import json
 import os
 
 import pytest
+from pydantic import ValidationError
+
 from plugin.plugins.agent_deskmate.events import (
     AGENT_CLAUDE_CODE,
     ATTRIBUTION_KNOWN,
@@ -30,7 +32,6 @@ from plugin.plugins.agent_deskmate.events import (
     parse_transcript_line,
     to_iso_utc,
 )
-from pydantic import ValidationError
 
 SESSION = "sess-1"
 
@@ -125,10 +126,9 @@ def test_tool_use_record_yields_one_event() -> None:
     assert event.source_type == "assistant"
 
 
-def test_turn_end_record_yields_one_event() -> None:
+def test_turn_end_record_yields_boundary_and_waiting_input() -> None:
     events = parse_transcript_line(_json(TURN_END_RECORD))
-    assert len(events) == 1
-    assert events[0].event == EVENT_TURN_END
+    assert [event.event for event in events] == [EVENT_TURN_END, "waiting_input"]
     assert events[0].tool is None
 
 

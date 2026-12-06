@@ -87,7 +87,7 @@ def test_discard_rule_is_shown_as_high_risk_without_changing_class() -> None:
         action_class="recoverable", rule="discard",
         command="git reset --hard",
     )
-    assert "本地规则：建议拒绝" in card
+    assert "风险提示：建议先别执行" in card
     row = ApprovalRow(
         request_id="r1", text="git reset --hard", working_directory=r"D:\demo",
         risk="warn", rule="discard", action_class="recoverable",
@@ -96,7 +96,7 @@ def test_discard_rule_is_shown_as_high_risk_without_changing_class() -> None:
         agent="codex", session="s1", status="waiting", elapsed=1,
         summary="", approvals=(row,),
     ),), notices=())
-    assert "本地规则：建议拒绝" in build_waiting_html(state)
+    assert "风险提示：建议先别执行" in build_waiting_html(state)
 
 
 def test_hub_keeps_allow_deny_explain_and_flags_uncertainty() -> None:

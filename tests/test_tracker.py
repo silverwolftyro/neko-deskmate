@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 
 import pytest
+
 from plugin.plugins.agent_deskmate.progress import (
     Role,
     Signal,
@@ -138,8 +139,8 @@ def test_a_failure_the_agent_recovers_from_is_never_announced() -> None:
     assert tracker.tick(T0 + 10000) == []
 
 
-def test_the_light_still_flashes_on_a_recovered_failure() -> None:
-    """恢复了的失败不播报，但灯要真红过——否则"它出错了吗"事后查不到。"""
+def test_the_light_flashes_red_then_recovers_on_progress() -> None:
+    """失败当场短暂标红；会话继续推进后恢复绿色，不补报假警报。"""
     tracker = ProgressTracker()
     tracker.feed(_action(at=T0, action_id="tu_1"))
     tracker.feed(_fail(at=T0 + 1, action_id="tu_1"))
@@ -148,6 +149,7 @@ def test_the_light_still_flashes_on_a_recovered_failure() -> None:
     assert state.light.value == "error"
     tracker.feed(_ok(at=T0 + 20, action_id="tu_2", kind="Edit"))
     assert state.light.value == "running"
+    assert state.pending_failures == {}
 
 
 def test_a_failure_is_not_announced_before_the_window_closes() -> None:
@@ -162,12 +164,13 @@ def test_a_failure_is_not_announced_before_the_window_closes() -> None:
 def test_repeated_failures_do_not_postpone_the_first_confirmation() -> None:
     """每 100 秒失败一次，不许把首次确认无限期推后。"""
     tracker = ProgressTracker()
+    notices = []
     for step in range(5):
         at = T0 + step * 100
         tracker.feed(_action(at=at, action_id=f"tu_{step}"))
-        tracker.feed(_fail(at=at, action_id=f"tu_{step}"))
-    notices = tracker.tick(T0 + 500)
-    assert any(n.fingerprint.startswith("fail|") for n in notices)
+        notices.extend(tracker.feed(_fail(at=at, action_id=f"tu_{step}")))
+    assert any(n.fingerprint.startswith("retry|") for n in notices)
+    assert not any(n.fingerprint.startswith("fail|") for n in notices)
 
 
 def test_parallel_actions_each_pair_with_their_own_outcome() -> None:
@@ -185,13 +188,11 @@ def test_parallel_actions_each_pair_with_their_own_outcome() -> None:
     tracker.feed(_fail(at=T0 + 2, action_id="tu_a", kind="Bash"))
     state = tracker.state_of("some-agent", "s1")
     assert state is not None
-    assert state.pending_failures == {"Bash": [T0 + 2, 1]}
+    assert state.pending_failures == {("Bash", ""): [T0 + 2, 1]}
     # tu_b 成功闭环，且**它自己那个槽被正确清掉**
     tracker.feed(_ok(at=T0 + 3, action_id="tu_b", kind="Edit"))
     assert state.open_actions == {}
-    # 注意：tu_b 的成功同时把 tu_a 的待确认失败取消了——它自己恢复了，
-    # 那不是用户的事。这条语义由 test_a_failure_the_agent_recovers_from_
-    # is_never_announced 单独钉，这里只验配对。
+    # 并行工具里已有成功 outcome，会话明确恢复；未确认失败不再补报。
     assert state.pending_failures == {}
 
 
@@ -249,13 +250,14 @@ def test_the_same_kind_failing_ten_times_pushes_one_primary() -> None:
     + 2 条「在兜圈子」（第 3、5 次升级）——后者的条数由 §6.6 单独钉。
     """
     tracker = ProgressTracker()
+    notices = []
     for step in range(10):
         at = T0 + step          # 每步 1 秒，远在 120 s 合并窗口内
         tracker.feed(_action(at=at, action_id=f"tu_{step}"))
-        tracker.feed(_fail(at=at, action_id=f"tu_{step}"))
-    notices = _confirm(tracker, T0 + 9)
-    primaries = [n for n in notices if n.fingerprint.startswith("fail|")]
-    assert len(primaries) == 1
+        notices.extend(tracker.feed(_fail(at=at, action_id=f"tu_{step}")))
+    assert len(notices) == 1
+    assert notices[0].fingerprint.startswith("retry|")
+    assert _confirm(tracker, T0 + 9) == []
 
 
 def test_the_same_failure_after_the_window_speaks_again() -> None:
@@ -267,9 +269,8 @@ def test_the_same_failure_after_the_window_speaks_again() -> None:
     # 第三次失败：重试链当场升级（连续失败本身就是模式，不必等确认）
     escalated = tracker.feed(_fail(at=T0 + 200))
     assert any(n.fingerprint.startswith("retry|") for n in escalated)
-    # 主通知则要等确认窗口过去
-    confirmed = tracker.tick(T0 + 201)
-    assert [n.fingerprint for n in confirmed] == ["fail|some-agent|s1|Bash"]
+    # 同一 incident 已报兜圈子，不再补一条出事了。
+    assert tracker.tick(T0 + 201) == []
 
 
 def test_a_read_only_failure_stays_silent() -> None:
@@ -749,26 +750,25 @@ def test_boundary_returns_to_idle() -> None:
     tracker = ProgressTracker()
     tracker.feed(_action(at=T0))
     tracker.feed(_boundary(at=T0 + 10))
-    # 刚结束一轮**不按灯**——下一轮可能下一秒就开始（2026-11-27 误报的修法）
-    assert tracker.counts()["running"] == 1
-    _settle(tracker, T0 + 10)
+    # 显式回合结束立即显示等你输入；30 秒安静后才按完成。
+    assert tracker.counts()["waiting"] == 1
+    _settle(tracker, T0 + 40)
     assert tracker.counts()["idle"] == 1
 
 
-def test_the_light_stays_error_until_something_actually_succeeds() -> None:
-    """失败之后灯不许被一个新动作擦掉——用户还没看到那条错误呢。
-
-    只有一次**成功的 outcome** 能把 🔴 拉回 🟢。这条是刻意的：
-    否则 Agent 失败后立刻换一招，灯就绿了，用户正好在那时候扫一眼。
-    """
+def test_new_progress_recovers_the_light_and_cancels_pending_failure() -> None:
+    """失败后继续执行就是恢复，不能等 120 秒后补报整个会话出事。"""
     tracker = ProgressTracker()
-    tracker.feed(_action(at=T0))
-    tracker.feed(_fail(at=T0 + 1))
-    tracker.feed(_action(at=T0 + 2, action_id="tu_2"))
+    tracker.feed(_action(at=T0, kind="PowerShell"))
+    tracker.feed(_fail(at=T0 + 1, kind="PowerShell"))
+    assert tracker.counts()["error"] == 1
+    tracker.feed(_action(at=T0 + 2, action_id="tu_2", kind="Bash"))
     state = tracker.state_of("some-agent", "s1")
     assert state is not None
-    assert state.light.value == "error"
-    tracker.feed(_ok(at=T0 + 3, action_id="tu_2"))
+    assert state.light.value == "running"
+    assert state.pending_failures == {}
+    assert tracker.tick(T0 + 121) == []
+    tracker.feed(_ok(at=T0 + 3, action_id="tu_2", kind="Bash"))
     assert state.light.value == "running"
 
 
@@ -1018,7 +1018,7 @@ def test_a_turn_ending_does_not_make_the_session_idle() -> None:
     tracker.feed(_action(at=T0))
     tracker.feed(_boundary(at=T0 + 10))
     assert tracker.counts()["idle"] == 0, "一轮刚结束就被当成闲着了"
-    assert tracker.counts()["running"] == 1
+    assert tracker.counts()["waiting"] == 1
 
 
 def test_the_finished_notice_waits_for_the_session_to_go_quiet() -> None:
@@ -1026,8 +1026,8 @@ def test_the_finished_notice_waits_for_the_session_to_go_quiet() -> None:
     tracker = _tracker(extra_notify_roles=frozenset({"boundary"}))
     tracker.feed(_action(at=T0))
     tracker.feed(_boundary(at=T0 + 10))
-    assert tracker.tick(T0 + 500) == [], "还没安静够就报完了"
-    out = tracker.tick(T0 + 700)
+    assert tracker.tick(T0 + 39) == [], "还没安静够就报完了"
+    out = tracker.tick(T0 + 40)
     assert [n.role for n in out] == ["boundary"]
 
 
@@ -1047,9 +1047,11 @@ def test_a_new_action_after_a_boundary_holds_the_notice_back() -> None:
     tracker.feed(_ok(action_id="tu_2", at=T0 + 450))
     tracker.feed(_action(action_id="tu_3", at=T0 + 500))
     tracker.feed(_ok(action_id="tu_3", at=T0 + 550))
-    # 距第一轮边界已经 690 秒，但距最后一个事件只有 150 秒
+    # 第一轮的完成确认已被新活动取消，不能迟报。
     assert tracker.tick(T0 + 700) == [], "第二轮还在跑就报第一轮跑完了"
-    out = tracker.tick(T0 + 1200)
+    tracker.feed(_boundary(at=T0 + 600))
+    assert tracker.tick(T0 + 629) == []
+    out = tracker.tick(T0 + 630)
     assert [n.role for n in out] == ["boundary"]
 
 
@@ -1058,7 +1060,7 @@ def test_the_finished_notice_fires_once_then_the_light_is_idle() -> None:
     tracker = _tracker(extra_notify_roles=frozenset({"boundary"}))
     tracker.feed(_action(at=T0))
     tracker.feed(_boundary(at=T0 + 10))
-    assert len(tracker.tick(T0 + 700)) == 1
+    assert len(tracker.tick(T0 + 740)) == 1
     assert tracker.counts()["idle"] == 1
     assert tracker.tick(T0 + 2000) == [], "报过了还在报"
 
@@ -1068,7 +1070,7 @@ def test_a_new_round_after_settling_reports_again() -> None:
     tracker = _tracker(extra_notify_roles=frozenset({"boundary"}))
     tracker.feed(_action(at=T0))
     tracker.feed(_boundary(at=T0 + 10))
-    assert len(tracker.tick(T0 + 700)) == 1
+    assert len(tracker.tick(T0 + 740)) == 1
 
     tracker.feed(_action(at=T0 + 800))
     tracker.feed(_action(at=T0 + 900))
@@ -1081,8 +1083,8 @@ def test_a_new_round_after_settling_reports_again() -> None:
     # 现在静音判据只认**真实活动**（action / outcome），边界不算。
     # 本轮最后一次真实活动是 T0+900，所以 T0+1400（差 500s）还在窗口内、
     # T0+1500（差 600s）刚好到点——两条都钉，免得回归。
-    assert tracker.tick(T0 + 1400) == []
-    out = tracker.tick(T0 + 1500)
+    assert tracker.tick(T0 + 1029) == []
+    out = tracker.tick(T0 + 1030)
     assert [n.role for n in out] == ["boundary"]
     assert "第 2 轮" in out[0].detail
     # 发过就没了：下一 tick 不该重复（指纹 + last_round 已清双重保证）
@@ -1217,9 +1219,7 @@ def test_it_does_not_blame_a_subagent_that_barely_failed() -> None:
     notices = tracker.feed(_fail(at=T0 + 2, action_id="tu_2",
                                  subagent_id="aa11bb22"))
     retry = [n for n in notices if n.fingerprint.startswith("retry|")]
-    assert retry, "三次失败没升级"
-    assert "子代理" not in retry[0].detail, (
-        "只失败了一次的子代理被指名了")
+    assert retry == [], "不同子代理/父会话的失败不能串成同一条重试链"
 
 
 def test_it_names_the_worst_of_several_subagents() -> None:
@@ -1279,14 +1279,19 @@ def test_the_parent_count_is_unchanged_by_the_new_dimension() -> None:
     right = with_sub.state_of("some-agent", "s1")
     assert left is not None and right is not None
     assert right.actions == left.actions
-    assert right.fail_streak == left.fail_streak
+    assert sum(right.fail_streak.values()) == sum(left.fail_streak.values())
     assert right.rounds == left.rounds
 
 
-def test_a_subagent_id_on_a_boundary_is_rejected() -> None:
-    """边界是会话级的，挂个子代理 id 上去会让人以为那一轮是它自己的。"""
-    with pytest.raises(ValueError):
-        _sig(Role.BOUNDARY, at=T0, subagent_id="aa11bb22")
+def test_a_subagent_boundary_does_not_put_the_parent_to_wait() -> None:
+    """子代理回合结束只记活动，不把父会话改成等你输入。"""
+    tracker = ProgressTracker()
+    tracker.feed(_action(at=T0, action_id="parent", kind="Bash"))
+    tracker.feed(_sig(Role.BOUNDARY, at=T0 + 1, subagent_id="aa11bb22"))
+    state = tracker.state_of("some-agent", "s1")
+    assert state is not None
+    assert state.light.value == "running"
+    assert state.subagent_seen["aa11bb22"] == T0 + 1
 
 
 def test_the_transcript_agent_id_reaches_the_signal() -> None:
