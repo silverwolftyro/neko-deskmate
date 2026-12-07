@@ -6,6 +6,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import Callable, Iterator
+
+from ..events import UnifiedEvent
 from .claude_code import (
     ClaudeCodeAdapter,
     iter_transcript_files,
@@ -27,6 +31,42 @@ from .opencode import (
     OpenCodeReadError,
 )
 
+
+@dataclass(eq=False)
+class PollBatch:
+    """一次观测读取的暂存结果；调用 ``commit()`` 后才推进水位。"""
+
+    events: list[UnifiedEvent]
+    commit: Callable[[], None]
+
+    def __post_init__(self) -> None:
+        callback = self.commit
+        committed = False
+
+        def commit_once() -> None:
+            nonlocal committed
+            if committed:
+                return
+            callback()
+            committed = True
+
+        self.commit = commit_once
+
+    def __iter__(self) -> Iterator[UnifiedEvent]:
+        return iter(self.events)
+
+    def __len__(self) -> int:
+        return len(self.events)
+
+    def __bool__(self) -> bool:
+        return bool(self.events)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, PollBatch):
+            return self.events == other.events
+        return self.events == other
+
+
 __all__ = [
     "AGENT_CODEX",
     "AGENT_OPENCODE",
@@ -38,6 +78,7 @@ __all__ = [
     "GatewayAdapter",
     "OpenCodeAdapter",
     "OpenCodeReadError",
+    "PollBatch",
     "discover_agents",
     "iter_rollout_files",
     "iter_transcript_files",

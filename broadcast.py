@@ -455,33 +455,42 @@ class Broadcaster:
         """
         return "respond" if self.speak else "blind"
 
-    def resolve_ai_behavior(self, now: float | None = None) -> str:
-        """发一条播报前问一次：这条能不能让她开口。
+    def reserve_ai_behavior(self, now: float | None = None) -> tuple[str, float, float]:
+        """原子检查并占用 respond 冷却，返回 ``(行为, 占用时间, 原时间)``。
 
-        ``speak`` 关着 → 永远 ``blind``。**没有例外。**
-        ``speak`` 开着但**上一条 respond 还没过冷却窗** → 这条降级成 ``blind``。
-
-        降级不是"少个功能"：宿主前端有个弄坏了要重启整个 App 的 bug
-        （见 ``RESPOND_COOLDOWN`` 的注释），而插件没有任何理由去连发。
-        文字照旧上屏，用户只是这一轮听不到她说话。
-
-        2026-11-28 删掉 ``force=`` 参数。它"只绕过 ``speak``、不绕过冷却"，
-        听着是个小心眼的逃逸口，实际效果是：用户在面板上关掉
-        「让猫娘说一说」，她照旧在跑完/出事/在等时开口——而面板文案承诺的
-        是「切换播报是只出文字，还是让猫娘用她自己的话复述一遍」。
-        **同意闸门上不该有 override 参数**：只要有，就一定会有一个
-        "这个功能明确需要它"的调用方来用它，而用户那个开关就再也不生效了。
-        功能自己有开关（``[agent_deskmate.progress].voice``），
-        要放行它走它自己的开关，不走去总开关上凿洞这条路。
+        生产播报在推送失败时用 ``refund_respond_reservation`` 退还这次占用；
+        这样既不会白扣 30 秒，也不会让两个线程同时通过检查。
         """
+        stamp = time.time() if now is None else float(now)
+        with self._respond_lock:
+            previous = self._last_respond_at
+            if not self.speak or stamp - previous < RESPOND_COOLDOWN:
+                return "blind", previous, previous
+            self._last_respond_at = stamp
+            return "respond", stamp, previous
+
+    def resolve_ai_behavior(self, now: float | None = None, *,
+                            reserve: bool = True) -> str:
+        """兼容入口：默认原子占用；``reserve=False`` 只检查不占用。"""
+        if reserve:
+            return self.reserve_ai_behavior(now)[0]
         if not self.speak:
             return "blind"
         stamp = time.time() if now is None else float(now)
         with self._respond_lock:
-            if stamp - self._last_respond_at < RESPOND_COOLDOWN:
-                return "blind"
+            return "blind" if stamp - self._last_respond_at < RESPOND_COOLDOWN else "respond"
+
+    def refund_respond_reservation(self, reservation: float, previous: float) -> None:
+        """推送失败时退还占用；若已有别的线程占用，不能覆盖它的时间。"""
+        with self._respond_lock:
+            if self._last_respond_at == reservation:
+                self._last_respond_at = previous
+
+    def mark_respond_sent(self, now: float | None = None) -> None:
+        """respond 确实发送成功后才开始冷却。"""
+        stamp = time.time() if now is None else float(now)
+        with self._respond_lock:
             self._last_respond_at = stamp
-            return "respond"
 
     def coalesce(self, hit: RuleHit) -> RuleHit | None:
         """只过合并器，不播。返回 None 表示窗口内重复，调用方该丢掉。
@@ -516,7 +525,7 @@ class Broadcaster:
 
         text = render_text(hit)
         command_length = getattr(hit, "command_length", None)
-        behavior = self.resolve_ai_behavior()
+        behavior, reservation, previous = self.reserve_ai_behavior()
         if behavior != "respond":
             outcome = push_text(
                 self._push, text,
@@ -572,6 +581,12 @@ class Broadcaster:
             # 任一半没送出去都算没播成——她说了但用户没看见原文，
             # 和用户看见了原文但她没说，两种都是残的。
             outcome = spoken if spoken != "sent" else kept
+        if behavior == "respond":
+            if spoken == "sent":
+                # 语音已经发出去就要冷却；留底那条失败不能把音频侧的安全窗退回去。
+                self.mark_respond_sent()
+            else:
+                self.refund_respond_reservation(reservation, previous)
         if outcome == "sent":
             self.sent += 1
             # 聊天窗里给人看的是原文；落盘的一律过 for_log（脱敏 + 可选截断）

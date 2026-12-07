@@ -18,6 +18,7 @@ import json
 import queue
 import sqlite3
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 import plugin.plugins.agent_deskmate as module
@@ -96,6 +97,11 @@ class WatcherHost:
     _ensure_watchers = AgentDeskmatePlugin._ensure_watchers
     _poll_source = AgentDeskmatePlugin._poll_source
     _poll_once = AgentDeskmatePlugin._poll_once
+    _event_key = AgentDeskmatePlugin._event_key
+    _remember_event = AgentDeskmatePlugin._remember_event
+    _flush_event_outbox = AgentDeskmatePlugin._flush_event_outbox
+    _job_sort_key = AgentDeskmatePlugin._job_sort_key
+    _trim_pending_overflow = AgentDeskmatePlugin._trim_pending_overflow
 
     def _restore_pending_completions(self, config):
         return None
@@ -130,6 +136,8 @@ class WatcherHost:
         self._tracker = ProgressTracker()
         self._tracker_cfg = None
         self._pending_pushes: list = []
+        self._event_ledger = OrderedDict()
+        self._event_outbox = {}
         self._session_end_queue = queue.SimpleQueue()
         self.logger = ListLogger()
         self.push_message = RecordingPush()

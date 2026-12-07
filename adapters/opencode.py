@@ -484,7 +484,8 @@ def read_new_message_rows(db_path: Any, watermark: int = 0,
         )
         for row in cursor:
             data = dict(row)
-            new_watermark = max(new_watermark, int(data.pop("_rowid")))
+            # 保留 rowid：event_id 需要它把同一行的多个 part/事件区分开。
+            new_watermark = max(new_watermark, int(data["_rowid"]))
             rows.append(data)
     finally:
         connection.close()
@@ -629,11 +630,15 @@ class OpenCodeAdapter:
         return self._note
 
     def poll(self) -> list[UnifiedEvent]:
-        """读一轮增量。**水位只在全部处理完之后前移。**
+        """兼容旧调用方：读取后立即提交水位。"""
+        batch = self.poll_batch()
+        batch.commit()
+        return batch.events
 
-        半路出错就前移的话，这一批事件下一次不会再读，等于整批静默丢失——
-        正是 B4 声称修好的那个形状，只是换了个触发点。
-        """
+    def poll_batch(self):
+        """读一轮增量并暂存水位/版本提示；``commit()`` 后才生效。"""
+        from . import PollBatch
+
         try:
             rows, watermark = read_new_message_rows(
                 self.db_path, self._watermark)
@@ -642,31 +647,51 @@ class OpenCodeAdapter:
         sessions = self._session_meta(rows)
         events: list[UnifiedEvent] = []
         for row in rows:
-            events.extend(parse_message(
+            row_events = parse_message(
                 session=_text(row.get("session_id")),
                 mtype=_text(row.get("type")),
                 ts=_iso_from_ms(row.get("time_created")),
                 data=_loads(row.get("data")),
                 sessions=sessions,
-            ))
-        self._watermark = watermark
-        # 版本每轮重判一次：用户升级 opencode 之后这句提示要自己消失，
-        # 不然它会继续说"看不到动作"，而那时已经能看到了。
-        # 说没说由 _announce_note 的去重管着，不会每 3 秒刷一遍。
-        self._refresh_note()
-        return events
+            )
+            rowid = int(row["_rowid"])
+            for event_index, event in enumerate(row_events):
+                part_id = event.tool_use_id or event_index
+                events.append(event.model_copy(update={
+                    "event_id": (
+                        f"opencode:session_message:{rowid}:"
+                        f"{event.event}:{part_id}"
+                    ),
+                }))
+        note, logged_note, warning = self._staged_note()
+        committed = False
 
-    def _refresh_note(self) -> None:
-        """重判版本落差。**判不出来就沿用上一轮的结论**。
+        def commit() -> None:
+            nonlocal committed
+            if committed:
+                return
+            self._watermark = watermark
+            self._note = note
+            self._logged_note = logged_note
+            committed = True
+            if warning and self._logger is not None:
+                self._logger.warning("%s", warning)
 
-        它抛异常的话，这一轮已经读到的事件会跟着一起没——那是
-        "少播一批"最难查的形态（一句提示换来丢一批播报，绝对不换）。
-        """
+        return PollBatch(events, commit)
+
+    def _staged_note(self) -> tuple[str, str, str]:
+        """重判版本落差；返回暂存状态与提交后再发的提示。"""
+        note = self._note
+        logged_note = self._logged_note
         try:
-            note = tool_call_note(_read_version(self.db_path))
+            refreshed = tool_call_note(_read_version(self.db_path))
         except (sqlite3.Error, OSError):
-            return
-        self._announce_note(note)
+            return note, logged_note, ""
+        if refreshed != logged_note:
+            logged_note = refreshed
+            note = refreshed
+            return note, logged_note, note
+        return note, logged_note, ""
 
     def _session_meta(self, rows: list[dict[str, Any]]
                       ) -> dict[str, dict[str, Any]]:

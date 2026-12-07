@@ -1,0 +1,282 @@
+"""适配器水位事务与稳定事件 ID 的聚焦回归测试。"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+from plugin.plugins.agent_deskmate.adapters import PollBatch
+from plugin.plugins.agent_deskmate.adapters import claude_code as claude_code_mod
+from plugin.plugins.agent_deskmate.adapters.claude_code import ClaudeCodeAdapter
+from plugin.plugins.agent_deskmate.adapters.codex import CodexAdapter
+from plugin.plugins.agent_deskmate.adapters.codex_history import (
+    _item_events,
+    _turn_event,
+)
+from plugin.plugins.agent_deskmate.adapters.gateway import GatewayAdapter
+from plugin.plugins.agent_deskmate.adapters.opencode import OpenCodeAdapter
+from plugin.plugins.agent_deskmate.events import UnifiedEvent
+
+
+def _event(event_id: str = "") -> UnifiedEvent:
+    return UnifiedEvent(
+        agent="test", session="s", event="turn_end", ts="2026-12-07T00:00:00Z",
+        event_id=event_id,
+    )
+
+
+def test_poll_batch_is_list_compatible_and_commit_is_idempotent() -> None:
+    calls: list[int] = []
+    batch = PollBatch([], lambda: calls.append(1))
+    assert batch == []
+    assert [] == batch
+    assert list(batch) == []
+    assert len(batch) == 0
+    assert not batch
+    batch.commit()
+    batch.commit()
+    assert calls == [1]
+
+    event = _event("memory-only")
+    assert "event_id" not in event.model_dump()
+    assert list(PollBatch([event], lambda: None)) == [event]
+
+
+def test_claude_batch_commits_offsets_and_has_stable_ids(tmp_path: Path) -> None:
+    adapter = ClaudeCodeAdapter(tmp_path)
+    path = tmp_path / "session.jsonl"
+    first = {
+        "type": "assistant", "uuid": "record-1", "sessionId": "s",
+        "timestamp": "2026-12-07T00:00:00Z",
+        "message": {"content": [
+            {"type": "tool_use", "id": "tool-1", "name": "Bash", "input": {}},
+        ]},
+    }
+    second = {
+        "type": "user", "sessionId": "s", "timestamp": "2026-12-07T00:00:01Z",
+        "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "tool-1", "is_error": False},
+        ]},
+    }
+    first_line = json.dumps(first).encode() + b"\n"
+    path.write_bytes(first_line + json.dumps(second).encode() + b"\n")
+
+    batch = adapter.poll_batch()
+    assert [event.event_id for event in batch] == [
+        "claude-code:record-1:tool_use:tool-1",
+        f"claude-code:{path}:{len(first_line)}:0",
+    ]
+    assert adapter._offsets == {}
+    batch.commit()
+    batch.commit()
+    assert str(path) in adapter._offsets
+    assert adapter.poll_batch() == []
+
+
+def test_claude_file_failure_keeps_old_offset_and_other_file_progress(
+        tmp_path: Path, monkeypatch) -> None:
+    adapter = ClaudeCodeAdapter(tmp_path)
+    bad = tmp_path / "bad.jsonl"
+    good = tmp_path / "good.jsonl"
+
+    def record(tool_id: str) -> bytes:
+        return json.dumps({
+            "type": "assistant", "uuid": tool_id, "sessionId": "s",
+            "timestamp": "2026-12-07T00:00:00Z",
+            "message": {"content": [
+                {"type": "tool_use", "id": tool_id, "name": "Bash", "input": {}},
+            ]},
+        }).encode() + b"\n"
+
+    bad.write_bytes(record("old"))
+    adapter.poll()
+    old_offset = adapter._offsets[str(bad)]
+    bad.write_bytes(bad.read_bytes() + record("new"))
+    good.write_bytes(record("good"))
+    original = claude_code_mod.read_new_transcript_events
+
+    def read(path, offset=0):
+        if Path(path).name == "bad.jsonl":
+            raise OSError("locked")
+        return original(path, offset)
+
+    monkeypatch.setattr(
+        "plugin.plugins.agent_deskmate.adapters.claude_code.read_new_transcript_events",
+        read,
+    )
+    batch = adapter.poll_batch()
+    assert [event.tool_use_id for event in batch] == ["good"]
+    assert adapter._offsets[str(bad)] == old_offset
+    batch.commit()
+    assert adapter._offsets[str(bad)] == old_offset
+    assert str(good) in adapter._offsets
+
+
+def test_codex_rollout_batch_commits_offsets_and_uses_call_ids(
+        tmp_path: Path) -> None:
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    adapter = CodexAdapter(sessions)
+    path = sessions / "rollout-test.jsonl"
+    records = [
+        {"type": "session_meta", "timestamp": "2026-12-07T00:00:00Z",
+         "payload": {"session_id": "s", "cwd": "D:\\work"}},
+        {"type": "response_item", "timestamp": "2026-12-07T00:00:01Z",
+         "payload": {"type": "function_call", "call_id": "call-1", "name": "Bash"}},
+        {"type": "event_msg", "timestamp": "2026-12-07T00:00:02Z",
+         "payload": {"type": "item_completed", "item": {
+             "type": "CommandExecution", "id": "call-1", "status": "completed",
+         }}},
+    ]
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+
+    batch = adapter.poll_batch()
+    assert [event.event_id for event in batch] == [
+        "codex:call-1:response_item/function_call",
+        "codex:call-1:event_msg/item_completed",
+    ]
+    assert adapter._offsets == {}
+    batch.commit()
+    assert str(path) in adapter._offsets
+    assert adapter.poll_batch() == []
+
+
+def test_codex_boundary_ids_use_turn_id_and_fallback_is_stable(
+        tmp_path: Path) -> None:
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    adapter = CodexAdapter(sessions)
+    path = sessions / "rollout-boundaries.jsonl"
+    records = [
+        {"type": "event_msg", "timestamp": "2026-12-07T00:00:00Z",
+         "payload": {"type": "task_started", "turn_id": "turn-1"}},
+        {"type": "event_msg", "timestamp": "2026-12-07T00:00:01Z",
+         "payload": {"type": "task_complete", "turn_id": "turn-1"}},
+        {"type": "event_msg", "timestamp": "2026-12-07T00:00:02Z",
+         "payload": {"type": "task_started"}},
+    ]
+    lines = [json.dumps(record).encode() + b"\n" for record in records]
+    path.write_bytes(b"".join(lines))
+    fallback_offset = len(lines[0]) + len(lines[1])
+
+    first = adapter.poll_batch()
+    second = adapter.poll_batch()
+    assert [event.event_id for event in first] == [
+        "codex:turn-1:event_msg/task_started",
+        "codex:turn-1:event_msg/task_complete",
+        f"codex:{path}:{fallback_offset}:0",
+    ]
+    assert [event.event_id for event in second] == [event.event_id for event in first]
+    assert adapter._offsets == {}
+    first.commit()
+    assert adapter.poll_batch() == []
+
+
+def test_codex_history_ids_and_cursor_commit(
+        tmp_path: Path, monkeypatch) -> None:
+    row = {
+        "row_id": 9, "item_id": "call-1", "thread_id": "s", "turn_id": "t",
+        "rollout_ordinal": 1, "created_at_ms": 0, "item_type": "commandExecution",
+        "status": "completed", "exit_code": 0, "duration_ms": 1, "cwd": None,
+    }
+    assert [event.event_id for event in _item_events(row)] == [
+        "thread_items:9:tool_use", "thread_items:9:tool_result",
+    ]
+    turn = _turn_event({
+        "row_id": 4, "thread_id": "s", "turn_id": "t", "rollout_ordinal": 1,
+        "status": "completed", "started_at": 0, "completed_at": 0,
+        "duration_ms": 1,
+    })
+    assert turn is not None
+    assert turn.event_id == "thread_turns:4:turn_end"
+
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    adapter = CodexAdapter(sessions)
+    adapter._history_db = tmp_path / "history.db"
+    adapter._history_db.write_bytes(b"fake")
+    monkeypatch.setattr(
+        "plugin.plugins.agent_deskmate.adapters.codex.read_new_history_events",
+        lambda *_args: ([_event("thread_items:10:tool_use")], 10, 0),
+    )
+    batch = adapter.poll_batch()
+    assert batch
+    assert adapter._history_cursor == (0, 0)
+    batch.commit()
+    assert adapter._history_cursor == (10, 0)
+
+
+def test_gateway_batch_commits_watermark_and_uses_rowid(tmp_path: Path) -> None:
+    db = tmp_path / "gateway.db"
+    connection = sqlite3.connect(db)
+    connection.execute(
+        "CREATE TABLE proxy_request_logs (request_id TEXT, app_type TEXT, "
+        "model TEXT, input_tokens INTEGER, output_tokens INTEGER, "
+        "total_cost_usd TEXT, latency_ms INTEGER, status_code INTEGER, "
+        "error_message TEXT, session_id TEXT, created_at INTEGER)"
+    )
+    connection.execute(
+        "INSERT INTO proxy_request_logs VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("r1", "claude", "m", 1, 2, "0.1", 3, 200, "", "s", 1),
+    )
+    connection.commit()
+    connection.close()
+
+    adapter = GatewayAdapter(db, start_at_end=False)
+    batch = adapter.poll_batch()
+    assert [event.event_id for event in batch] == ["gateway:proxy_request_logs:1"]
+    assert adapter.watermark == 0
+    batch.commit()
+    assert adapter.watermark == 1
+    assert adapter.poll_batch() == []
+
+
+def test_opencode_batch_commits_watermark_note_and_uses_rowid(
+        tmp_path: Path) -> None:
+    db = tmp_path / "opencode.db"
+    connection = sqlite3.connect(db)
+    connection.execute(
+        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, "
+        "agent TEXT, model TEXT, cost REAL, tokens_input INTEGER, "
+        "tokens_output INTEGER, tokens_reasoning INTEGER, version TEXT)"
+    )
+    connection.execute(
+        "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, "
+        "type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT)"
+    )
+    connection.execute(
+        "INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?)",
+        ("s", "D:\\work", "build", None, 0, 0, 0, 0, "2.0.18"),
+    )
+    connection.commit()
+    connection.close()
+
+    adapter = OpenCodeAdapter(db)
+    old_note = adapter.unreadable_note()
+    assert old_note
+    connection = sqlite3.connect(db)
+    data = {"content": [{
+        "type": "tool", "id": "call-1", "name": "Bash",
+        "time": {"created": 1, "completed": 2},
+        "state": {"status": "completed"},
+    }]}
+    connection.execute(
+        "INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+        ("m1", "s", "assistant", 1, 1, 1, json.dumps(data)),
+    )
+    connection.execute("UPDATE session_v2 SET version = '2.4.0' WHERE id = 's'")
+    connection.commit()
+    connection.close()
+
+    batch = adapter.poll_batch()
+    assert [event.event_id for event in batch] == [
+        "opencode:session_message:1:tool_use:call-1",
+        "opencode:session_message:1:tool_result:call-1",
+    ]
+    assert adapter.watermark == 0
+    assert adapter.unreadable_note() == old_note
+    batch.commit()
+    assert adapter.watermark == 1
+    assert adapter.unreadable_note() == ""
+    assert adapter.poll_batch() == []

@@ -28,7 +28,7 @@ import os
 import queue
 import subprocess
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
@@ -58,6 +58,7 @@ from .adapters import (
     CodexAdapter,
     GatewayAdapter,
     OpenCodeAdapter,
+    PollBatch,
 )
 from .adapters.claude_code import (
     CwdCache,
@@ -267,6 +268,11 @@ TRANSCRIPT_TAIL_BYTES = 65536
 # 超出的部分进 ``_pending_pushes`` 队列，**下一轮接着发，不是丢掉**。
 MAX_BROADCAST_PER_TICK = 5
 
+# 观测事件重放账本：只存 ID 与处理阶段，不存事件内容或路径。
+EVENT_DEDUP_MAX = 4096
+EVENT_STATE_FED = 1
+EVENT_STATE_DONE = 2
+
 # 单轮审批卡并发上限：模型 worker 已有界，SDK 建卡/结算也不能一次全放出去。
 MAX_CARD_TASKS_PER_TICK = 8
 
@@ -292,6 +298,7 @@ def _prune_pending_jobs(jobs: list[Callable[[], str]], now: float) -> list[Calla
     return [
         job for job in jobs
         if getattr(job, "persistent", False)
+        or getattr(job, "event_id", "")
         or now - float(getattr(job, "created_at", now)) <= PUSH_JOB_TTL_SECONDS
     ]
 
@@ -302,6 +309,7 @@ class _PushJob:
 
     fn: Callable[[], str]
     created_at: float
+    event_id: str = ""
 
     def __call__(self) -> str:
         return self.fn()
@@ -315,7 +323,15 @@ def _deliver_notice(plugin: Any, notice: Notice, *, voice_on: bool,
         return "dropped"
     speakable = (_should_speak(notice) and getattr(notice, "voice_allowed", True)
                  and has_key and voice_on and broadcaster.speak)
-    behavior = broadcaster.resolve_ai_behavior() if speakable else "blind"
+    reservation = previous = 0.0
+    if speakable:
+        reserve = getattr(broadcaster, "reserve_ai_behavior", None)
+        if reserve is not None:
+            behavior, reservation, previous = reserve()
+        else:
+            behavior = broadcaster.resolve_ai_behavior()
+    else:
+        behavior = "blind"
     if speakable and behavior == "respond":
         result = _speak_notice(
             plugin.push_message, notice,
@@ -328,6 +344,15 @@ def _deliver_notice(plugin: Any, notice: Notice, *, voice_on: bool,
             source=SOURCE, logger=plugin.logger,
             ai_behavior=behavior)
         sent = result == "sent"
+    if behavior == "respond":
+        audio_sent = (isinstance(result, tuple) and len(result) == 2
+                      and result[0] == "sent")
+        if audio_sent:
+            broadcaster.mark_respond_sent()
+        else:
+            refund = getattr(broadcaster, "refund_respond_reservation", None)
+            if refund is not None:
+                refund(reservation, previous)
     if sent:
         plugin._recent_notices.append(notice.headline)
         records = getattr(plugin, "_recent_notice_records", None)
@@ -343,12 +368,14 @@ class _NoticeJob:
     """执行时才决定是否语音；完成通知直接发送确定状态，不调用模型。"""
 
     def __init__(self, plugin: "AgentDeskmatePlugin", notice: Notice, *,
-                 created_at: float, voice_on: bool, has_key: bool) -> None:
+                 created_at: float, voice_on: bool, has_key: bool,
+                 event_id: str = "") -> None:
         self.plugin = plugin
         self.notice = notice
         self.created_at = created_at
         self.voice_on = voice_on
         self.has_key = has_key
+        self.event_id = event_id
         self.persistent = notice.role in {ROLE_BOUNDARY, ROLE_WAITING}
 
     def __call__(self) -> str:
@@ -1277,6 +1304,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
             self.logger.warning(
                 "重载时丢弃 {} 条压在合并窗口里的通知（最晚晚 {}s，"
                 "跨批次合并的代价）", len(held), self._merge_window)
+        pending_events = getattr(self, "_event_outbox", None)
+        if pending_events:
+            self.logger.warning(
+                "重载时有 %d 个观测事件尚未完成播报入队，将随适配器重置丢弃",
+                len(pending_events))
         # B11：在飞的一批审查。**它回来的结论没人接了**——queue 和 future
         # 都要重建。必须留一行：用户少看到几条播报，而这里是她唯一能查到
         # 原因的地方。方向上是 fail-closed（丢了），但范围只有 warn/notice，
@@ -1313,6 +1345,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # 于是日志写"余下留待下一轮"、实际那条通知永久消失。
         # 规则层丢的就是一条删除播报——不可接受。
         self._pending_pushes: list[Callable[[], str]] = []
+        # 水位事务性：事件 ID → 已喂状态机 / 输出已完成；outbox 最多保留
+        # 一个被 pending 硬顶挡住的候选事件，重放时先续发，不重复喂 tracker。
+        self._event_ledger: OrderedDict[str, int] = OrderedDict()
+        self._event_outbox: dict[str, dict[str, Any]] = {}
         # P1c(b)：同目录通知的跨批次合并器。**建在这里**而不是 _ensure_watchers，
         # 理由同 _tracker——那条路有缓存早退，会被整条绕过。
         # 压在它手里的通知最晚晚一个窗口（默认 20s）发出；重载时会丢掉，
@@ -1839,25 +1875,18 @@ class AgentDeskmatePlugin(NekoPluginBase):
         )
         return self._broadcaster
 
-    def _poll_source(self, name: str, adapter: Any) -> list[UnifiedEvent]:
+    def _poll_source(self, name: str, adapter: Any) -> PollBatch:
         """轮询一个观测源，失败只降级**这一个**源（B4）。
 
-        老写法是两个 poll 顺序调用，网关一抛就把本轮已经读到的转录事件
-        一起带走——异常冒到 watch_tick，整轮作废，删除播报首当其冲。
-
-        **2026-11-28 L 条补第二类异常**：原来只捕 ``GatewayReadError``，
-        而转录侧的 ``rglob`` 与 ``stat`` 在文件被删时抛的是
-        ``FileNotFoundError``——它**不是** GatewayReadError 的子类，
-        于是照样冒到 watch_tick。网关侧有兜底、转录侧没有，
-        正是深审说的「一个观测源失败吞掉另一个」没修完的那一半。
-        现在按 ``OSError`` 一网打尽：文件系统层面的失败（删了、移了、
-        权限）都只降级这一个源。
-
-        限频日志：网关库锁是持续状态，不限制的话每 3 秒一条 warning，
-        日志会比播报还吵，真正要看的删除记录被冲掉。
+        生产适配器返回 ``PollBatch``：读取时不推进最终水位，``commit()``
+        由 ``_poll_once`` 在下游处理完成后调用。旧适配器/测试桩没有
+        ``poll_batch`` 时才退回 ``poll()``，并用空 commit 保持兼容。
         """
         try:
-            return adapter.poll()
+            poll_batch = getattr(adapter, "poll_batch", None)
+            if poll_batch is not None:
+                return poll_batch()
+            return PollBatch(list(adapter.poll()), lambda: None)
         except OSError as exc:
             now = time.monotonic()
             last = self._source_error_at.get(name, 0.0)
@@ -1865,22 +1894,15 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 self._source_error_at[name] = now
                 self.logger.warning("{}观测源本轮读取失败（{}），已跳过：{}",
                                     name, type(exc).__name__, exc)
-            return []
+            return PollBatch([], lambda: None)
         except (GatewayReadError, OpenCodeReadError) as exc:
-            # 网关库锁 / opencode 库锁、表被改名、读撕裂：同一个形状，合成一条。
-            # 留着类型并排是为了日志里看得出是哪一类失败（排查时"是文件系统
-            # 还是库锁"是第一个分叉）。
-            #
-            # ⚠️ **OpenCodeReadError 必须在这儿**：它不是 OSError 的子类，
-            # 漏了它会一路冒到 watch_tick，把这一轮四个源的事件一起带走
-            # ——正是 B4 修好的那个形状，只是换了个源复犯。
             now = time.monotonic()
             last = self._source_error_at.get(name, 0.0)
             if now - last >= SOURCE_ERROR_LOG_EVERY:
                 self._source_error_at[name] = now
                 self.logger.warning("{}观测源本轮读取失败（{}），已跳过：{}",
                                     name, type(exc).__name__, exc)
-            return []
+            return PollBatch([], lambda: None)
 
     def _sync_tracker_config(self, config: dict[str, Any]) -> None:
         """配置变了就换一个新 tracker。
@@ -2089,150 +2111,211 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 return
             self._tracker.stop(agent, session, at)
 
-    def _poll_once(self, config: dict[str, Any]) -> list[str]:
-        """扫一轮观测源 → 跑规则 → 喂状态机 → 播报。同步函数，由 timer 丢进线程执行。
+    def _event_key(self, event: UnifiedEvent) -> str:
+        """生产事件由适配器给稳定 ID；旧桩/缺字段时才用元数据回退。"""
+        if event.event_id:
+            return event.event_id
+        parts = (
+            event.agent, event.session, event.event, event.ts,
+            event.tool_use_id or "", event.source_type,
+            str(event.status_code), str(event.is_error),
+            event.subagent_id,
+        )
+        return "fallback:" + "|".join(parts)
 
-        返回本轮播报结果列表，便于测试与入口观察。
-        """
+    def _remember_event(self, event_id: str, state: int) -> None:
+        ledger = getattr(self, "_event_ledger", None)
+        if ledger is None:
+            ledger = self._event_ledger = OrderedDict()
+        ledger[event_id] = state
+        ledger.move_to_end(event_id)
+        while len(ledger) > EVENT_DEDUP_MAX:
+            ledger.popitem(last=False)
+
+    def _flush_event_outbox(self, event_id: str, *, reviewer: Any,
+                            broadcaster: Broadcaster, now: float,
+                            voice_on: bool, has_key: bool) -> bool:
+        """把一个候选事件的输出整体入队；pending 硬顶不够时原样留着重试。"""
+        outbox = getattr(self, "_event_outbox", None)
+        if outbox is None:
+            outbox = self._event_outbox = {}
+        effects = outbox.get(event_id)
+        if effects is None:
+            self._remember_event(event_id, EVENT_STATE_DONE)
+            return True
+
+        hits = list(effects.get("hits", []))
+        notices = list(effects.get("ready_notices", []))
+        if reviewer is None:
+            hits = merge_multi_delete(hits)
+
+        jobs: list[Callable[[], str]] = []
+        review_hits: list[Any] = []
+        for hit in hits:
+            if reviewer is not None and _reviewable_broadcast(hit):
+                review_hits.append(hit)
+                continue
+            jobs.append(_PushJob(
+                partial(broadcaster.broadcast,
+                        _downgrade_unconfirmed_critical(hit)),
+                now, event_id=event_id,
+            ))
+        notices.sort(key=lambda notice: 0 if notice.role in {
+            ROLE_BOUNDARY, ROLE_WAITING} else 1)
+        for notice in notices:
+            jobs.append(_NoticeJob(
+                self, notice, created_at=now, voice_on=voice_on,
+                has_key=has_key, event_id=event_id,
+            ))
+
+        if len(self._pending_pushes) + len(jobs) > MAX_PENDING_PUSHES:
+            return False
+
+        # 先确认 pending 容得下，再碰合并器/审查队列，避免重放被自己的窗口吞掉。
+        for hit in review_hits:
+            kept = broadcaster.coalesce(hit)
+            if kept is not None:
+                self._review_queue.append(kept)
+        self._pending_pushes.extend(jobs)
+        del outbox[event_id]
+        self._remember_event(event_id, EVENT_STATE_DONE)
+        return True
+
+    def _job_sort_key(self, job: Callable[[], str]) -> tuple[int, int]:
+        if isinstance(job, _NoticeJob):
+            return (1, 0 if job.notice.role in {ROLE_BOUNDARY, ROLE_WAITING} else 1)
+        return (0, 0)
+
+    def _trim_pending_overflow(self, jobs: list[Callable[[], str]]) -> list[Callable[[], str]]:
+        """硬顶仍然有效；但带 event_id 的任务不丢，优先淘汰无归属的旧任务。"""
+        if len(jobs) <= MAX_PENDING_PUSHES:
+            return jobs
+        event_jobs = [job for job in jobs if getattr(job, "event_id", "")]
+        other_jobs = [job for job in jobs if not getattr(job, "event_id", "")]
+        keep_other = max(0, MAX_PENDING_PUSHES - len(event_jobs))
+        dropped = other_jobs[:max(0, len(other_jobs) - keep_other)]
+        keep = {id(job) for job in event_jobs}
+        keep.update(id(job) for job in other_jobs[-keep_other:] if keep_other)
+        kept = [job for job in jobs if id(job) in keep]
+        self.logger.warning(
+            "积压推送 %d 条超过硬顶 %d 条，丢弃最旧的 %d 条（事件任务保留）",
+            len(jobs), MAX_PENDING_PUSHES, len(dropped))
+        return kept
+
+    def _poll_once(self, config: dict[str, Any]) -> list[str]:
+        """扫观测源 → 规则/状态机 → 入队 → 提交水位。同步函数，由 timer 跑。"""
         broadcaster = self._ensure_watchers(config)
         if broadcaster is None:
             return []
 
         mine_roots = _mine_roots(config)
-        # 有没有 key——只用来决定"要不要让她开口"（红线 3）。
         has_key = _has_model_key(config)
-        # 「跑完/出事/在等」这三类要不要走语音（``[agent_deskmate.progress].voice``）。
-        # **默认开**：这三类是用户明确要的功能（见 ``_should_speak``）。
-        # 它是**功能开关，不是总开关**——总开关是 ``broadcast_speak``，
-        # 两个都要开才真的会念（2026-11-28 之前这里是用 ``force=`` 绕过
-        # 总开关的，那个参数已删）。
-        # 语音是整套里最侵入的一种，所以这一票必须够得着：面板上有它。
         voice_on = _to_bool(_tracker_section(config).get("voice"), True)
-        # 「在等你」面板的开关。默认开——它回答的是「不确定有没有事在等我」，
-        # 而这个面板不需要 key（create_view 底层是 blind 投递，不走模型）。
         self._waiting_view_on = _to_bool(
             _tracker_section(config).get("waiting_view"), True)
-        events: list[UnifiedEvent] = []
-        # B4：两个源各自兜住。任何一个失败只降级它自己，
-        # 另一个源这一轮读到的事件照常播——网关库锁不该让删除播报消失。
+
+        batches: list[tuple[str, PollBatch]] = []
         if self._transcript_adapter is not None:
-            events.extend(self._poll_source("转录", self._transcript_adapter))
+            batches.append(("转录", self._poll_source("转录", self._transcript_adapter)))
         if self._gateway_adapter is not None:
-            events.extend(self._poll_source("网关", self._gateway_adapter))
-        # D 批：Codex rollout。第三源，同样单独兜——它炸了不该让删除播报消失。
+            batches.append(("网关", self._poll_source("网关", self._gateway_adapter)))
         if self._codex_adapter is not None:
-            events.extend(self._poll_source("Codex", self._codex_adapter))
-            # 升级 Codex 之后 rollout 变 .jsonl.zst，本插件读不了。那种
-            # "读不了"的默认表现是零事件——用户只觉得同桌猫不说话了。
-            # 所以把这句话写进源状态，面板与诊断都看得见。
+            batches.append(("Codex", self._poll_source("Codex", self._codex_adapter)))
             note = self._codex_adapter.unreadable_note()
             if note:
                 self._source_state["codex_rollout"] = "format_unreadable"
-        # opencode 本地库。第四源，同样单独兜。
         if self._opencode_adapter is not None:
-            events.extend(self._poll_source("opencode", self._opencode_adapter))
-            # v2.0.18 不落工具调用，action 这条路产出 ≈0。那种"读不到"的
-            # 默认表现是只剩边界事件——用户看到的是"有开始有结束，
-            # 但从来不知道它动了什么"，没有任何东西告诉他为什么。
-            # 所以把这句话写进源状态，面板与诊断都看得见。
+            batches.append(("opencode", self._poll_source("opencode", self._opencode_adapter)))
             if self._opencode_adapter.unreadable_note():
                 self._source_state["opencode_db"] = "tool_calls_missing"
 
-        # C 批 §三：状态机的**状态推进先跑完**（喂事件 + tick 都是纯函数、
-        # 不碰宿主），推送才和规则层合流进 jobs、共用一个条数上限。
-        # 顺序反过来会出这种事：规则层撞上限提前 return，tick 一次没跑，
-        # "未回包"整整晚一个回合才发现。
         self._sync_tracker_config(config)
         self._restore_pending_completions(config)
-        # HTTP 线程只入队；SessionEnd 必须在读转录前应用到状态机，
-        # 否则已关闭会话会被本轮迟到事件重新打开。
         self._drain_session_ends()
-        # P1c：先登记、后喂事件。顺序反了的话，「到期」和「tool_result 落进
-        # 转录」出现在同一轮时，那条 tool_result 就来不及被认成自伤——
-        # 而它 120 秒后照样播一条「出事了」。
         self._record_gate_stopped()
-        notices: list[Notice] = []
-        for event in events:
-            notices.extend(self._feed_tracker(event))
-        # P1b：审批挂起解除的那一刻，被扣住的那个 action 早就过了 300s。
-        # **必须先作废、再评估**——反了的话这一轮 tick 就把「有一步没有回包」
-        # 连同一个夸大的耗时发出去了，作废再来是马后炮。
-        blocked = self._approval_blocked_sessions()
-        dropped = self._tracker.release_gate(self._released_gate_sessions(blocked))
-        for (agent, session), count in sorted(dropped.items()):
-            # 这一行是"少播了一条"的唯一痕迹。静默的抑制等于没有抑制——
-            # 真机上出了一次"该报的没报"，排查时唯一能依靠的就是它。
-            self.logger.info(
-                "审批结束后作废 {} 个未闭环动作：{} 会话 {}"
-                "（工具没跑成，等不到结果，不报未回包）",
-                count, agent, session or "无")
-        notices.extend(self._tracker.tick(time.time(), blocked))
-        # P1c(b)：同目录多会话一字不差的重复通知合成一条。
-        # **跨批次**（真机验收 2026-11-24 测试 8 的根因：只合同一轮不够，
-        # 6 个会话 3 秒内失败，通知时间各自 +120s，跨过轮询相位就分成 3 条）。
-        # 放在这里而不是 tracker 里：tracker 的指纹去重按会话记账是对的
-        # （每个会话自己的状态没被污染），要合并的是"用户看到几条"。
-        # 代价是最晚一条晚一个窗口，见 broadcast.NoticeMerger 的文档。
-        now = time.time()
-        notices = self._merger.offer(notices, now)
 
-        # 恢复/重载后，过期任务直接丢弃；审计仍保留事实。
+        if getattr(self, "_event_ledger", None) is None:
+            self._event_ledger = OrderedDict()
+        if getattr(self, "_event_outbox", None) is None:
+            self._event_outbox = {}
+        ledger = self._event_ledger
+        outbox = self._event_outbox
+        reviewer = _broadcast_reviewer(config)
+        now = time.time()
+        ready_batches: list[PollBatch] = []
+        queue_blocked = False
+
+        for _name, batch in batches:
+            batch_ready = True
+            for event in batch.events:
+                event_id = self._event_key(event)
+                state = ledger.get(event_id, 0)
+                if state == EVENT_STATE_DONE:
+                    continue
+                if event_id not in outbox:
+                    hits = _hits_for_event(event, mine_roots)
+                    notices = (self._feed_tracker(event)
+                               if state != EVENT_STATE_FED else [])
+                    # 先保存原始通知并标记状态机已推进，再进合并器。
+                    # 合并器抛异常时，重放只续做合并/入队，不重复喂 tracker。
+                    outbox[event_id] = {
+                        "hits": hits,
+                        "notices": notices,
+                        "ready_notices": [],
+                        "prepared": False,
+                    }
+                    if state != EVENT_STATE_FED:
+                        self._remember_event(event_id, EVENT_STATE_FED)
+                effects = outbox[event_id]
+                if not effects["prepared"]:
+                    notices = list(effects["notices"])
+                    effects["ready_notices"] = (
+                        self._merger.offer(notices, now) if notices else [])
+                    effects["prepared"] = True
+                if not self._flush_event_outbox(
+                        event_id, reviewer=reviewer, broadcaster=broadcaster,
+                        now=now, voice_on=voice_on, has_key=has_key):
+                    batch_ready = False
+                    queue_blocked = True
+                    break
+            if batch_ready:
+                ready_batches.append(batch)
+            if queue_blocked:
+                break
+
+        global_notices: list[Notice] = []
+        if not queue_blocked:
+            blocked = self._approval_blocked_sessions()
+            dropped = self._tracker.release_gate(self._released_gate_sessions(blocked))
+            for (agent, session), count in sorted(dropped.items()):
+                self.logger.info(
+                    "审批结束后作废 {} 个未闭环动作：{} 会话 {}"
+                    "（工具没跑成，等不到结果，不报未回包）",
+                    count, agent, session or "无")
+            global_notices = self._tracker.tick(time.time(), blocked)
+            global_notices = self._merger.offer(global_notices, now)
+
         self._pending_pushes = _prune_pending_jobs(self._pending_pushes, now)
-        # 规则层排在通知层**前面**：删除/下派是安全信号，撞上条数上限时该被
-        # 推迟的是进度播报，不是"它刚删了文件"。tracker 的 Notice 本就按
-        # fingerprint 去过重、按窗口合并，天然稀疏，晚 3 秒无感。
         jobs: list[Callable[[], str]] = list(self._pending_pushes)
         self._pending_pushes = []
-
-        # B11：上一轮送去审查的结论先落地。** survivor 排在 pending 之后、
-        # 新事件之前**——它是上一轮就该发的，不该被这一轮的新事件挤掉位置。
         for hit in self._drain_review_survivors():
             jobs.append(_PushJob(
                 partial(broadcaster.broadcast, hit, already_coalesced=True), now))
-
-        reviewer = _broadcast_reviewer(config)
-        for event in events:
-            event_hits = _hits_for_event(event, mine_roots)
-            # **没有审查时才合成多条删除**（2026-11-26 用户要求按"合成一条"走）。
-            #
-            # 有审查时**不合成**：每条各自送审，模型对哪条不点头，哪条自己播。
-            # 先合成再送审，那个"不"就被稀释成一条"删了 3 处"——而其中一处
-            # 正是模型觉得不该说的那个。用户原话：「如果这个事情真的是有危险，
-            # 或者被自动审查判断为不是遵从 prompt 的情况下，他应该独立报告」。
-            #
-            # 合成也永远不碰 ``critical``（见 merge_multi_delete 的文档）。
-            if reviewer is None:
-                event_hits = merge_multi_delete(event_hits)
-            for hit in event_hits:
-                if reviewer is not None and _reviewable_broadcast(hit):
-                    # 送审前**必须先合并**：不合并的话同一条命令在窗口内
-                    # 每轮重新排一次队，每轮都多花一次用户的 key。
-                    kept = broadcaster.coalesce(hit)
-                    if kept is not None:
-                        self._review_queue.append(kept)
-                    continue
-                # 走到这儿就是"没有第二方确认"：要么没配 key / 没开审查
-                # （``reviewer is None``），要么这条本身不够格送审。
-                # **没有正面证据就不顶着「严重」**——理由同
-                # ``_downgrade_unconfirmed_critical``。
-                #
-                # 2026-11-27：用户说「这个功能理论上我就应该绑定 key 后可开」。
-                # 门本来就有（面板置灰 + 服务端返回 Err），但没 key 时
-                # 审查这条路整个不存在，"说不清"的 critical 就没有任何
-                # 降级机会——而**有** key 但审查失败时我反而会降。
-                # 同一个原则两种结果，这里补齐没 key 那一侧。
-                #
-                # 对非 critical、以及对真有危险目标在里面的 critical，
-                # 这个函数是恒等的，一格不动。
-                jobs.append(_PushJob(partial(
-                    broadcaster.broadcast,
-                    _downgrade_unconfirmed_critical(hit)), now))
-        notices.sort(key=lambda n: 0 if n.role in {ROLE_BOUNDARY, ROLE_WAITING} else 1)
-        for notice in notices:
-            # 执行时才决定语音、发送成功后才记 Hub；恢复时过期任务不会留下流水。
+        global_notices.sort(key=lambda notice: 0 if notice.role in {
+            ROLE_BOUNDARY, ROLE_WAITING} else 1)
+        for notice in global_notices:
             jobs.append(_NoticeJob(
-                self, notice, created_at=now,
-                voice_on=voice_on, has_key=has_key))
+                self, notice, created_at=now, voice_on=voice_on, has_key=has_key))
+        jobs.sort(key=self._job_sort_key)
+
+        # 下游规则、状态机与播报队列都已完成；此刻才提交各源水位。
+        for batch in ready_batches:
+            try:
+                batch.commit()
+            except Exception as exc:
+                self.logger.warning(
+                    "观测源水位提交失败（{}），下轮允许重放：{}",
+                    type(exc).__name__, exc)
 
         outcomes: list[str] = []
         for job in jobs:
@@ -2240,21 +2323,12 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 break
             outcomes.append(job())
 
-        # 超出的部分转到下一轮。**不是丢掉**——理由见 MAX_PENDING_PUSHES 注释。
         overflow = jobs[len(outcomes):]
         if overflow:
-            if len(overflow) > MAX_PENDING_PUSHES:
-                self.logger.warning(
-                    "积压推送 {} 条超过硬顶 {} 条，丢弃最旧的 {} 条",
-                    len(overflow), MAX_PENDING_PUSHES,
-                    len(overflow) - MAX_PENDING_PUSHES)
-                overflow = overflow[-MAX_PENDING_PUSHES:]
-            self._pending_pushes = overflow
-            self.logger.info("本轮推送已达上限 {} 条，余下 {} 条下一轮接着发",
-                             MAX_BROADCAST_PER_TICK, len(overflow))
+            self._pending_pushes = self._trim_pending_overflow(overflow)
+            self.logger.info("本轮推送已达上限 %d 条，余下 %d 条下一轮接着发",
+                             MAX_BROADCAST_PER_TICK, len(self._pending_pushes))
 
-        # B11：把排队送审。放在**最后**——这一轮的推送先发完，别让送审
-        # 把 tick 占住（审查最坏 8 秒，而 tick 是 3 秒一拍）。
         self._maybe_submit_review(reviewer)
         return outcomes
 
@@ -4015,26 +4089,39 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # 看到的是第一次刚刷新的时间戳，凭空多出一段冷却。
         # **手动入口也照算**——用户 2026-11-26 明确要求保留这 30 秒限制，
         # 前提是它必须写在 UI 上（见面板那段文案），不能静默挡人。
-        behavior = "respond"
-        if self._broadcaster is not None:
-            behavior = self._broadcaster.resolve_ai_behavior()
+        speak_on = bool(getattr(self._broadcaster, "speak", False))
+        behavior = "respond" if speak_on else "blind"
+        reservation = previous = 0.0
+        if self._broadcaster is not None and speak_on:
+            reserve = getattr(self._broadcaster, "reserve_ai_behavior", None)
+            if reserve is not None:
+                behavior, reservation, previous = reserve()
+            else:
+                behavior = self._broadcaster.resolve_ai_behavior()
 
         spoken, precise = speak(
             self.push_message, body, source=SOURCE, logger=self.logger,
             tag="speak_test", ai_behavior=behavior,
         )
-        if behavior != "respond":
-            return Ok({
-                "spoken": spoken,
-                "precise": precise,
-                "message": ("精确文字已留底，但这一轮没让她念——"
-                            "30 秒内不重复发，上一条还没过冷却。"
-                            "再等一会儿。"),
-            })
+        if behavior == "respond":
+            if spoken == "sent":
+                self._broadcaster.mark_respond_sent()
+            else:
+                refund = getattr(self._broadcaster, "refund_respond_reservation", None)
+                if refund is not None:
+                    refund(reservation, previous)
+        if not speak_on:
+            spoken = "skipped"
+            message = "精确文字已留底；总开关关闭，这一轮没让她念。"
+        elif behavior != "respond":
+            message = ("精确文字已留底，但这一轮没让她念——"
+                       "30 秒内不重复发，上一条还没过冷却。再等一会儿。")
+        else:
+            message = "发了。她应该会念出来，同时精确文字也留底了。"
         return Ok({
             "spoken": spoken,
             "precise": precise,
-            "message": "发了。她应该会念出来，同时精确文字也留底了。",
+            "message": message,
         })
 
     # 暴露成 ui.action 是为了设置面板能一键调用（API 规定「A surface cannot

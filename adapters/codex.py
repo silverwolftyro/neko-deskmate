@@ -208,8 +208,11 @@ def read_new_rollout_events(path: Any, offset: int = 0,
                 found = more.find(b"\n")
                 if found >= 0:
                     return events, start + found + 1
+    line_start = offset
     for raw in chunk[:newline].split(b"\n"):
         line = raw.strip()
+        current_line_start = line_start
+        line_start += len(raw) + 1
         if not line:
             continue
         try:
@@ -218,7 +221,20 @@ def read_new_rollout_events(path: Any, offset: int = 0,
             continue
         if not isinstance(record, dict):
             continue
-        events.extend(_events_of(record, cwd_cache))
+        parsed = _events_of(record, cwd_cache)
+        payload = record.get("payload")
+        payload = payload if isinstance(payload, dict) else {}
+        for event_index, event in enumerate(parsed):
+            identifier = event.tool_use_id or _text(payload.get("turn_id"))
+            if identifier:
+                event = event.model_copy(update={
+                    "event_id": f"codex:{identifier}:{event.source_type or event.event}",
+                })
+            else:
+                event = event.model_copy(update={
+                    "event_id": f"codex:{path}:{current_line_start}:{event_index}",
+                })
+            events.append(event)
     return events, offset + newline + 1
 
 
@@ -377,6 +393,13 @@ class CwdCache:
         self._last: str = ""
         self._last_session: str = ""
 
+    def copy(self) -> "CwdCache":
+        copied = CwdCache()
+        copied._by_session = self._by_session.copy()
+        copied._last = self._last
+        copied._last_session = self._last_session
+        return copied
+
     def remember(self, session: str, cwd: str) -> None:
         if session and cwd:
             self._by_session[session] = cwd
@@ -469,29 +492,23 @@ class CodexAdapter:
         return self.sessions_dir.is_dir()
 
     def unreadable_note(self) -> str:
-        """这一路读不了东西时，一句能往外显示的话。正常就空串。
+        """这一路读不了东西时，一句能往外显示的话。正常就空串。"""
+        return self._note_text(
+            self._history_note, self._history_broken, self._compressed_seen)
 
-        两件事，从重要到次要：
-        1. **投影是空的而磁盘上有 rollout**——某版 codex 可能不维护投影
-           （上游 main 把那次调用 gate 在 ``history_mode == Paginated``，
-           本机 0.162.1 实测没这个 gate；**这是唯一的版本风险**）。
-           这时 jsonl 那条路还在兜，所以不是全瞎，但要说清楚。
-        2. 有 ``.jsonl.zst`` 而我们读不了——迁移之后的形状。
-
-        "读不了"的默认表现是零事件，用户只会觉得"同桌猫最近不说话了"，
-        没有任何东西告诉他为什么。所以这里显式认。
-        """
+    def _note_text(self, history_note: str, history_broken: bool,
+                   compressed_seen: int) -> str:
         notes: list[str] = []
-        if self._history_note:
-            notes.append(self._history_note)
-        if self._history_db is not None and not self._history_broken:
+        if history_note:
+            notes.append(history_note)
+        if self._history_db is not None and not history_broken:
             note = stale_note(self._history_db, sessions_dir=self.sessions_dir)
             if note:
                 notes.append(note)
-        if self._compressed_seen > 0:
+        if compressed_seen > 0:
             notes.append(
                 f"Codex 的会话记录已升级成压缩格式（.jsonl.zst，"
-                f"{self._compressed_seen} 个文件），本插件读不了它；"
+                f"{compressed_seen} 个文件），本插件读不了它；"
                 "这一路暂时看不到 Codex 的动作。")
         return " ".join(notes)
 
@@ -510,17 +527,17 @@ class CodexAdapter:
             found.append((str(path), stat.st_size, stat.st_mtime_ns))
         return tuple(found)
 
-    def _poll_history(self) -> list[UnifiedEvent]:
+    def _poll_history(self, state: dict[str, Any]) -> list[UnifiedEvent]:
         """读 SQLite 投影。结构损坏才弃用；瞬时 locked/I/O 下轮重试。"""
-        if self._history_db is None or self._history_broken:
+        if self._history_db is None or state["history_broken"]:
             return []
         if not self._history_db.is_file():
-            self._history_broken = True
-            self._history_note = "Codex 历史投影文件已被删除，已改走 rollout tail"
+            state["history_broken"] = True
+            state["history_note"] = "Codex 历史投影文件已被删除，已改走 rollout tail"
             return []
         try:
             events, new_items, new_turns = read_new_history_events(
-                self._history_db, *self._history_cursor)
+                self._history_db, *state["history_cursor"])
         except sqlite3.OperationalError as exc:
             message = str(exc).lower()
             if any(word in message for word in ("locked", "busy", "i/o", "io error")):
@@ -529,85 +546,139 @@ class CodexAdapter:
                         "Codex 历史投影暂时读不了，下轮重试（{}）：{}",
                         type(exc).__name__, exc)
                 return []
-            self._history_broken = True
-            self._history_note = (
+            state["history_broken"] = True
+            state["history_note"] = (
                 f"Codex 历史投影读不了，已改走 rollout tail（{type(exc).__name__}）：{exc}")
             return []
         except (OSError, sqlite3.Error, HistoryReadError) as exc:
-            self._history_broken = True
-            self._history_note = (
+            state["history_broken"] = True
+            state["history_note"] = (
                 f"Codex 历史投影读不了，已改走 rollout tail（{type(exc).__name__}）：{exc}")
             if self._logger is not None:
                 self._logger.warning(
                     "Codex 历史投影读不了，已弃用改走 rollout tail（{}）：{}",
                     type(exc).__name__, exc)
             return []
-        self._history_cursor = (new_items, new_turns)
+        state["history_cursor"] = (new_items, new_turns)
         return events
 
     def poll(self, max_files: int = MAX_FILES) -> list[UnifiedEvent]:
+        """兼容旧调用方：读取后立即提交水位。"""
+        batch = self.poll_batch(max_files)
+        batch.commit()
+        return batch.events
+
+    def poll_batch(self, max_files: int = MAX_FILES):
+        """读一轮并暂存全部水位/降级状态；``commit()`` 后才生效。"""
+        from . import PollBatch
+
+        state: dict[str, Any] = {
+            "offsets": self._offsets.copy(),
+            "initialized": self._initialized.copy(),
+            "cwd": self._cwd.copy(),
+            "history_cursor": self._history_cursor,
+            "history_broken": self._history_broken,
+            "history_note": self._history_note,
+            "empty_history_polls": self._empty_history_polls,
+            "last_rollout_signature": self._last_rollout_signature,
+            "compressed_seen": self._compressed_seen,
+            "warnings": [],
+        }
         events: list[UnifiedEvent] = []
-        events.extend(self._poll_history())
+        events.extend(self._poll_history(state))
         if events:
-            self._empty_history_polls = 0
-            self._last_rollout_signature = self._rollout_signature()
-        elif self._history_db is None or self._history_broken:
-            events.extend(self._poll_rollouts(max_files))
+            state["empty_history_polls"] = 0
+            state["last_rollout_signature"] = self._rollout_signature()
+        elif self._history_db is None or state["history_broken"]:
+            events.extend(self._poll_rollouts(max_files, state))
         else:
             signature = self._rollout_signature()
-            if signature != self._last_rollout_signature:
-                self._last_rollout_signature = signature
-                self._empty_history_polls = max(self._empty_history_polls + 1, 1)
-            elif self._empty_history_polls:
-                self._empty_history_polls += 1
-            if self._empty_history_polls >= 2:
-                self._history_broken = True
-                self._history_note = (
+            if signature != state["last_rollout_signature"]:
+                state["last_rollout_signature"] = signature
+                state["empty_history_polls"] = max(
+                    state["empty_history_polls"] + 1, 1)
+            elif state["empty_history_polls"]:
+                state["empty_history_polls"] += 1
+            if state["empty_history_polls"] >= 2:
+                state["history_broken"] = True
+                state["history_note"] = (
                     "Codex 历史投影已停滞但 rollout 仍在增长，已改走 rollout tail")
-                if self._logger is not None:
-                    self._logger.warning("%s", self._history_note)
-                events.extend(self._poll_rollouts(max_files))
-        self._note_compressed()
-        return self._cwd.fill(events)
+                state["warnings"].append(state["history_note"])
+                events.extend(self._poll_rollouts(max_files, state))
+        self._note_compressed(state)
+        filled = state["cwd"].fill(events)
+        committed = False
 
-    def _poll_rollouts(self, max_files: int) -> list[UnifiedEvent]:
+        def commit() -> None:
+            nonlocal committed
+            if committed:
+                return
+            self._offsets = state["offsets"]
+            self._initialized = state["initialized"]
+            self._cwd = state["cwd"]
+            self._history_cursor = state["history_cursor"]
+            self._history_broken = state["history_broken"]
+            self._history_note = state["history_note"]
+            self._empty_history_polls = state["empty_history_polls"]
+            self._last_rollout_signature = state["last_rollout_signature"]
+            self._compressed_seen = state["compressed_seen"]
+            committed = True
+            if self._logger is not None:
+                for warning in state["warnings"]:
+                    self._logger.warning("%s", warning)
+
+        return PollBatch(filled, commit)
+
+    def _poll_rollouts(self, max_files: int,
+                       state: dict[str, Any]) -> list[UnifiedEvent]:
         """jsonl tail。投影不可用时的退路（没有投影，或 `_poll_history` 失败）。"""
         events: list[UnifiedEvent] = []
+        offsets = state["offsets"]
+        initialized = state["initialized"]
         for path in iter_rollout_files(self.sessions_dir)[:max_files]:
             key = str(path)
+            old_offset = offsets.get(key)
+            old_initialized = key in initialized
             try:
-                offset = self._offsets.get(key, 0)
-                if offset == 0 and key not in self._initialized:
+                offset = offsets.get(key, 0)
+                if offset == 0 and key not in initialized:
                     if key in self._seen_at_startup:
-                        self._offsets[key] = path.stat().st_size
-                        self._initialized.add(key)
+                        offsets[key] = path.stat().st_size
+                        initialized.add(key)
                         continue
                 new_events, new_offset = read_new_rollout_events(
-                    path, offset, self._cwd)
-                self._offsets[key] = new_offset
+                    path, offset, state["cwd"])
+                offsets[key] = new_offset
                 events.extend(new_events)
             except OSError as exc:
+                if old_offset is None:
+                    offsets.pop(key, None)
+                else:
+                    offsets[key] = old_offset
+                if old_initialized:
+                    initialized.add(key)
+                else:
+                    initialized.discard(key)
                 # 被删/被移走/被锁：只跳过这一个文件，其余照常读。
-                # 静默跳过等于没有跳过——真出事了连从哪个文件开始查都不知道。
                 if self._logger is not None:
                     self._logger.warning(
                         "rollout 文件读取失败（{}），已跳过：{}",
                         type(exc).__name__, exc)
-        self._note_compressed()
-        return self._cwd.fill(events)
+        self._note_compressed(state)
+        return events
 
-    def _note_compressed(self) -> None:
-        """看见新格式就报。**只在数量变化时报**——每 3 秒刷一条同样的
-        warning 会把删除记录冲出日志（B4 那条限频的理由，同一件事）。"""
+    def _note_compressed(self, state: dict[str, Any]) -> None:
+        """看见新格式就报。只在数量变化时报，避免每轮刷屏。"""
         try:
             found = len(iter_compressed_rollout_files(self.sessions_dir))
         except OSError:
             return
-        if found <= self._compressed_seen:
+        if found <= state["compressed_seen"]:
             return
-        self._compressed_seen = found
-        if self._logger is not None:
-            self._logger.warning("%s", self.unreadable_note())
+        state["compressed_seen"] = found
+        state["warnings"].append(self._note_text(
+            state["history_note"], state["history_broken"],
+            state["compressed_seen"]))
 
 
 # 兼容旧导入名（CC 适配器那边叫 AGENT_CLAUDE_CODE，这边给个对称的）

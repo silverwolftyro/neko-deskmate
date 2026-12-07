@@ -227,6 +227,8 @@ class UnifiedEvent(AttributionFields):
     agent: str = Field(description="产生事件的 Agent，如 claude-code")
     session: str = Field(description="会话标识（Claude 的 sessionId）")
     event: str = Field(description=f"事件类型：{' / '.join(EVENT_TYPES)}")
+    # 稳定事件 ID 只用于进程内去重/水位事务，不落日志、不进序列化出口。
+    event_id: str = Field(default="", exclude=True, description="进程内稳定事件 ID")
     tool: str | None = Field(default=None, description="tool_use 时的工具名，否则 null")
     summary: str = Field(default="", description="一行人类可读描述")
     ts: str = Field(description="ISO8601 UTC 时间戳")
@@ -341,7 +343,7 @@ def _full_command(tool_name: str, tool_input: Any) -> str | None:
 
 # ── Claude Code 转录解析 ───────────────────────────────────────────────────
 
-def parse_transcript_line(line: str) -> list[UnifiedEvent]:
+def parse_transcript_line(line: str, *, with_event_ids: bool = False) -> list[UnifiedEvent]:
     """把一行转录 JSONL 解析成 0..n 个统一事件。纯函数，不碰文件系统。"""
     text = line.strip()
     if not text:
@@ -352,6 +354,22 @@ def parse_transcript_line(line: str) -> list[UnifiedEvent]:
         return []
     if not isinstance(record, dict):
         return []
+
+    def with_ids(events: list[UnifiedEvent]) -> list[UnifiedEvent]:
+        if not with_event_ids:
+            return events
+        record_uuid = _clean(record.get("uuid"))
+        if not record_uuid:
+            return events
+        return [
+            event.model_copy(update={
+                "event_id": (
+                    f"claude-code:{record_uuid}:{event.event}:"
+                    f"{event.tool_use_id or index}"
+                ),
+            })
+            for index, event in enumerate(events)
+        ]
 
     record_type = str(record.get("type") or "")
     session = str(record.get("sessionId") or "")
@@ -408,8 +426,8 @@ def parse_transcript_line(line: str) -> list[UnifiedEvent]:
             summary += f"（{reason}）"
         # is_error=True：error 记录本身就是失败。progress 层据此推 ok，
         # 没有这个标记它就只能把这条信号丢掉（推不出成败就不判）。
-        return [UnifiedEvent(event=EVENT_ERROR, tool=None, summary=summary,
-                            is_error=True, **common)]
+        return with_ids([UnifiedEvent(event=EVENT_ERROR, tool=None, summary=summary,
+                                      is_error=True, **common)])
 
     # C 批：user 记录里的 tool_result。**这条分支之前不存在**——
     # 下面那句 `if record_type != "assistant": return []` 把 user 记录整条丢掉，
@@ -419,7 +437,7 @@ def parse_transcript_line(line: str) -> list[UnifiedEvent]:
     # 其中 is_error 缺失 1735（47%）、false 1828、true 161。
     # **缺失必须当成功**——当成失败的话误报翻 12 倍。
     if record_type == "user":
-        return _parse_tool_results(message, common)
+        return with_ids(_parse_tool_results(message, common))
 
     if record_type != "assistant":
         return []
@@ -448,7 +466,7 @@ def parse_transcript_line(line: str) -> list[UnifiedEvent]:
                                    summary="这一轮说完了", **common))
         events.append(UnifiedEvent(event=EVENT_WAITING_INPUT, tool=None,
                                    summary="等待用户输入", **common))
-    return events
+    return with_ids(events)
 
 
 # ── 网关元数据解析 ─────────────────────────────────────────────────────────

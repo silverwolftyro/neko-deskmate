@@ -361,6 +361,10 @@ def _placeholders() -> str:
     return ",".join("?" for _ in _OUTCOME_TYPES)
 
 
+def _history_event_id(row: sqlite3.Row, role: str) -> str:
+    return f"{'thread_items' if role in (EVENT_TOOL_USE, EVENT_TOOL_RESULT) else 'thread_turns'}:{int(row['row_id'])}:{role}"
+
+
 def _item_events(row: sqlite3.Row) -> list[UnifiedEvent]:
     """一个 item → action + outcome。**只取白名单里的那几个键。**"""
     call_id = _text(row["item_id"])
@@ -383,6 +387,7 @@ def _item_events(row: sqlite3.Row) -> list[UnifiedEvent]:
             summary=f"Codex 执行了 {kind or '某类操作'}",
             ts=ts, source_type=f"history/{kind}",
             tool_use_id=call_id, working_directory=cwd,
+            event_id=_history_event_id(row, EVENT_TOOL_USE),
         ),
         *_outcome_events(row, session, call_id, ts, kind, cwd),
     ]
@@ -410,6 +415,7 @@ def _outcome_events(row: sqlite3.Row, session: str, call_id: str, ts: str,
         ts=ts, source_type=f"history/{kind}",
         tool_use_id=call_id, is_error=is_error, status_code=code,
         working_directory=cwd,
+        event_id=_history_event_id(row, EVENT_TOOL_RESULT),
     )]
 
 
@@ -426,6 +432,7 @@ def _turn_event(row: sqlite3.Row) -> UnifiedEvent | None:
         agent=AGENT_CODEX, session=session, event=EVENT_TURN_END,
         tool=None, summary=f"一轮{what}",
         ts=ts, source_type="history/thread_turns",
+        event_id=_history_event_id(row, EVENT_TURN_END),
     )
 
 

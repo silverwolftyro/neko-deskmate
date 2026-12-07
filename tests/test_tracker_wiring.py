@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import queue
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -154,7 +154,7 @@ class _TaggingBroadcaster:
         self._sink.append(f"rule:{hit}")
         return "sent"
 
-    def resolve_ai_behavior(self, now=None, *, force=False) -> str:
+    def resolve_ai_behavior(self, now=None, *, force=False, reserve=True) -> str:
         # 真 Broadcaster 才有冷却；桩只需要别让调用方炸。
         return "blind"
 
@@ -169,6 +169,11 @@ class _Host:
     _ensure_watchers = AgentDeskmatePlugin._ensure_watchers
     _poll_source = AgentDeskmatePlugin._poll_source
     _poll_once = AgentDeskmatePlugin._poll_once
+    _event_key = AgentDeskmatePlugin._event_key
+    _remember_event = AgentDeskmatePlugin._remember_event
+    _flush_event_outbox = AgentDeskmatePlugin._flush_event_outbox
+    _job_sort_key = AgentDeskmatePlugin._job_sort_key
+    _trim_pending_overflow = AgentDeskmatePlugin._trim_pending_overflow
 
     def _restore_pending_completions(self, config):
         return None
@@ -213,6 +218,8 @@ class _Host:
         self._tracker = ProgressTracker()
         self._tracker_cfg: TrackerConfig | None = None
         self._pending_pushes: list = []
+        self._event_ledger = OrderedDict()
+        self._event_outbox = {}
         self._session_end_queue = queue.SimpleQueue()
         # 0.6.26 任务卡的"最近发生"流水。真插件 __init__ 建它，
         # 这里手搭一份——少一个属性就是 27 个测试一起红。

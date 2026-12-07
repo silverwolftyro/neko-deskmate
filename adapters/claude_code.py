@@ -81,8 +81,19 @@ def read_new_transcript_events(path: Any, offset: int = 0) -> tuple[list[Unified
 
     consumed = offset + newline + 1
     events: list[UnifiedEvent] = []
+    line_start = offset
     for raw in chunk[:newline].split(b"\n"):
-        events.extend(parse_transcript_line(raw.decode("utf-8", errors="replace")))
+        parsed = parse_transcript_line(
+            raw.decode("utf-8", errors="replace"), with_event_ids=True)
+        for event_index, event in enumerate(parsed):
+            if not event.event_id:
+                event = event.model_copy(update={
+                    "event_id": (
+                        f"claude-code:{file_path}:{line_start}:{event_index}"
+                    ),
+                })
+            events.append(event)
+        line_start += len(raw) + 1
     return events, consumed
 
 
@@ -142,6 +153,11 @@ class CwdCache:
 
     def __init__(self) -> None:
         self._by_session: dict[str, str] = {}
+
+    def copy(self) -> "CwdCache":
+        copied = CwdCache()
+        copied._by_session = self._by_session.copy()
+        return copied
 
     def remember(self, session: str, cwd: str | None) -> None:
         """记下一条记录给出的 cwd。空值不记账（不许用 None 覆盖已知值）。"""
@@ -213,47 +229,80 @@ class ClaudeCodeAdapter:
             return b""
 
     def poll(self, max_files: int = 20) -> list[UnifiedEvent]:
-        """扫一遍所有转录文件，返回新增事件（按文件从新到旧，最多 max_files 个）。"""
+        """兼容旧调用方：读取后立即提交水位。"""
+        batch = self.poll_batch(max_files)
+        batch.commit()
+        return batch.events
+
+    def poll_batch(self, max_files: int = 20):
+        """扫一遍转录文件，返回暂存批次；``commit()`` 后才推进水位。"""
+        from . import PollBatch
+
         events: list[UnifiedEvent] = []
+        offsets = self._offsets.copy()
+        prefixes = self._prefixes.copy()
+        initialized = self._initialized.copy()
+        cwd = self._cwd.copy()
         for path in iter_transcript_files(self.projects_dir)[:max_files]:
             key = str(path)
-            # 每个文件单独兜。**取舍是"跳过这一个文件"，不是"放过这个异常"**：
-            # 异常一旦冒出 poll()，本轮已经前移 offset 的那几个文件的事件
-            # 整批消失。上层就算也有兜底（见 ``__init__._poll_source``），
-            # 那一层只能把整批一起丢掉，救不回已经读到的部分——所以这一层
-            # 必须自己按文件兜。
+            old_offset = offsets.get(key)
+            old_prefix = prefixes.get(key)
+            old_initialized = key in initialized
+            # 每个文件单独兜。异常只回滚这个文件的暂存状态，其余文件照常读。
             try:
-                offset = self._offsets.get(key, 0)
-                if offset == 0 and key not in self._initialized:
+                offset = offsets.get(key, 0)
+                if offset == 0 and key not in initialized:
                     # 第一次见到这个文件。分两种：
                     # ① 构造时就在 → 历史，从当前末尾开始，不播；
                     # ② 运行期新出现 → 这个会话是插件加载后才开的，
-                    #    从 0 开始读，否则它开头的事件全丢
-                    #    （老实现不区分，一律跳到末尾——新会话的首次删除就这么没了）。
+                    #    从 0 开始读，否则它开头的事件全丢。
                     if key in self._seen_at_startup:
                         size = path.stat().st_size
-                        self._offsets[key] = size
-                        self._prefixes[key] = self._prefix(path, min(size, 256))
-                        self._initialized.add(key)
+                        offsets[key] = size
+                        prefixes[key] = self._prefix(path, min(size, 256))
+                        initialized.add(key)
                         continue
                     # 运行期新文件：offset 保持 0，落到下面的读取里
-                if offset and key in self._prefixes:
+                if offset and key in prefixes:
                     current_prefix = self._prefix(path, min(offset, 256))
-                    if current_prefix != self._prefixes[key]:
+                    if current_prefix != prefixes[key]:
                         # 等长或更长的原地轮转：size 没有缩小，只能比文件头。
                         offset = 0
-                        self._initialized.discard(key)
+                        initialized.discard(key)
                 new_events, new_offset = read_new_transcript_events(path, offset)
-                self._offsets[key] = new_offset
+                offsets[key] = new_offset
                 if new_offset:
-                    self._prefixes[key] = self._prefix(path, min(new_offset, 256))
+                    prefixes[key] = self._prefix(path, min(new_offset, 256))
                 events.extend(new_events)
             except OSError as exc:
+                if old_offset is None:
+                    offsets.pop(key, None)
+                else:
+                    offsets[key] = old_offset
+                if old_prefix is None:
+                    prefixes.pop(key, None)
+                else:
+                    prefixes[key] = old_prefix
+                if old_initialized:
+                    initialized.add(key)
+                else:
+                    initialized.discard(key)
                 # 被删/被移走/被锁/权限不够都落到这儿。只跳过这一个，
-                # 其余文件照常读。这一行是"少播了一条"的唯一痕迹——
-                # 静默跳过等于没有跳过，真出事了连从哪个文件开始查都不知道。
+                # 其余文件照常读。这一行是"少播了一条"的唯一痕迹。
                 self._logger.warning(
                     "转录文件读取失败（{}），已跳过：{}", type(exc).__name__, exc)
-        # 补 cwd 放在**返回之前**：调用方（规则层、播报层）拿到的事件
-        # 必须已经带上这条线索，否则每个调用方都要自己记得补一遍。
-        return self._cwd.fill(events)
+        # 补 cwd 放在返回之前，但只改暂存副本；commit 前最终缓存不变。
+        filled = cwd.fill(events)
+        committed = False
+
+        def commit() -> None:
+            nonlocal committed
+            if committed:
+                return
+            self._offsets = offsets
+            self._prefixes = prefixes
+            self._initialized = initialized
+            self._cwd = cwd
+            committed = True
+
+        return PollBatch(filled, commit)

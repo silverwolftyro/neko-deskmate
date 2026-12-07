@@ -210,3 +210,33 @@ def test_after_the_window_it_speaks_again():
     assert res.is_ok() is True
     assert len(host.pushed) == 2
     assert host.pushed[0]["ai_behavior"] == "respond"
+
+
+def test_speak_test_says_when_the_master_switch_is_off():
+    host = SpeakTestHost()
+    host._broadcaster.speak = False
+    res = _run(host.speak_test(text="只留文字"))
+    assert res.is_ok() is True
+    payload = res.unwrap()
+    assert payload["spoken"] == "skipped"
+    assert "总开关关闭" in payload["message"]
+    assert len(host.pushed) == 1
+    assert host.pushed[0]["ai_behavior"] == "blind"
+
+
+def test_speak_test_push_failure_does_not_consume_cooldown():
+    host = SpeakTestHost()
+    calls: list[dict] = []
+
+    def flaky(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise RuntimeError("first respond failed")
+        return {"submitted": True}
+
+    host.push_message = flaky
+    first = _run(host.speak_test(text="第一句"))
+    assert first.is_ok() is True
+    second = _run(host.speak_test(text="第二句"))
+    assert second.is_ok() is True
+    assert calls[2]["ai_behavior"] == "respond"

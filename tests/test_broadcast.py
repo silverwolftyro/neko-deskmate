@@ -1116,6 +1116,55 @@ def test_real_broadcast_sequence_respects_cooldown():
     assert push.calls[1]["parts"][0]["type"] == "text"
 
 
+def test_reserve_false_does_not_consume_cooldown_until_success():
+    b = Broadcaster(RecordingPush(), FakeLogger(), source="s", speak=True)
+    assert b.resolve_ai_behavior(now=1000.0, reserve=False) == "respond"
+    assert b.resolve_ai_behavior(now=1001.0, reserve=False) == "respond"
+    b.mark_respond_sent(now=1001.0)
+    assert b.resolve_ai_behavior(now=1002.0, reserve=False) == "blind"
+
+
+def test_reservation_is_atomic_and_refundable():
+    b = Broadcaster(RecordingPush(), FakeLogger(), source="s", speak=True)
+    behavior, reservation, previous = b.reserve_ai_behavior(now=1000.0)
+    assert behavior == "respond"
+    assert b.reserve_ai_behavior(now=1001.0)[0] == "blind"
+    b.refund_respond_reservation(reservation, previous)
+    assert b.reserve_ai_behavior(now=1001.0)[0] == "respond"
+
+
+def test_partial_respond_failure_still_cools_down_after_audio_was_sent():
+    class HalfPush:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __call__(self, **_kwargs):
+            self.calls += 1
+            if self.calls == 2:
+                raise RuntimeError("precise text failed")
+            return {"submitted": True}
+
+    b = Broadcaster(HalfPush(), FakeLogger(), source="s", speak=True)
+    assert b.broadcast(_speak_hit()) != "sent"
+    recording = RecordingPush()
+    b._push = recording
+    b.broadcast(_speak_hit())
+    assert recording.calls[0]["ai_behavior"] == "blind"
+
+
+def test_failed_respond_push_does_not_consume_cooldown():
+    class FailingPush:
+        def __call__(self, **_kwargs):
+            raise RuntimeError("push failed")
+
+    b = Broadcaster(FailingPush(), FakeLogger(), source="s", speak=True)
+    assert b.broadcast(_speak_hit()) != "sent"
+    recording = RecordingPush()
+    b._push = recording
+    assert b.broadcast(_speak_hit()) == "sent"
+    assert recording.calls[0]["ai_behavior"] == "respond"
+
+
 # ── speak()：让她「念」台词（手法照抄侦查笔记结论 5） ────────────────────
 
 

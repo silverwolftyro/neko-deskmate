@@ -71,10 +71,13 @@ def read_new_gateway_events(db_path: Any, watermark: int = 0,
         )
         for row in cursor:
             data = dict(row)
-            new_watermark = max(new_watermark, int(data.pop("_rowid")))
+            rowid = int(data.pop("_rowid"))
+            new_watermark = max(new_watermark, rowid)
             event = parse_gateway_row(data)
             if event is not None:
-                events.append(event)
+                events.append(event.model_copy(update={
+                    "event_id": f"gateway:proxy_request_logs:{rowid}",
+                }))
     finally:
         connection.close()
     return events, new_watermark
@@ -131,12 +134,15 @@ class GatewayAdapter:
         return self._watermark
 
     def poll(self, limit: int = 500) -> list[UnifiedEvent]:
-        """读一轮增量。**水位只在成功时前移**。
+        """兼容旧调用方：读取后立即提交水位。"""
+        batch = self.poll_batch(limit)
+        batch.commit()
+        return batch.events
 
-        B4：老实现是 ``events, self._watermark = read_new_gateway_events(...)``，
-        一次 sqlite 错误会把异常抛给调用方，而调用方那一轮已经把转录事件
-        读在手里了——整批跟着一起丢，删除播报首当其冲。
-        """
+    def poll_batch(self, limit: int = 500):
+        """读一轮增量并暂存水位；``commit()`` 后才前移。"""
+        from . import PollBatch
+
         try:
             events, watermark = read_new_gateway_events(
                 self.db_path, self._watermark, limit)
@@ -144,5 +150,13 @@ class GatewayAdapter:
             # 只转 sqlite 的错误：库锁/表改名/WAL 缺 shm 都是"这轮读不到"，
             # 不是"以后都读不到"。别的异常（编程错误）照样原样往上抛。
             raise GatewayReadError(str(exc)) from exc
-        self._watermark = watermark
-        return events
+        committed = False
+
+        def commit() -> None:
+            nonlocal committed
+            if committed:
+                return
+            self._watermark = watermark
+            committed = True
+
+        return PollBatch(events, commit)
