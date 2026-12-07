@@ -18,6 +18,7 @@ from plugin.plugins.agent_deskmate.adapters.sessions import (
     LIVE_WINDOW,
     AgentSessions,
     SessionGlance,
+    _read_only_uri,
     describe,
     gateway_app_types,
     glance_gateway_sessions,
@@ -346,3 +347,9 @@ def test_no_content_is_ever_read() -> None:
     source = inspect.getsource(sessions)
     for banned in ("open(", "read_text", "read_bytes", ".readlines("):
         assert banned not in source, f"出现了 {banned}——这一层不该读内容"
+
+
+def test_read_only_sqlite_uri_escapes_query_characters() -> None:
+    uri = _read_only_uri(Path("C:/demo/a?b#c.db"))
+    assert "a%3Fb%23c.db" in uri
+    assert uri.endswith("?mode=ro")

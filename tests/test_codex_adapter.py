@@ -24,6 +24,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+from plugin.plugins.agent_deskmate.adapters import codex as codex_mod
 from plugin.plugins.agent_deskmate.adapters.codex import (
     AGENT_CODEX,
     CodexAdapter,
@@ -327,3 +329,40 @@ def test_the_compressed_note_is_not_repeated_every_poll(tmp_path: Path) -> None:
     for _ in range(5):
         adapter.poll()
     assert len(logger.warnings) == 1, f"限频没生效，刷了 {len(logger.warnings)} 条"
+
+
+def test_rollout_reads_are_bounded_per_poll(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    records = [_function_call(f"call_{i}") for i in range(4)]
+    path = tmp_path / "bounded.jsonl"
+    _write_rollout(path, records)
+    limit = path.stat().st_size // 2
+    monkeypatch.setattr(codex_mod, "JSONL_READ_MAX_BYTES", limit)
+
+    offset = 0
+    events = []
+    while offset < path.stat().st_size:
+        got, new_offset = read_new_rollout_events(path, offset)
+        assert new_offset > offset
+        assert new_offset - offset <= limit
+        events.extend(got)
+        offset = new_offset
+    assert [event.tool_use_id for event in events] == [f"call_{i}" for i in range(4)]
+
+
+def test_oversized_rollout_line_is_skipped_without_sticking(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    valid = json.dumps(_function_call("call_ok")).encode("utf-8") + b"\n"
+    limit = len(valid) + 1
+    monkeypatch.setattr(codex_mod, "JSONL_READ_MAX_BYTES", limit)
+    path = tmp_path / "oversized.jsonl"
+    path.write_bytes(b"x" * (limit * 3) + b"\n" + valid)
+
+    offset = 0
+    events = []
+    while offset < path.stat().st_size:
+        got, new_offset = read_new_rollout_events(path, offset)
+        assert new_offset > offset
+        events.extend(got)
+        offset = new_offset
+    assert [event.tool_use_id for event in events] == ["call_ok"]

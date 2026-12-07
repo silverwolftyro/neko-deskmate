@@ -138,6 +138,7 @@ from .dry_run import (
     is_git_clean_dry_run as _is_git_clean_dry_run,
 )
 from .events import AGENT_CLAUDE_CODE
+from .hooksetup import atomic_write_json
 from .rules import l2_readonly_allowed, match_delete
 from .sensitive_paths import ACCESS_WRITE
 from .warncount import WarningCounter
@@ -3767,9 +3768,7 @@ class ApprovalGateway:
         if self._authorization_path is None:
             return
         try:
-            self._authorization_path.parent.mkdir(parents=True, exist_ok=True)
-            self._authorization_path.write_text(
-                json.dumps(record.model_dump(), ensure_ascii=False), encoding="utf-8")
+            atomic_write_json(self._authorization_path, record.model_dump())
         except OSError as exc:
             self._logger.warning("授权确认写入失败（{}）：{}", type(exc).__name__, exc)
 

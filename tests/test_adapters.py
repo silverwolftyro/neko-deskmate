@@ -12,6 +12,8 @@ import sqlite3
 import time
 from pathlib import Path
 
+import pytest
+from plugin.plugins.agent_deskmate.adapters import claude_code as claude_code_mod
 from plugin.plugins.agent_deskmate.adapters.claude_code import (
     ClaudeCodeAdapter,
     iter_transcript_files,
@@ -225,3 +227,40 @@ def test_gateway_missing_db(tmp_path: Path) -> None:
     assert current_watermark(db) == 0
     assert read_new_gateway_events(db, 0) == ([], 0)
     assert GatewayAdapter(db).poll() == []
+
+
+def test_transcript_reads_are_bounded_per_poll(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    line = TOOL_LINE.encode("utf-8") + b"\n"
+    limit = len(line) + 7
+    monkeypatch.setattr(claude_code_mod, "JSONL_READ_MAX_BYTES", limit)
+    target = tmp_path / "bounded.jsonl"
+    target.write_bytes(line * 4)
+
+    offset = 0
+    events = []
+    while offset < target.stat().st_size:
+        got, new_offset = read_new_transcript_events(target, offset)
+        assert new_offset > offset
+        assert new_offset - offset <= limit
+        events.extend(got)
+        offset = new_offset
+    assert len(events) == 4
+
+
+def test_oversized_transcript_line_is_skipped_without_sticking(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    valid = TOOL_LINE.encode("utf-8") + b"\n"
+    limit = len(valid) + 1
+    monkeypatch.setattr(claude_code_mod, "JSONL_READ_MAX_BYTES", limit)
+    target = tmp_path / "oversized.jsonl"
+    target.write_bytes(b"x" * (limit * 3) + b"\n" + valid)
+
+    offset = 0
+    events = []
+    while offset < target.stat().st_size:
+        got, new_offset = read_new_transcript_events(target, offset)
+        assert new_offset > offset
+        events.extend(got)
+        offset = new_offset
+    assert len(events) == 1

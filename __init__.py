@@ -267,6 +267,9 @@ TRANSCRIPT_TAIL_BYTES = 65536
 # 超出的部分进 ``_pending_pushes`` 队列，**下一轮接着发，不是丢掉**。
 MAX_BROADCAST_PER_TICK = 5
 
+# 单轮审批卡并发上限：模型 worker 已有界，SDK 建卡/结算也不能一次全放出去。
+MAX_CARD_TASKS_PER_TICK = 8
+
 # speak_test 的台词长度上限。侦查笔记的实测：句子越长她越容易跑偏
 # （改写、加舞台提示、吞尾巴）。80 是判断值不是测出来的阈值，但方向明确——
 # 这个入口是调试用的，不是让她念课文。
@@ -1186,6 +1189,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # 5b：模型建议客户端 + 跑它的线程池。advisor 为 None 表示零 key 默认态。
         self._advisor: ModelAdvisor | None = None
         self._advice_pool: ThreadPoolExecutor | None = None
+        # B11 播报复审与卡片建议/解释分开 worker：一批格式重试不能堵住审批卡。
+        self._review_pool: ThreadPoolExecutor | None = None
         # **观测层的可变状态集中在这里创建**（B 批回归：曾把 _source_state
         # 只写在 on_config_change 里，于是每次重载后第一轮 poll 就
         # AttributeError，播报全停）。新加一个字段只许改这一个方法。
@@ -1403,10 +1408,13 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # 卡片建议块走降级文案，不会有人去调模型。
         self._advisor = _advisor_from_config(config)
         if self._advice_pool is None:
-            # 1 个 worker：建议是锦上添花，不该并发去打模型接口。
+            # 有界并发：多张审批卡不能互相排到模型建议后面。
             # 放线程池是因为它是阻塞 IO，不能卡住审批 timer。
             self._advice_pool = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="deskmate-advice")
+                max_workers=4, thread_name_prefix="deskmate-advice")
+        if self._review_pool is None:
+            self._review_pool = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="deskmate-review")
         section = _approval_section(config)
         port = int(_to_number(section.get("port"), HOOKS_DEFAULT_PORT))
         timeout = _to_number(section.get("timeout_mark_expired"), DEFAULT_TIMEOUT_SECONDS)
@@ -1657,6 +1665,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
         if self._approval is not None:
             self._approval.stop()
             self._approval = None
+        review_pool = getattr(self, "_review_pool", None)
+        if review_pool is not None:
+            review_pool.shutdown(wait=True)
+            self._review_pool = None
         if self._advice_pool is not None:
             # 建议调用最长 15s，等它跑完再收摊——硬关会留下半截 HTTP 请求。
             self._advice_pool.shutdown(wait=True)
@@ -2273,12 +2285,15 @@ class AgentDeskmatePlugin(NekoPluginBase):
             if not self._review_future.done():
                 return
             self._review_future = None
+        pool = getattr(self, "_review_pool", None) or self._advice_pool
+        if pool is None:
+            return
         batch = self._review_queue[:REVIEW_BATCH_MAX]
         if not batch:
             return
         del self._review_queue[:len(batch)]
         self._review_submitted += len(batch)
-        self._review_future = self._advice_pool.submit(
+        self._review_future = pool.submit(
             self._run_review_batch, batch, reviewer)
         self.logger.info("送审 {} 条播报（累计 {} 条，队列余 {}）",
                          len(batch), self._review_submitted, len(self._review_queue))
@@ -2396,10 +2411,46 @@ class AgentDeskmatePlugin(NekoPluginBase):
         if self._approval is None:
             return
         try:
-            for pending in self._approval.take_new():
-                await self._create_approval_card(pending)
-            for pending in self._approval.settle_pending_cards():
-                await self._settle_approval_card(pending)
+            new_pending = list(self._approval.take_new())
+            if new_pending:
+                semaphore = asyncio.Semaphore(MAX_CARD_TASKS_PER_TICK)
+
+                async def create(pending: Any) -> None:
+                    async with semaphore:
+                        await self._create_approval_card(pending)
+
+                results = await asyncio.gather(
+                    *(create(p) for p in new_pending),
+                    return_exceptions=True,
+                )
+                for pending, result in zip(new_pending, results):
+                    if isinstance(result, asyncio.CancelledError):
+                        raise result
+                    if isinstance(result, BaseException):
+                        self.logger.warning(
+                            "审批卡片创建异常（{}），请求 {} 继续等待到期：{}",
+                            type(result).__name__, pending.request.request_id, result,
+                        )
+            settled = list(self._approval.settle_pending_cards())
+            if settled:
+                semaphore = asyncio.Semaphore(MAX_CARD_TASKS_PER_TICK)
+
+                async def settle(pending: Any) -> None:
+                    async with semaphore:
+                        await self._settle_approval_card(pending)
+
+                results = await asyncio.gather(
+                    *(settle(p) for p in settled),
+                    return_exceptions=True,
+                )
+                for pending, result in zip(settled, results):
+                    if isinstance(result, asyncio.CancelledError):
+                        raise result
+                    if isinstance(result, BaseException):
+                        self.logger.warning(
+                            "审批卡片结算异常（{}），请求 {} 下轮重试：{}",
+                            type(result).__name__, pending.request.request_id, result,
+                        )
             auto_allowed = list(self._approval.take_auto_allowed())
             if auto_allowed:
                 now = time.time()
@@ -2641,13 +2692,14 @@ class AgentDeskmatePlugin(NekoPluginBase):
         pending.advice = advice
         # 红字递减（规格 Q3）：先记一次命中，再按"第几次"决定警示长成
         # 红字还是徽标。**只影响外观**——门控那边一个字节都没改。
-        warning = self._warning_policy(pending)
+        warning = await asyncio.to_thread(self._warning_policy, pending)
         # 卡片与模型用**同一份完整命令**（A 批 A1）：不再从截断的摘要反推。
         command = _command_of(request)
         # 2026-11-24 真机验收 §5.4：模型的结论不再进主卡，只进「这是什么」
         # （见 approval.explain_request 的 conclusion 参数）。这里仍然算 advice
         # 是为了审计与自动放行判断，卡片上不显示它。
-        html = build_card_html(
+        html = await asyncio.to_thread(
+            build_card_html,
             subject=subject, tool_summary=body, session_id=request.session_id,
             working_directory=request.working_directory,
             advice_state=advice["state"],
@@ -2837,7 +2889,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
                         severity=pending.severity,
                         rule=pending.rule,
                         action_class=pending.action_class,
-                        facts=local_facts_for(pending),
+                        facts=await asyncio.to_thread(local_facts_for, pending),
                         uncertainty_reasons=pending.uncertainty_reasons,
                         dry_run=bool(getattr(pending.analysis, "dry_run", False)),
                         intent=intent,
@@ -3256,7 +3308,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
         if pending is None:
             return Err(SdkError("找不到这个审批请求（可能已过期并被清理）"))
         advice = getattr(pending, "advice", None) or {}
-        explanation = explain_request(
+        explanation = await asyncio.to_thread(
+            explain_request,
             tool_name=pending.request.tool_name,
             tool_summary=pending.request.tool_summary,
             working_directory=pending.request.working_directory,
@@ -3456,6 +3509,79 @@ class AgentDeskmatePlugin(NekoPluginBase):
         return Ok({"message": "测试卡已发送；不会执行命令或创建待审批。",
                    "card_id": card.id})
 
+    def _panel_hook_health(self) -> dict[str, object]:
+        """同步读取 hook 配置；由 panel_context 丢到线程，避免慢盘卡住事件循环。"""
+        approval = self._approval
+        installed = installed_hook(settings_path(), self.data_path())
+        health = classify_hook(installed, target=settings_path(),
+                               expected_port=approval.port)
+        health = refine_with_relay(
+            health,
+            script=installed.get("script") if installed else None,
+            plugin_dir=self.plugin_dir,
+        )
+        hook_health = health.as_dict()
+        end_installed = installed_hook(
+            settings_path(), self.data_path(), event=SESSION_END_EVENT_NAME)
+        hook_health["session_end"] = classify_session_end_hook(
+            end_installed, target=settings_path(),
+            expected_port=approval.port).as_dict()
+        return hook_health
+
+    def _panel_agent_snapshot(self, config: dict[str, Any]) -> tuple[list[dict[str, object]], dict[str, list[dict[str, object]]]]:
+        """同步扫描本机 Agent 与会话元数据；只读，但可能碰慢盘/SQLite 锁。"""
+        agents: list[dict[str, object]] = []
+        agent_sessions: dict[str, list[dict[str, object]]] = {}
+        try:
+            home = Path(os.path.expanduser("~"))
+            watch_cfg = _watch_section(config)
+            # 网关库路径与观测循环**读同一份配置**，不另猜默认值——
+            # 两边路径不一致时，面板会盘出一个观测循环根本没在读的库。
+            gateway_db = _expand(watch_cfg.get("cc_switch_db"))
+            projects_dir = _expand(watch_cfg.get("claude_projects_dir")) or (
+                home / ".claude" / "projects")
+
+            # 网关索引：给了它，网关侧 Agent 的状态才由事实决定
+            # （dsh/opencode/copilot 都在网关里有账，不给就一律降成 conditional）。
+            gateway_index: dict[str, int] = {}
+            if gateway_db is not None:
+                try:
+                    gateway_index = gateway_app_types(gateway_db)
+                except Exception as exc:
+                    self.logger.warning(
+                        "面板读网关 app_type 失败：{}", type(exc).__name__)
+                    gateway_index = {}
+
+            probes = discover_agents(home, gateway=gateway_index)
+            agents = [probe.as_dict() for probe in probes if probe.reported]
+
+            # 按 agent 盘会话。网关是共表，**必须按 app_type 过滤**，
+            # 否则给 Codex 盘出来排第一的是 Claude Code 的会话
+            # （实测本机：Claude 706 次 vs Codex 3 次）。
+            for probe in probes:
+                if not probe.reported:
+                    continue
+                try:
+                    if probe.id == "claude":
+                        rows = glance_transcript_sessions(
+                            projects_dir, agent="claude")
+                    elif probe.gateway_app_type and gateway_db is not None:
+                        rows = glance_gateway_sessions(
+                            gateway_db, agent=probe.id,
+                            app_type=probe.gateway_app_type)
+                    else:
+                        rows = []
+                except Exception as exc:
+                    self.logger.warning(
+                        "面板盘 {} 的会话失败：{}", probe.id, type(exc).__name__)
+                    rows = []
+                agent_sessions[probe.id] = [r.as_dict() for r in rows]
+        except Exception as exc:  # 面板不该因为发现失败就整个打不开
+            self.logger.warning("面板取本机 Agent 清单失败：{}", type(exc).__name__)
+            agents = []
+            agent_sessions = {}
+        return agents, agent_sessions
+
     @ui.context(id="deskmate", title=tr("panel.title", default="同桌猫"))
     async def panel_context(self) -> dict[str, object]:
         """设置面板要的那份状态。
@@ -3522,75 +3648,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
             "action": None,
         }
         if self._approval is not None:
-            installed = installed_hook(settings_path(), self.data_path())
-            health = classify_hook(installed, target=settings_path(),
-                                   expected_port=self._approval.port)
-            health = refine_with_relay(
-                health,
-                script=installed.get("script") if installed else None,
-                plugin_dir=self.plugin_dir,
-            )
-            hook_health = health.as_dict()
-            end_installed = installed_hook(
-                settings_path(), self.data_path(), event=SESSION_END_EVENT_NAME)
-            hook_health["session_end"] = classify_session_end_hook(
-                end_installed, target=settings_path(),
-                expected_port=self._approval.port).as_dict()
+            hook_health = await asyncio.to_thread(self._panel_hook_health)
 
-        # 本机 Agent 发现 + 会话清单。**两者都只读元数据**：
-        # discovery 只判目录存在，sessions 只 stat 文件 / 聚合查询 sqlite。
-        # 所以它们不可能因为某个 Agent 的目录古怪就把面板拖垮；
-        # 但保险起见仍然各自单独兜住——面板打不开比少一张卡严重得多。
-        agents: list[dict[str, object]] = []
-        agent_sessions: dict[str, list[dict[str, object]]] = {}
-        try:
-            home = Path(os.path.expanduser("~"))
-            watch_cfg = _watch_section(config)
-            # 网关库路径与观测循环**读同一份配置**，不另猜默认值——
-            # 两边路径不一致时，面板会盘出一个观测循环根本没在读的库。
-            gateway_db = _expand(watch_cfg.get("cc_switch_db"))
-            projects_dir = _expand(watch_cfg.get("claude_projects_dir")) or (
-                home / ".claude" / "projects")
-
-            # 网关索引：给了它，网关侧 Agent 的状态才由事实决定
-            # （dsh/opencode/copilot 都在网关里有账，不给就一律降成 conditional）。
-            gateway_index: dict[str, int] = {}
-            if gateway_db is not None:
-                try:
-                    gateway_index = gateway_app_types(gateway_db)
-                except Exception as exc:
-                    self.logger.warning(
-                        "面板读网关 app_type 失败：{}", type(exc).__name__)
-                    gateway_index = {}
-
-            probes = discover_agents(home, gateway=gateway_index)
-            agents = [probe.as_dict() for probe in probes if probe.reported]
-
-            # 按 agent 盘会话。网关是共表，**必须按 app_type 过滤**，
-            # 否则给 Codex 盘出来排第一的是 Claude Code 的会话
-            # （实测本机：Claude 706 次 vs Codex 3 次）。
-            for probe in probes:
-                if not probe.reported:
-                    continue
-                try:
-                    if probe.id == "claude":
-                        rows = glance_transcript_sessions(
-                            projects_dir, agent="claude")
-                    elif probe.gateway_app_type and gateway_db is not None:
-                        rows = glance_gateway_sessions(
-                            gateway_db, agent=probe.id,
-                            app_type=probe.gateway_app_type)
-                    else:
-                        rows = []
-                except Exception as exc:
-                    self.logger.warning(
-                        "面板盘 {} 的会话失败：{}", probe.id, type(exc).__name__)
-                    rows = []
-                agent_sessions[probe.id] = [r.as_dict() for r in rows]
-        except Exception as exc:  # 面板不该因为发现失败就整个打不开
-            self.logger.warning("面板取本机 Agent 清单失败：{}", type(exc).__name__)
-            agents = []
-            agent_sessions = {}
+        # 本机 Agent 发现 + 会话清单可能扫目录、读 SQLite；整体移入线程。
+        agents, agent_sessions = await asyncio.to_thread(
+            self._panel_agent_snapshot, config)
 
         return build_panel_state(
             running=self._approval is not None and self._approval.running(),
@@ -4341,7 +4403,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
             return Err(SdkError("授权签字必须来自卡片（缺少 card_id），已拒绝执行"))
 
         try:
-            record = self._approval.grant_authorization(wanted)
+            record = await asyncio.to_thread(
+                self._approval.grant_authorization, wanted)
         except ValueError as exc:
             return Err(SdkError(str(exc)))
         note = (f"已确认授权：{'、'.join(record.scopes)}（版本 v{record.version}）。"
@@ -4473,14 +4536,16 @@ class AgentDeskmatePlugin(NekoPluginBase):
 
         projects_dir = _expand(section.get("claude_projects_dir"))
         if projects_dir is not None and projects_dir.is_dir():
-            events.extend(self._recent_transcript_events(projects_dir, count))
+            events.extend(await asyncio.to_thread(
+                self._recent_transcript_events, projects_dir, count))
             sources["claude_code_transcript"] = str(projects_dir)
         else:
             sources["claude_code_transcript"] = "未配置或目录不存在"
 
         db_path = _expand(section.get("cc_switch_db"))
         if db_path is not None and db_path.is_file():
-            events.extend(self._recent_gateway_events(db_path, count))
+            events.extend(await asyncio.to_thread(
+                self._recent_gateway_events, db_path, count))
             sources["gateway_metadata"] = str(db_path)
         else:
             sources["gateway_metadata"] = "未配置或文件不存在"

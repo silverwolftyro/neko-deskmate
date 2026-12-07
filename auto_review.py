@@ -25,14 +25,21 @@ DSH 的解法不是判断得更准，而是**只让低风险通过 + 非法输�
 
 from __future__ import annotations
 
+import http.client
 import json
 import socket
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
-from .http_transport import open_http, validate_http_url
+from .http_transport import (
+    HttpResponseTooLarge,
+    open_http,
+    read_http_body,
+    validate_http_url,
+)
 
 # ── 取值 ────────────────────────────────────────────────────────────────
 
@@ -566,9 +573,14 @@ class AutoReviewer:
             headers=_headers(self.protocol, self.api_key),
             method="POST",
         )
+        started = time.monotonic()
         try:
             with open_http(request, timeout=REVIEW_TIMEOUT) as response:
-                raw = response.read().decode("utf-8", "replace")
+                raw = read_http_body(
+                    response, timeout=REVIEW_TIMEOUT - (time.monotonic() - started),
+                ).decode("utf-8", "replace")
+        except HttpResponseTooLarge as exc:
+            return "", str(exc)
         except urllib.error.HTTPError as exc:
             return "", f"HTTP {exc.code}"
         except (TimeoutError, socket.timeout):
@@ -578,6 +590,8 @@ class AutoReviewer:
             if isinstance(reason, (TimeoutError, socket.timeout)):
                 return "", f"审查超时（{REVIEW_TIMEOUT:g}s）"
             return "", f"审查网络失败：{reason}"
+        except http.client.HTTPException as exc:
+            return "", f"审查响应不完整（{type(exc).__name__}）"
         except (OSError, ValueError) as exc:
             return "", f"审查调用失败（{type(exc).__name__}）"
 

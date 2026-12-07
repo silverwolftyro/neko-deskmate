@@ -93,6 +93,9 @@ from .codex_history import (
     stale_note,
 )
 
+# 单轮最多读 1 MiB，避免巨型转录/rollout 一次读入内存。
+JSONL_READ_MAX_BYTES = 1024 * 1024
+
 #: rollout 根目录。``~/.codex/sessions/YYYY/MM/DD/rollout-<ISO>-<uuid>.jsonl``
 DEFAULT_SESSIONS_DIR = "~/.codex/sessions"
 
@@ -189,10 +192,22 @@ def read_new_rollout_events(path: Any, offset: int = 0,
     events: list[UnifiedEvent] = []
     with path.open("rb") as handle:
         handle.seek(offset)
-        chunk = handle.read()
-    newline = chunk.rfind(b"\n")
-    if newline == -1:
-        return events, offset
+        chunk = handle.read(JSONL_READ_MAX_BYTES)
+        newline = chunk.rfind(b"\n")
+        if newline == -1:
+            if len(chunk) < JSONL_READ_MAX_BYTES:
+                return events, offset
+            # 超大单行：分块扫到下一个换行再整体丢弃，随后从合法行继续。
+            skipped = len(chunk)
+            while True:
+                more = handle.read(65536)
+                if not more:
+                    return events, offset + skipped
+                start = offset + skipped
+                skipped += len(more)
+                found = more.find(b"\n")
+                if found >= 0:
+                    return events, start + found + 1
     for raw in chunk[:newline].split(b"\n"):
         line = raw.strip()
         if not line:

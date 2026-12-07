@@ -2193,6 +2193,25 @@ def test_authorization_survives_a_restart(tmp_path: Path) -> None:
     assert closed.policy_snapshot()["auto_decide"] == AUTO_OFF
 
 
+def test_authorization_write_failure_keeps_previous_file(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """授权文件必须原子替换；写失败不能把上次确认截成半截 JSON。"""
+    path = tmp_path / "authorization.json"
+    gateway = ApprovalGateway(ListLogger(), port=_free_port(),
+                              authorization_path=path)
+    gateway.grant_authorization([AUTH_SCOPE_ADVICE])
+    original = path.read_bytes()
+
+    def fail_fsync(_fd: int) -> None:
+        raise OSError("fsync failed")
+
+    monkeypatch.setattr(os, "fsync", fail_fsync)
+    gateway.grant_authorization([AUTH_SCOPE_AUTO])
+
+    assert path.read_bytes() == original
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
 def test_authorization_file_is_not_a_remote_switch(tmp_path: Path) -> None:
     """读不懂/被篡改的授权文件当没有处理，不猜、不半效。"""
     path = tmp_path / "authorization.json"

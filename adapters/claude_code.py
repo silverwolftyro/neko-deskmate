@@ -19,6 +19,9 @@ from typing import Any
 
 from ..events import UnifiedEvent, parse_transcript_line
 
+# 单轮最多读 1 MiB，避免巨型转录/rollout 一次读入内存。
+JSONL_READ_MAX_BYTES = 1024 * 1024
+
 
 def iter_transcript_files(projects_dir: Any) -> list[Path]:
     """列出转录目录下所有 ``*.jsonl``，按修改时间从新到旧。"""
@@ -58,11 +61,23 @@ def read_new_transcript_events(path: Any, offset: int = 0) -> tuple[list[Unified
     # 几轮之后就从半行中间开始读，整行永远对不上。
     with file_path.open("rb") as handle:
         handle.seek(offset)
-        chunk = handle.read()
-
-    newline = chunk.rfind(b"\n")
-    if newline == -1:
-        return [], offset
+        chunk = handle.read(JSONL_READ_MAX_BYTES)
+        newline = chunk.rfind(b"\n")
+        if newline == -1:
+            if len(chunk) < JSONL_READ_MAX_BYTES:
+                return [], offset
+            # 超大单行：分块扫到下一个换行再整体丢弃。不能只推进一个 chunk，
+            # 否则下一轮会把合法行的前半段误当成超大行继续吞掉。
+            skipped = len(chunk)
+            while True:
+                more = handle.read(65536)
+                if not more:
+                    return [], offset + skipped
+                start = offset + skipped
+                skipped += len(more)
+                found = more.find(b"\n")
+                if found >= 0:
+                    return [], start + found + 1
 
     consumed = offset + newline + 1
     events: list[UnifiedEvent] = []

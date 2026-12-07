@@ -2,12 +2,18 @@
 from __future__ import annotations
 
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from plugin.plugins.agent_deskmate.http_transport import open_http, validate_http_url
+from plugin.plugins.agent_deskmate.http_transport import (
+    HttpResponseTooLarge,
+    open_http,
+    read_http_body,
+    validate_http_url,
+)
 
 
 @pytest.mark.parametrize("url", [
@@ -52,6 +58,72 @@ def test_redirect_is_not_followed() -> None:
             open_http(request, timeout=5)
         assert caught.value.code == 302
         assert paths == ["/start"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_response_body_is_bounded_by_size() -> None:
+    class Response:
+        def __init__(self) -> None:
+            self.sent = False
+
+        def read1(self, _size: int) -> bytes:
+            if self.sent:
+                return b""
+            self.sent = True
+            return b"x" * 65
+
+    with pytest.raises(HttpResponseTooLarge, match="64"):
+        read_http_body(Response(), timeout=1, max_bytes=64)
+
+
+def test_response_body_has_a_total_deadline() -> None:
+    class Response:
+        def read1(self, _size: int) -> bytes:
+            time.sleep(0.02)
+            return b"x"
+
+    with pytest.raises(TimeoutError, match="总时限"):
+        read_http_body(Response(), timeout=0.05)
+
+
+def test_lightweight_response_without_read1_still_has_a_size_limit() -> None:
+    class Response:
+        def read(self) -> bytes:
+            return b"x" * 65
+
+    with pytest.raises(HttpResponseTooLarge, match="64"):
+        read_http_body(Response(), timeout=1, max_bytes=64)
+
+
+def test_real_slow_response_is_cut_off_by_total_deadline() -> None:
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Length", "10")
+            self.end_headers()
+            try:
+                for _ in range(10):
+                    self.wfile.write(b"x")
+                    self.wfile.flush()
+                    time.sleep(0.04)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def log_message(self, *_args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{server.server_port}/slow", method="GET")
+        with open_http(request, timeout=1) as response:
+            with pytest.raises(TimeoutError):
+                read_http_body(response, timeout=0.1)
     finally:
         server.shutdown()
         server.server_close()

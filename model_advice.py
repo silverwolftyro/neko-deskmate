@@ -34,6 +34,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import socket
@@ -43,7 +44,12 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
-from .http_transport import open_http, validate_http_url
+from .http_transport import (
+    HttpResponseTooLarge,
+    open_http,
+    read_http_body,
+    validate_http_url,
+)
 
 # 调用契约常量。写死在这里，不从配置读——见模块文档。
 REQUEST_TIMEOUT = 15.0
@@ -651,7 +657,12 @@ class ModelAdvisor:
         started = time.monotonic()
         try:
             with open_http(request, timeout=REQUEST_TIMEOUT) as response:
-                raw = response.read().decode("utf-8", "replace")
+                raw = read_http_body(
+                    response, timeout=REQUEST_TIMEOUT - (time.monotonic() - started),
+                ).decode("utf-8", "replace")
+        except HttpResponseTooLarge as exc:
+            return Advice(STATE_BAD_RESPONSE, model=self.model,
+                          elapsed_ms=_elapsed_ms(started), detail=str(exc))
         except urllib.error.HTTPError as exc:
             elapsed = _elapsed_ms(started)
             if exc.code in (401, 403):
@@ -671,6 +682,10 @@ class ModelAdvisor:
                               detail=f"{REQUEST_TIMEOUT:g}s")
             return Advice(STATE_BAD_RESPONSE, model=self.model,
                           elapsed_ms=_elapsed_ms(started), detail=str(reason))
+        except http.client.HTTPException as exc:
+            return Advice(STATE_BAD_RESPONSE, model=self.model,
+                          elapsed_ms=_elapsed_ms(started),
+                          detail=f"响应不完整（{type(exc).__name__}）")
         except (OSError, ValueError) as exc:
             return Advice(STATE_BAD_RESPONSE, model=self.model,
                           elapsed_ms=_elapsed_ms(started),
@@ -718,9 +733,15 @@ class ModelAdvisor:
             headers=_headers(self.protocol, self.api_key),
             method="POST",
         )
+        started = time.monotonic()
         try:
             with open_http(request, timeout=REQUEST_TIMEOUT) as response:
-                raw = response.read().decode("utf-8", "replace")
+                raw = read_http_body(
+                    response, timeout=REQUEST_TIMEOUT - (time.monotonic() - started),
+                ).decode("utf-8", "replace")
+        except HttpResponseTooLarge as exc:
+            return ExplanationReview(STATE_BAD_RESPONSE, model=self.model,
+                                     detail=str(exc))
         except urllib.error.HTTPError as exc:
             state = STATE_AUTH_FAILED if exc.code in (401, 403) else STATE_BAD_RESPONSE
             return ExplanationReview(state, model=self.model,
@@ -734,6 +755,9 @@ class ModelAdvisor:
                      if isinstance(reason, (TimeoutError, socket.timeout))
                      else STATE_BAD_RESPONSE)
             return ExplanationReview(state, model=self.model, detail=str(reason))
+        except http.client.HTTPException as exc:
+            return ExplanationReview(STATE_BAD_RESPONSE, model=self.model,
+                                     detail=f"响应不完整（{type(exc).__name__}）")
         except (OSError, ValueError) as exc:
             return ExplanationReview(STATE_BAD_RESPONSE, model=self.model,
                                      detail=type(exc).__name__)
@@ -785,8 +809,13 @@ class ModelAdvisor:
         started = time.monotonic()
         try:
             with open_http(request, timeout=REQUEST_TIMEOUT) as response:
-                raw = response.read().decode("utf-8", "replace")
+                raw = read_http_body(
+                    response, timeout=REQUEST_TIMEOUT - (time.monotonic() - started),
+                ).decode("utf-8", "replace")
                 status = response.status
+        except HttpResponseTooLarge as exc:
+            return {"ok": False, "state": STATE_BAD_RESPONSE, "model": self.model,
+                    "reason": str(exc), "elapsed_ms": _elapsed_ms(started)}
         except urllib.error.HTTPError as exc:
             return {"ok": False, "state": (STATE_AUTH_FAILED
                                            if exc.code in (401, 403)
@@ -796,6 +825,10 @@ class ModelAdvisor:
         except (TimeoutError, socket.timeout):
             return {"ok": False, "state": STATE_TIMEOUT, "model": self.model,
                     "reason": f"{REQUEST_TIMEOUT:g}s 内没有回应",
+                    "elapsed_ms": _elapsed_ms(started)}
+        except http.client.HTTPException as exc:
+            return {"ok": False, "state": STATE_BAD_RESPONSE, "model": self.model,
+                    "reason": f"响应不完整（{type(exc).__name__}）",
                     "elapsed_ms": _elapsed_ms(started)}
         except (OSError, ValueError, urllib.error.URLError) as exc:
             return {"ok": False, "state": STATE_BAD_RESPONSE, "model": self.model,
