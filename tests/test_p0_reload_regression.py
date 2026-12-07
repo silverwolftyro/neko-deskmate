@@ -117,9 +117,11 @@ def test_the_first_poll_after_startup_broadcasts(tmp_path: Path) -> None:
     assert "删除" in plugin.push_message.calls[0]["parts"][0]["text"]  # type: ignore[attr-defined]
 
 
-def test_a_config_reload_keeps_the_state_consistent() -> None:
+def test_a_config_reload_keeps_the_state_consistent(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """配置变更走的是同一条重置路径——两边不许出现第二套初始化。"""
     plugin = _plugin()
+    monkeypatch.setattr(plugin, "data_path", lambda name: tmp_path / name)
     plugin._ensure_watchers(_config(Path(".")))  # noqa: SLF001
     assert plugin._source_state, "重置后状态不该是空的（刚建过适配器）"
     plugin.on_config_change()
