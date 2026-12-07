@@ -19,6 +19,11 @@ from plugin.plugins.agent_deskmate.adapters.opencode import OpenCodeAdapter
 from plugin.plugins.agent_deskmate.events import UnifiedEvent
 
 
+class _Logger:
+    def warning(self, *_args, **_kwargs) -> None:
+        pass
+
+
 def _event(event_id: str = "") -> UnifiedEvent:
     return UnifiedEvent(
         agent="test", session="s", event="turn_end", ts="2026-12-07T00:00:00Z",
@@ -76,7 +81,7 @@ def test_claude_batch_commits_offsets_and_has_stable_ids(tmp_path: Path) -> None
 
 def test_claude_file_failure_keeps_old_offset_and_other_file_progress(
         tmp_path: Path, monkeypatch) -> None:
-    adapter = ClaudeCodeAdapter(tmp_path)
+    adapter = ClaudeCodeAdapter(tmp_path, logger=_Logger())
     bad = tmp_path / "bad.jsonl"
     good = tmp_path / "good.jsonl"
 
