@@ -32,6 +32,8 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
+from .http_transport import open_http, validate_http_url
+
 # ── 取值 ────────────────────────────────────────────────────────────────
 
 RISK_LOW = "low"
@@ -467,7 +469,7 @@ class AutoReviewer:
     # ── 只读探针 ─────────────────────────────────────────────────────────
 
     def configured(self) -> bool:
-        return bool(self.enabled and self.api_key and self.base_url and self.model)
+        return self.missing() == ""
 
     def missing(self) -> str:
         if not self.enabled:
@@ -476,6 +478,10 @@ class AutoReviewer:
                             ("model", self.model)):
             if not value:
                 return f"未配置 {name}"
+        try:
+            validate_http_url(self.base_url)
+        except ValueError:
+            return "base_url 必须是有效的 http(s) 地址"
         return ""
 
     # ── 调用 ─────────────────────────────────────────────────────────────
@@ -561,7 +567,7 @@ class AutoReviewer:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=REVIEW_TIMEOUT) as response:
+            with open_http(request, timeout=REVIEW_TIMEOUT) as response:
                 raw = response.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as exc:
             return "", f"HTTP {exc.code}"
@@ -591,7 +597,7 @@ class AutoReviewer:
 # 改一头就会静默改坏另一头。传输那几行重复得值。
 
 def _endpoint(base_url: str, protocol: str) -> str:
-    root = (base_url or "").strip().rstrip("/")
+    root = validate_http_url((base_url or "").strip().rstrip("/"))
     return f"{root}/v1/messages" if protocol == "anthropic" \
         else f"{root}/chat/completions"
 

@@ -110,7 +110,7 @@ def test_a_heredoc_body_is_still_stripped() -> None:
 def test_real_deletes_are_still_caught(command: str) -> None:
     """折引号内换行**不能**把这些放过——它们是分段之后真出现的删除。"""
     tier, _severity, rule = _grade(command)
-    assert rule in ("delete", "discard"), f"{command!r} 被放过了"
+    assert rule in ("delete", "discard", "script_execution"), f"{command!r} 被放过了"
     if "~" in command:
         assert tier == "irreversible", f"{command!r} 的 home 目标掉档了"
 

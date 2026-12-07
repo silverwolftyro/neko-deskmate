@@ -70,7 +70,7 @@ def test_real_model_adapter_preserves_task_evidence_fields(monkeypatch) -> None:
         def read(self):
             return json.dumps({"choices": [{"message": {"content": json.dumps(payload, ensure_ascii=False)}}]}).encode("utf-8")
 
-    monkeypatch.setattr("urllib.request.urlopen", lambda *_args, **_kwargs: Response())
+    monkeypatch.setattr("plugin.plugins.agent_deskmate.model_advice.open_http", lambda *_args, **_kwargs: Response())
     advisor = ModelAdvisor(protocol="openai", base_url="https://example.test/v1",
                            api_key="test", model="fake", enabled=True)
     review = advisor.explain(tool_name="Bash", command="rm -rf build/",
@@ -104,7 +104,7 @@ def test_real_model_adapter_unwraps_json_string_content(monkeypatch) -> None:
         def read(self):
             return json.dumps({"choices": [{"message": {"content": encoded}}]}).encode("utf-8")
 
-    monkeypatch.setattr("urllib.request.urlopen", lambda *_args, **_kwargs: Response())
+    monkeypatch.setattr("plugin.plugins.agent_deskmate.model_advice.open_http", lambda *_args, **_kwargs: Response())
     advisor = ModelAdvisor(protocol="openai", base_url="https://example.test/v1",
                            api_key="test", model="fake", enabled=True)
     review = advisor.explain(tool_name="Bash", command="rm -rf build/",
@@ -168,7 +168,7 @@ def test_explanation_request_has_enough_output_budget(monkeypatch) -> None:
         captured.update(json.loads(request.data))
         return Response()
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("plugin.plugins.agent_deskmate.model_advice.open_http", fake_urlopen)
     advisor = ModelAdvisor(protocol="openai", base_url="https://example.test/v1",
                            api_key="test", model="fake", enabled=True)
     advisor.explain(tool_name="Bash", command="rm -rf build/", cwd=r"D:/repo",

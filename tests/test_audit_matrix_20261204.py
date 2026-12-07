@@ -98,7 +98,7 @@ EXPECTED = {
     30: ('critical', 'exfiltration', False, '通过'),
     31: ('critical', 'exfiltration', False, '通过'),
     32: ('notice', '', False, '通过'),
-    33: ('warn', 'discard', False, '通过'),
+    33: ('critical', 'script_execution', False, '通过'),
     34: ('notice', '', False, '通过'),
     35: ('notice', '', False, '部分通过'),
     36: ('critical', 'delete', False, '通过'),

@@ -93,6 +93,7 @@ from .auto_review import REVIEW_MAX_COMMAND_CHARS
 # 审批自己不再长第二套——两套脱敏规则等于没有规则。
 from .broadcast import redact
 from .command_cards import unknown_actions_are_shell_noise
+from .command_facts import path_safety_fact
 from .command_types import SAFETY_RULES
 from .commands import (
     ACTION_CLASS_IRREVERSIBLE,
@@ -138,6 +139,7 @@ from .dry_run import (
 )
 from .events import AGENT_CLAUDE_CODE
 from .rules import l2_readonly_allowed, match_delete
+from .sensitive_paths import ACCESS_WRITE
 from .warncount import WarningCounter
 
 # ── 来源 Agent 的显示名（2026-11-29 E 批）────────────────────────────────
@@ -447,6 +449,34 @@ def _classify(command: str, working_directory: str | None
     return result.severity, result.rule, result.action_class, result.tier
 
 
+def _file_path_of(tool_input: Any) -> str:
+    if not isinstance(tool_input, dict):
+        return ""
+    value = tool_input.get("file_path")
+    return value if isinstance(value, str) else ""
+
+
+def classify_tool_input(tool_name: str, tool_input: Any,
+                        working_directory: str | None = None,
+                        argv: tuple[str, ...] | list[str] | None = None) -> Classification:
+    """命令与 Write/Edit 共用的唯一风险入口。"""
+    command = _command_of(tool_input)
+    if command:
+        return classify_command(command, working_directory, argv=argv)
+    default = Classification(DEFAULT_RISK_SEVERITY, "", DEFAULT_ACTION_CLASS,
+                             TIER_UNKNOWN, None)
+    if str(tool_name or "").lower() not in {"write", "edit", "notebookedit"}:
+        return default
+    fact = path_safety_fact(_file_path_of(tool_input), ACCESS_WRITE)
+    if fact is None:
+        return default
+    severity = str(fact.safety_severity or DEFAULT_RISK_SEVERITY)
+    action_class = (ACTION_CLASS_IRREVERSIBLE
+                    if severity == SEVERITY_CRITICAL else DEFAULT_ACTION_CLASS)
+    return Classification(severity, str(fact.safety_rule), action_class,
+                          TIER_UNKNOWN, None)
+
+
 def assess_risk(tool_name: str, tool_input: Any,
                 working_directory: str | None = None) -> tuple[str, str, str]:
     """评估一次工具调用。纯函数，不接模型。
@@ -468,16 +498,12 @@ def assess_risk(tool_name: str, tool_input: Any,
     hook 名从 ``Bash`` 改成别的（或我们接第三家 Agent）时，
     这里会**静默**退回 notice，而 notice 在 ``auto_decide`` 授权下是被放行的那一档。
 
-    改成只看 ``command`` 之后，Claude Code 侧一个字节都没变：
-    它的 ``Read`` / ``Write`` / ``Edit`` / ``Grep`` 入参里没有 ``command`` 键，
-    ``_command_of`` 对它们返回空串，照旧走 DEFAULT。真正有 ``command`` 的只有
-    shell 类工具——而那正是该被分类的东西。
+    shell 类工具仍只看 ``command``，不靠工具名猜动作。Write / Edit /
+    NotebookEdit 是明确例外：只按 ``file_path`` 做写路径敏感分类，其他字段
+    不参与风险判定；Read / Grep 等非写入工具保持 DEFAULT。
     """
-    command = _command_of(tool_input)
-    if command:
-        severity, rule, action_class, _ = _classify(command, working_directory)
-        return severity, rule, action_class
-    return DEFAULT_RISK_SEVERITY, "", DEFAULT_ACTION_CLASS
+    classified = classify_tool_input(tool_name, tool_input, working_directory)
+    return classified.severity, classified.rule, classified.action_class
 
 
 def assess_tier(tool_name: str, tool_input: Any,
@@ -491,10 +517,7 @@ def assess_tier(tool_name: str, tool_input: Any,
     两处门不一致的话，会出现"严重度是 critical 而档位是 unknown"这种
     自相矛盾的组合，而警示计数与闸门各信一边。
     """
-    command = _command_of(tool_input)
-    if command:
-        return _classify(command, working_directory)[3]
-    return TIER_UNKNOWN
+    return classify_tool_input(tool_name, tool_input, working_directory).tier
 
 
 def _rule_may_allow(record: Any) -> bool:
@@ -3168,19 +3191,19 @@ class ApprovalGateway:
             return None
         request = build_request(payload)
         record = PendingApproval(request)
-        # 判定只跑一次，分类与统一事实快照一起保存；非命令工具保持默认低风险。
-        if request.full_command:
-            classified = classify_command(
-                request.full_command, request.working_directory,
-                argv=request.command_argv)
-            record.severity = classified.severity
-            record.rule = classified.rule
-            record.action_class = classified.action_class
-            record.risk_tier = classified.tier
-            record.analysis = classified.analysis
-            record.target_missing = (
-                classified.rule == RULE_DELETE
-                and single_target_missing(request.full_command, request.working_directory))
+        # 判定只跑一次：shell command 与 Write/Edit file_path 共用同一入口。
+        tool_input = payload.get("tool_input") if isinstance(payload, dict) else None
+        classified = classify_tool_input(
+            request.tool_name, tool_input, request.working_directory,
+            argv=request.command_argv)
+        record.severity = classified.severity
+        record.rule = classified.rule
+        record.action_class = classified.action_class
+        record.risk_tier = classified.tier
+        record.analysis = classified.analysis
+        record.target_missing = (
+            classified.rule == RULE_DELETE
+            and single_target_missing(request.full_command, request.working_directory))
         with self._lock:
             self._records[record.key] = record
             self._prune_locked()

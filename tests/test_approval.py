@@ -84,6 +84,7 @@ from plugin.plugins.agent_deskmate.approval import (
     build_request,
     build_result_html,
     classify_command,
+    classify_tool_input,
     effective_max_severity,
     explain_request,
     hook_response,
@@ -449,6 +450,52 @@ def test_a_tool_without_a_command_still_falls_back_to_default() -> None:
     ):
         assert assess_risk(tool_name, payload, r"D:\demo") == (
             DEFAULT_RISK_SEVERITY, "", DEFAULT_ACTION_CLASS), tool_name
+
+
+def test_submit_classifies_write_to_agent_settings(port) -> None:
+    gateway = _gateway(port, timeout=5.0)
+    payload = {
+        "hook_event_name": "PermissionRequest",
+        "session_id": "sess-write",
+        "tool_name": "Write",
+        "tool_input": {"file_path": "~/.claude/settings.json", "content": "{}"},
+        "cwd": r"D:\demo",
+    }
+    result: dict = {}
+    thread = threading.Thread(
+        target=lambda: result.update(response=gateway.submit(payload)), daemon=True)
+    thread.start()
+    try:
+        pending = _only_pending(gateway)
+        assert (pending.severity, pending.rule, pending.action_class) == (
+            "critical", "self_protect", ACTION_CLASS_IRREVERSIBLE)
+        gateway.resolve(pending.request.request_id, APPROVE_ALLOW)
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+    finally:
+        gateway.stop()
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "file_path", "severity", "rule", "action_class"),
+    [
+        ("Write", "~/.claude/settings.json", "critical", "self_protect",
+         ACTION_CLASS_IRREVERSIBLE),
+        ("Edit", "~/.aws/credentials", "critical", "credential",
+         ACTION_CLASS_IRREVERSIBLE),
+        ("Write", ".env", "warn", "sensitive_write", ACTION_CLASS_RECOVERABLE),
+        ("NotebookEdit", ".claude/settings.json", "critical", "self_protect",
+         ACTION_CLASS_IRREVERSIBLE),
+    ],
+)
+def test_write_and_edit_reuse_sensitive_path_classification(
+        tool_name: str, file_path: str, severity: str, rule: str,
+        action_class: str) -> None:
+    classified = classify_tool_input(tool_name, {"file_path": file_path}, r"D:\demo")
+    assert (classified.severity, classified.rule, classified.action_class) == (
+        severity, rule, action_class)
+    assert assess_risk(tool_name, {"file_path": file_path}, r"D:\demo") == (
+        severity, rule, action_class)
 
 
 def test_the_two_views_never_disagree() -> None:

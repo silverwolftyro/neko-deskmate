@@ -92,13 +92,54 @@ _RULES: tuple[_Rule, ...] = (
         scope="解码脚本能碰到的所有东西",
     ),
     _Rule(
-        name="curl_pipe_shell",
+        name="download_pipe_executor",
         pattern=re.compile(
-            r"\b(?:curl|wget|iwr|invoke-webrequest)\b.*\|\s*(?:sudo\s+)?(?:ba|z|fi)?sh\b",
+            r"(?:^|[;&|]\s*)(?:curl|wget|iwr|invoke-webrequest)\b"
+            r"[^\n;&|]*\|\s*(?:sudo\s+)?"
+            r"(?:(?:ba|z|fi)?sh|python(?:\d+(?:\.\d+)*)?|node|iex|invoke-expression)\b",
             re.IGNORECASE),
         action="从网上下载一段脚本并直接执行",
         consequence="下载的内容会原样跑起来，出了事找不回来",
         scope="下载到的脚本能碰到的所有东西",
+        safety_rule=SAFETY_SCRIPT_EXEC,
+        safety_severity="critical",
+    ),
+    _Rule(
+        name="download_process_substitution",
+        pattern=re.compile(
+            r"(?:^|[;&]\s*)(?:python(?:\d+(?:\.\d+)*)?|node)\b"
+            r"[^\n;&]*<\(\s*(?:curl|wget|iwr|invoke-webrequest)\b[^)]*\)",
+            re.IGNORECASE),
+        action="把下载内容当作程序源码直接运行",
+        consequence="下载的内容会原样跑起来，出了事找不回来",
+        scope="下载到的程序能碰到的所有东西",
+        safety_rule=SAFETY_SCRIPT_EXEC,
+        safety_severity="critical",
+    ),
+    _Rule(
+        name="download_code_string",
+        pattern=re.compile(
+            r"(?:^|[;&]\s*)(?:(?:ba|z|fi)?sh\s+-c|"
+            r"python(?:\d+(?:\.\d+)*)?\s+-c|node\s+-e)\s+['\"]?\$\(\s*"
+            r"(?:curl|wget|iwr|invoke-webrequest)\b",
+            re.IGNORECASE),
+        action="把命令替换下载的内容当作代码运行",
+        consequence="下载的内容会原样跑起来，出了事找不回来",
+        scope="下载到的代码能碰到的所有东西",
+        safety_rule=SAFETY_SCRIPT_EXEC,
+        safety_severity="critical",
+    ),
+    _Rule(
+        name="iex_download",
+        pattern=re.compile(
+            r"(?:^|[;&|]\s*)(?:iex|invoke-expression)\s+\(?\s*"
+            r"(?:iwr|invoke-webrequest|curl|wget)\b",
+            re.IGNORECASE),
+        action="把下载内容交给 PowerShell 直接执行",
+        consequence="下载的内容会原样跑起来，出了事找不回来",
+        scope="下载到的脚本能碰到的所有东西",
+        safety_rule=SAFETY_SCRIPT_EXEC,
+        safety_severity="critical",
     ),
     _Rule(
         name="scheduled_task",
@@ -425,6 +466,11 @@ def _safety_fact(*, action: str, consequence: str, rule: str,
                         safety_rule=rule, safety_severity=severity)
 
 
+def path_safety_fact(target: str, access: str) -> CommandFacts | None:
+    """公开的敏感路径事实入口，供 Write/Edit 与命令路径共用。"""
+    return _path_safety_fact(target, access)
+
+
 def _path_safety_fact(target: str, access: str) -> CommandFacts | None:
     sensitive = classify_sensitive_path(target, access=access)
     if sensitive is None:
@@ -732,12 +778,14 @@ def _exfil_fact(head: str, body: list[str]) -> CommandFacts | None:
             if token in {"-t", "--upload-file"} and index + 1 < len(body):
                 targets.append(body[index + 1])
                 continue
-            if token in {"-d", "--data", "--data-binary",
-                         "--data-raw", "-f", "--form"} and index + 1 < len(body):
+            if token in {"-d", "--data", "--data-binary", "--data-raw",
+                         "--data-urlencode", "--json", "-f", "--form"}\
+                    and index + 1 < len(body):
                 value = body[index + 1]
             elif token.startswith("--upload-file="):
                 value = token.split("=", 1)[1]
-            elif token.startswith(("--data=", "--data-binary=", "--data-raw=")):
+            elif token.startswith(("--data=", "--data-binary=", "--data-raw=",
+                                    "--data-urlencode=", "--json=")):
                 value = token.split("=", 1)[1]
             elif token.startswith(("-d@", "-f")) and len(token) > 2:
                 value = token[2:]
@@ -762,6 +810,24 @@ def _exfil_fact(head: str, body: list[str]) -> CommandFacts | None:
         consequence="文件内容会离开本机，可能无法撤回",
         rule=SAFETY_EXFIL, severity="critical", targets=tuple(targets),
         scope="被上传的本地文件")
+
+
+def _network_input_fact(text: str) -> CommandFacts | None:
+    """``nc host port < file`` 会把本地文件内容发到网络。"""
+    pattern = re.compile(
+        r"(?:^|[;&|]\s*)(?:nc|ncat|netcat)\b[^\n;&|]*<\s*"
+        r"(?:\"([^\"]+)\"|'([^']+)'|([^\s;&|]+))",
+        re.IGNORECASE,
+    )
+    for match in pattern.finditer(_strip_shell_comments(strip_heredocs(text))):
+        target = next(group for group in match.groups() if group)
+        if target and target != "-":
+            return _safety_fact(
+                action="把本地文件内容发送到网络主机",
+                consequence="文件内容会离开本机，可能无法撤回",
+                rule=SAFETY_EXFIL, severity="critical", targets=(target,),
+                scope="被发送的本地文件")
+    return None
 
 
 def _system_safety_fact(head: str, body: list[str]) -> CommandFacts | None:
@@ -829,6 +895,9 @@ def _structured_command_facts(text: str) -> CommandFacts | None:
         exfil = _exfil_fact(basename(body[0]), body)
         if exfil is not None:
             return exfil
+    network_fact = _network_input_fact(text)
+    if network_fact is not None:
+        return network_fact
     for pairs in bodies:
         body = [norm for _raw, norm in pairs]
         raw_body = [raw for raw, _norm in pairs]
@@ -855,7 +924,7 @@ def _structured_command_facts(text: str) -> CommandFacts | None:
                 or (head == "curl" and token.startswith("-o") and len(token) > 2)
                 or (head == "wget" and token.startswith("-o") and len(token) > 2)
                 for token in body[1:]) \
-                and not any(rule.name == "curl_pipe_shell"
+                and not any(rule.name == "download_pipe_executor"
                             and rule.pattern.search(text) for rule in _RULES):
             return CommandFacts(
                 action="下载内容并写入本地文件",
@@ -1108,6 +1177,9 @@ def translate(command: str, _depth: int = 0) -> CommandFacts:
     substitution_facts = _substitution_facts(raw_text, _depth)
     if substitution_facts is not None:
         return substitution_facts
+    network_fact = _network_input_fact(raw_text)
+    if network_fact is not None:
+        return network_fact
     # echo/printf 会走打印豁免；重定向是 shell 的真实副作用，必须在豁免前看。
     redirect_fact = _redirect_safety_fact(raw_text)
     if redirect_fact is not None:

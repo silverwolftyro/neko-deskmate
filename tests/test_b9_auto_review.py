@@ -601,14 +601,21 @@ def test_an_unconfigured_reviewer_presents_to_a_human(kwargs, detail) -> None:
     assert review.auto_allows is False
 
 
+def test_non_http_base_url_is_not_configured() -> None:
+    reviewer = AutoReviewer(enabled=True, api_key="k", model="m",
+                            base_url="file:///etc/passwd")
+    assert reviewer.configured() is False
+    assert "http(s)" in reviewer.missing()
+
+
 def test_a_timeout_presents_to_a_human(monkeypatch: pytest.MonkeyPatch) -> None:
     """任务书 B9 测试：超时 → 不自动，卡片照常出。"""
-    import urllib.request
+    import plugin.plugins.agent_deskmate.auto_review as review_mod
 
     def exploding(*_a: object, **_k: object):
         raise TimeoutError("timed out")
 
-    monkeypatch.setattr(urllib.request, "urlopen", exploding)
+    monkeypatch.setattr(review_mod, "open_http", exploding)
     review = AutoReviewer(enabled=True, api_key="k", base_url="http://x.invalid",
                           model="m").review(
         tool_name="Bash", command="ls", cwd=WD, tier="normal", facts="")
@@ -619,12 +626,13 @@ def test_a_timeout_presents_to_a_human(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_a_401_presents_to_a_human(monkeypatch: pytest.MonkeyPatch) -> None:
     """任务书 B9 测试：401 → 不自动，卡片照常出。"""
     import urllib.error
-    import urllib.request
+
+    import plugin.plugins.agent_deskmate.auto_review as review_mod
 
     def unauthorized(*_a: object, **_k: object):
         raise urllib.error.HTTPError("u", 401, "Unauthorized", {}, None)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(urllib.request, "urlopen", unauthorized)
+    monkeypatch.setattr(review_mod, "open_http", unauthorized)
     review = AutoReviewer(enabled=True, api_key="k", base_url="http://x.invalid",
                           model="m").review(
         tool_name="Bash", command="ls", cwd=WD, tier="normal", facts="")
@@ -635,12 +643,13 @@ def test_a_401_presents_to_a_human(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_a_network_failure_presents_to_a_human(
         monkeypatch: pytest.MonkeyPatch) -> None:
     import urllib.error
-    import urllib.request
+
+    import plugin.plugins.agent_deskmate.auto_review as review_mod
 
     def refused(*_a: object, **_k: object):
         raise urllib.error.URLError("connection refused")
 
-    monkeypatch.setattr(urllib.request, "urlopen", refused)
+    monkeypatch.setattr(review_mod, "open_http", refused)
     review = AutoReviewer(enabled=True, api_key="k", base_url="http://x.invalid",
                           model="m").review(
         tool_name="Bash", command="ls", cwd=WD, tier="normal", facts="")
@@ -660,7 +669,7 @@ def test_a_malformed_http_response_presents_to_a_human(
         def read(self):
             return b'{"choices":[{"message":{"content":"sure, go ahead"}}]}'
 
-    monkeypatch.setattr("urllib.request.urlopen", lambda *_a, **_k: _Response())
+    monkeypatch.setattr("plugin.plugins.agent_deskmate.auto_review.open_http", lambda *_a, **_k: _Response())
     review = AutoReviewer(enabled=True, api_key="k", base_url="http://x.invalid",
                           model="m").review(
         tool_name="Bash", command="ls", cwd=WD, tier="normal", facts="")
@@ -681,7 +690,7 @@ def test_a_good_response_auto_allows(monkeypatch: pytest.MonkeyPatch) -> None:
                 {"risk": "low", "decision": "allow", "reason": "只读命令"})}}]}
             return json.dumps(payload).encode("utf-8")
 
-    monkeypatch.setattr("urllib.request.urlopen", lambda *_a, **_k: _Response())
+    monkeypatch.setattr("plugin.plugins.agent_deskmate.auto_review.open_http", lambda *_a, **_k: _Response())
     review = AutoReviewer(enabled=True, api_key="k", base_url="http://x.invalid",
                           model="m").review(
         tool_name="Bash", command="ls", cwd=WD, tier="normal", facts="")

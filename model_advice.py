@@ -43,6 +43,8 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
+from .http_transport import open_http, validate_http_url
+
 # 调用契约常量。写死在这里，不从配置读——见模块文档。
 REQUEST_TIMEOUT = 15.0
 MAX_TOKENS = 300
@@ -275,7 +277,7 @@ def build_prompt(*, tool_name: str, command: str, cwd: str, risk: str) -> str:
 
 def _endpoint(base_url: str, protocol: str) -> str:
     """拼接口地址。base_url 末尾的斜杠由用户负责，这里只补协议路径。"""
-    root = (base_url or "").strip().rstrip("/")
+    root = validate_http_url((base_url or "").strip().rstrip("/"))
     if protocol == "anthropic":
         return f"{root}/v1/messages"
     return f"{root}/chat/completions"
@@ -605,7 +607,7 @@ class ModelAdvisor:
 
     def configured(self) -> bool:
         """四样齐了才叫配好。缺一样都给出**具体**缺哪一样。"""
-        return bool(self.enabled and self.api_key and self.base_url and self.model)
+        return self.missing() == ""
 
     def missing(self) -> str:
         if not self.enabled:
@@ -614,6 +616,10 @@ class ModelAdvisor:
                             ("model", self.model)):
             if not value:
                 return f"未配置 {name}"
+        try:
+            validate_http_url(self.base_url)
+        except ValueError:
+            return "base_url 必须是有效的 http(s) 地址"
         return ""
 
     # ── 调用 ──────────────────────────────────────────────────────────────
@@ -644,7 +650,7 @@ class ModelAdvisor:
         )
         started = time.monotonic()
         try:
-            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+            with open_http(request, timeout=REQUEST_TIMEOUT) as response:
                 raw = response.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as exc:
             elapsed = _elapsed_ms(started)
@@ -713,7 +719,7 @@ class ModelAdvisor:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+            with open_http(request, timeout=REQUEST_TIMEOUT) as response:
                 raw = response.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as exc:
             state = STATE_AUTH_FAILED if exc.code in (401, 403) else STATE_BAD_RESPONSE
@@ -778,7 +784,7 @@ class ModelAdvisor:
         )
         started = time.monotonic()
         try:
-            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+            with open_http(request, timeout=REQUEST_TIMEOUT) as response:
                 raw = response.read().decode("utf-8", "replace")
                 status = response.status
         except urllib.error.HTTPError as exc:

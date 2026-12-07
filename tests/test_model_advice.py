@@ -446,6 +446,15 @@ def test_empty_choices_is_the_invalid_tier() -> None:
     assert advice.detail == "响应里没有正文"
 
 
+def test_non_http_base_url_is_rejected_before_any_request() -> None:
+    advisor = ModelAdvisor(enabled=True, api_key="k", model="m",
+                           base_url="file:///etc/passwd")
+    assert advisor.configured() is False
+    advice = advisor.suggest(tool_name="Bash", command="ls", cwd="", risk="notice")
+    assert advice.ok is False
+    assert "http(s)" in advice.detail
+
+
 def test_connection_refused_is_bad_response_not_a_crash() -> None:
     """连不上不能抛异常——调用方在审批 timer 里，抛了会带走整轮建卡。"""
     advisor = ModelAdvisor(enabled=True, api_key="k", model="m",
@@ -462,7 +471,7 @@ def test_timeout_tier(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_urlopen(*_args: Any, **_kwargs: Any):
         raise TimeoutError("timed out")
 
-    monkeypatch.setattr(advice_mod.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(advice_mod, "open_http", fake_urlopen)
     advisor = ModelAdvisor(enabled=True, api_key="k", model="m",
                            base_url="http://127.0.0.1:1")
     advice = advisor.suggest(tool_name="Bash", command="ls", cwd="", risk="notice")
