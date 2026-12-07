@@ -26,7 +26,6 @@ import urllib.request
 from pathlib import Path
 
 import pytest
-
 from plugin.plugins.agent_deskmate.approval import (
     ACTION_APPROVE,
     ACTION_AUTH_CANCEL,

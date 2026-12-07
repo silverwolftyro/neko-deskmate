@@ -8,7 +8,6 @@ import time
 from pathlib import Path
 
 import pytest
-
 from plugin.plugins.agent_deskmate import (
     PENDING_COMPLETIONS_FILENAME,
     AgentDeskmatePlugin,

@@ -10,7 +10,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-
 from plugin.plugins.agent_deskmate import hookhealth
 from plugin.plugins.agent_deskmate.hookhealth import (
     COMMAND_OUTDATED,

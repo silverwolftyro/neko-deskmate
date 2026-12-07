@@ -24,7 +24,6 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-
 from plugin.plugins.agent_deskmate.waiting_view import (
     IDLE_AFTER_SECONDS,
     MAX_SESSIONS,

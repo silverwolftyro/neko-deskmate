@@ -22,7 +22,6 @@ import types
 from pathlib import Path
 
 import pytest
-
 from plugin.plugins.agent_deskmate import (
     AgentDeskmatePlugin,
     hooksetup,

@@ -19,7 +19,6 @@ from __future__ import annotations
 import re
 
 import pytest
-
 from plugin.plugins.agent_deskmate import _should_speak
 from plugin.plugins.agent_deskmate.completion import activity_label
 from plugin.plugins.agent_deskmate.progress import Light, Role
