@@ -11,7 +11,7 @@ entry = "plugin.plugins.agent_deskmate:AgentDeskmatePlugin"
 passive = true
 
 [plugin.author]
-name = "N.E.K.O Team"
+name = "silverwolftyro"
 
 [plugin.sdk]
 recommended = ">=0.1.0,<0.2.0"
