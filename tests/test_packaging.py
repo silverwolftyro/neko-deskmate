@@ -86,6 +86,15 @@ def test_every_shippable_file_is_covered(include: list[str]) -> None:
         f"{missing}")
 
 
+def test_plugin_author_metadata_is_declared() -> None:
+    """插件管理器基本信息页依赖 manifest 的作者声明。"""
+    with (PLUGIN_DIR / "plugin.toml").open("rb") as stream:
+        manifest = tomllib.load(stream)
+    author = manifest.get("plugin", {}).get("author", {})
+    assert isinstance(author, dict)
+    assert str(author.get("name") or "").strip()
+
+
 def test_the_config_schema_is_packaged(include: list[str]) -> None:
     """config.schema.json 必须随包发布——用户在插件管理器里就靠它渲染表单。"""
     assert _matches("config.schema.json", include), (

@@ -85,6 +85,7 @@ MAX_NOTICES = 5
 WAITING_RETRY_SECONDS = 30.0
 
 WAITING_CSS = """
+html, body { overflow-y: auto; scrollbar-gutter: stable; }
 section { padding: 12px; font-size: 13px; line-height: 1.5; max-width: 100%;
           width: 100%; box-sizing: border-box; overflow-x: hidden;
           overflow-y: auto; scrollbar-gutter: stable;

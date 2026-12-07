@@ -264,6 +264,10 @@ def test_scrollbar_and_badge_layout_cannot_feed_back_into_each_other() -> None:
     """滚动条必须固定占位，徽标不许被挤换行，避免布局死循环。"""
     assert "scrollbar-gutter: stable" in WAITING_CSS
     assert "overflow-y: auto" in WAITING_CSS
+    root_rule = re.search(r"html,\s*body\s*\{([^}]*)\}", WAITING_CSS)
+    assert root_rule is not None
+    assert "overflow-y: auto" in root_rule.group(1)
+    assert "scrollbar-gutter: stable" in root_rule.group(1)
     badge_rule = re.search(r"\.badge\s*\{([^}]*)\}", WAITING_CSS)
     assert badge_rule is not None
     assert "white-space: nowrap" in badge_rule.group(1)

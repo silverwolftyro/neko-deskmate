@@ -10,6 +10,9 @@ entry = "plugin.plugins.agent_deskmate:AgentDeskmatePlugin"
 # 注意 passive 不阻止进程启动，也不阻止播报——push_message 是出口，不是入口。
 passive = true
 
+[plugin.author]
+name = "N.E.K.O Team"
+
 [plugin.sdk]
 recommended = ">=0.1.0,<0.2.0"
 supported = ">=0.1.0,<0.3.0"
