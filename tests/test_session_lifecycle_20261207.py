@@ -172,7 +172,7 @@ def test_progress_after_a_command_failure_prevents_false_session_alarm() -> None
     tracker = ProgressTracker()
     tracker.feed(_action(T0, kind="PowerShell"))
     tracker.feed(_outcome(T0 + 1, ok=False, kind="PowerShell"))
-    assert tracker.counts()["error"] == 1
+    assert tracker.counts()["running"] == 1
     tracker.feed(_action(T0 + 2, action_id="tu_2", kind="Bash"))
     assert tracker.counts()["running"] == 1
     assert tracker.tick(T0 + 121) == []
@@ -190,7 +190,7 @@ def test_same_model_failure_from_transcript_and_gateway_counts_once() -> None:
 
 
 def test_failure_voice_cooldown_is_per_session_not_per_incident() -> None:
-    tracker = ProgressTracker()
+    tracker = ProgressTracker(TrackerConfig(failure_profile="heavy"))
     first = []
     for step in range(3):
         first.extend(tracker.feed(_outcome(T0 + step, action_id=f"a{step}")))

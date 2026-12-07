@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import html as _html
+import json
 import os
 import queue
 import subprocess
@@ -159,6 +160,7 @@ from .gated import (
 from .hookhealth import SERVICE_DOWN, classify_hook, classify_session_end_hook, refine_with_relay
 from .hooksetup import (
     SESSION_END_EVENT_NAME,
+    atomic_write_json,
     ensure_relay_token,
     install_hook,
     installed_hook,
@@ -220,7 +222,7 @@ from .warncount import COUNTS_FILENAME
 
 
 def _speak_notice(push, notice, *, source: str, logger) -> tuple[str, str]:
-    """把一条通知**让她念出来**（0.6.14 起：「这一轮跑完了」的正确形状）。
+    """把一条通知**让她念出来**（0.6.14 起：口播与聊天留底分离）。
 
     为什么不能给 ``broadcast_notice`` 传 ``ai_behavior="respond"`` 了事：
     那个函数把原文推上 chat（``visibility=["chat"]``）**同时**打 respond，
@@ -251,6 +253,7 @@ def _speak_notice(push, notice, *, source: str, logger) -> tuple[str, str]:
 
 # 聊天里显示的来源标签。红线 1：source 必须显式传，不能用默认空串。
 SOURCE = "agent_deskmate"
+PENDING_COMPLETIONS_FILENAME = "pending-completions.json"
 
 # 当前阶段标记，原样出现在 status 入口的 ``stage`` 字段里。
 # **阶梯是规划期的产物，别把它当成"功能清单"读**——阶梯之外还做了
@@ -302,8 +305,40 @@ class _PushJob:
         return self.fn()
 
 
-class _NoticeJob:
+def _deliver_notice(plugin: Any, notice: Notice, *, voice_on: bool,
+                    has_key: bool) -> str:
     """执行时才决定是否语音，并在真正发送成功后记入 Hub。"""
+    broadcaster = plugin._broadcaster
+    if broadcaster is None:
+        return "dropped"
+    speakable = (_should_speak(notice) and getattr(notice, "voice_allowed", True)
+                 and has_key and voice_on and broadcaster.speak)
+    behavior = broadcaster.resolve_ai_behavior() if speakable else "blind"
+    if speakable and behavior == "respond":
+        result = _speak_notice(
+            plugin.push_message, notice,
+            source=SOURCE, logger=plugin.logger)
+        sent = (isinstance(result, tuple) and len(result) == 2
+                and result[1] == "sent")
+    else:
+        result = broadcast_notice(
+            plugin.push_message, notice,
+            source=SOURCE, logger=plugin.logger,
+            ai_behavior=behavior)
+        sent = result == "sent"
+    if sent:
+        plugin._recent_notices.append(notice.headline)
+        records = getattr(plugin, "_recent_notice_records", None)
+        if records is not None:
+            key = (str(getattr(notice, "agent", "") or ""),
+                   str(getattr(notice, "session", "") or ""))
+            records.append((key, notice.headline))
+        return "sent"
+    return "dropped"
+
+
+class _NoticeJob:
+    """执行时才决定是否语音；完成通知直接发送确定状态，不调用模型。"""
 
     def __init__(self, plugin: "AgentDeskmatePlugin", notice: Notice, *,
                  created_at: float, voice_on: bool, has_key: bool) -> None:
@@ -315,34 +350,10 @@ class _NoticeJob:
         self.persistent = notice.role in {ROLE_BOUNDARY, ROLE_WAITING}
 
     def __call__(self) -> str:
-        plugin = self.plugin
-        broadcaster = plugin._broadcaster
-        if broadcaster is None:
-            return "dropped"
-        speakable = (_should_speak(self.notice) and getattr(self.notice, "voice_allowed", True)
-                     and self.has_key and self.voice_on and broadcaster.speak)
-        behavior = broadcaster.resolve_ai_behavior() if speakable else "blind"
-        if speakable and behavior == "respond":
-            result = _speak_notice(
-                plugin.push_message, self.notice,
-                source=SOURCE, logger=plugin.logger)
-            sent = isinstance(result, tuple) and len(result) == 2 \
-                and result[1] == "sent"
-        else:
-            result = broadcast_notice(
-                plugin.push_message, self.notice,
-                source=SOURCE, logger=plugin.logger,
-                ai_behavior=behavior)
-            sent = result == "sent"
-        if sent:
-            plugin._recent_notices.append(self.notice.headline)
-            records = getattr(plugin, "_recent_notice_records", None)
-            if records is not None:
-                key = (str(getattr(self.notice, "agent", "") or ""),
-                       str(getattr(self.notice, "session", "") or ""))
-                records.append((key, self.notice.headline))
-            return "sent"
-        return "dropped"
+        return _deliver_notice(
+            self.plugin, self.notice,
+            voice_on=self.voice_on, has_key=self.has_key)
+
 
 # 单个观测源连续失败时，日志最短间隔多少秒（B4）。
 # 网关库锁是**持续状态**：不限制的话每 3 秒一条 warning，
@@ -622,11 +633,12 @@ def _tracker_config(section: dict[str, Any]) -> TrackerConfig:
     只影响他自己看到的播报密度，没有安全后果。真正决定"会不会误报"的是
     真机 dry run 的实测（136 → 21 条），不是配置校验。
 
-    ``retry_escalate_at`` 是元组、**刻意不进配置**：它是"连续失败几次算兜圈子"
-    的阶梯，要从 TOML 数组来就得写数组解析 + 去重 + 排序 + 防空，
-    而这些校验做一半比不做更危险（写 ``[5, 3]`` 到底算几次？）。
-    真机数据（93 次响亮失败里绝大多数一次就过）不支持用户去调它。
+    ``failure_profile`` 控制失败提醒档位，默认 light。light/medium 不会
+    因单次失败立刻标红；只有 heavy 立即标红。非法档位退回 light。
     """
+    profile = str(section.get("failure_profile", "light")).strip().lower()
+    if profile not in {"light", "medium", "heavy"}:
+        profile = "light"
     return TrackerConfig(
         wait_escalate_seconds=_to_number(
             section.get("wait_escalate_seconds"), DEFAULT_CONFIG.wait_escalate_seconds),
@@ -640,6 +652,7 @@ def _tracker_config(section: dict[str, Any]) -> TrackerConfig:
             section.get("fail_coalesce_seconds"), DEFAULT_CONFIG.fail_coalesce_seconds),
         failure_confirm_seconds=_to_number(
             section.get("failure_confirm_seconds"), DEFAULT_CONFIG.failure_confirm_seconds),
+        failure_profile=profile,
         # 「这一轮跑完了」**产品默认开口**。契约默认是关
         # （progress.NOTIFY_DEFAULTS：知会类且最吵），2026-11-26 用户明确
         # 要求跑完要提醒、而且要 Yui 说出来——更具体的需求覆盖那条默认。
@@ -1179,6 +1192,71 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # AttributeError，播报全停）。新加一个字段只许改这一个方法。
         self._reset_watch_state()
 
+    def _persist_pending_completions(self) -> None:
+        """重载/改配置前暂存尚未播出的完成确认，避免 30 秒窗口被重置吞掉。"""
+        tracker = getattr(self, "_tracker", None)
+        if tracker is None:
+            return
+        try:
+            items = tracker.pending_completions()
+            atomic_write_json(
+                self.data_path(PENDING_COMPLETIONS_FILENAME),
+                {"version": 1, "items": items},
+            )
+        except Exception as exc:  # noqa: BLE001 —— 暂存失败不能阻断关闭/重载
+            self.logger.warning("暂存待完成播报失败（{}）", type(exc).__name__)
+
+    def _restore_pending_completions(self, config: dict[str, Any]) -> None:
+        """启动后恢复安全完成摘要；转录已更新则放弃，避免补播过时结论。"""
+        try:
+            path = self.data_path(PENDING_COMPLETIONS_FILENAME)
+            if not path.exists():
+                return
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            items = payload.get("items", []) if isinstance(payload, dict) else []
+            if not isinstance(items, list):
+                items = []
+            if not items:
+                return
+        except (OSError, ValueError, AttributeError) as exc:
+            self.logger.warning("读取待完成播报暂存失败（{}）", type(exc).__name__)
+            return
+
+        projects_dir = _expand(_watch_section(config).get("claude_projects_dir"))
+        mtimes: dict[str, float] = {}
+        if projects_dir is not None and projects_dir.is_dir():
+            try:
+                mtimes = {item.stem: item.stat().st_mtime
+                          for item in iter_transcript_files(projects_dir)}
+            except OSError as exc:
+                self.logger.warning("核对转录时间失败（{}），本轮不恢复完成播报",
+                                    type(exc).__name__)
+                mtimes = {}
+        now = time.time()
+        restored = 0
+        for record in items:
+            if not isinstance(record, dict) or record.get("agent") != "claude-code":
+                continue
+            try:
+                due_at = float(record["due_at"])
+                session = str(record["session"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if now - due_at > 600 or due_at > now + 60:
+                continue
+            mtime = mtimes.get(session)
+            if mtime is None or mtime > due_at + 5:
+                continue
+            if self._tracker.restore_completion(record):
+                restored += 1
+        # 无论恢复还是放弃，清空暂存，避免下次启动重复补播。
+        try:
+            atomic_write_json(path, {"version": 1, "items": []})
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning("清理待完成播报暂存失败（{}）", type(exc).__name__)
+        if restored:
+            self.logger.info("已恢复 {} 条重载前的完成确认", restored)
+
     def _reset_watch_state(self) -> None:
         """观测层的可变状态归零。``__init__`` 与配置变更都走这里。
 
@@ -1575,6 +1653,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
     @lifecycle(id="shutdown")
     def on_shutdown(self, **_):
         self.logger.info("同桌猫关闭")
+        self._persist_pending_completions()
         self._reset_watch_state()
         if self._approval is not None:
             self._approval.stop()
@@ -1596,6 +1675,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         规格 §2 硬规则 2 明令禁止。真要撤授权，用户改配置关掉 L1/L2 即可
         （授权记录在手，开关关着，一样不动作）。
         """
+        self._persist_pending_completions()
         # 观测层的可变状态全部归零，下一轮按新配置重建。
         # 审批授权**刻意不碰**：授权是用户在卡片上签过字的，不是配置项。
         # 配置变更自动恢复/修改授权，就等于插件能自己给自己授权——
@@ -2052,6 +2132,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # 顺序反过来会出这种事：规则层撞上限提前 return，tick 一次没跑，
         # "未回包"整整晚一个回合才发现。
         self._sync_tracker_config(config)
+        self._restore_pending_completions(config)
         # HTTP 线程只入队；SessionEnd 必须在读转录前应用到状态机，
         # 否则已关闭会话会被本轮迟到事件重新打开。
         self._drain_session_ends()

@@ -118,7 +118,7 @@ def test_a_loud_failure_speaks_once_it_is_confirmed() -> None:
     notice = notices[0]
     assert notice.role is Role.OUTCOME
     assert notice.light.value == "error"
-    assert notice.headline == f"{WD} 出事了"
+    assert notice.headline == "proj 出事了"
     assert "Bash" in notice.detail
     assert tracker.counts()["error"] == 1
 
@@ -139,14 +139,15 @@ def test_a_failure_the_agent_recovers_from_is_never_announced() -> None:
     assert tracker.tick(T0 + 10000) == []
 
 
-def test_the_light_flashes_red_then_recovers_on_progress() -> None:
-    """失败当场短暂标红；会话继续推进后恢复绿色，不补报假警报。"""
+def test_single_failure_stays_running_until_confirmed_or_recovered() -> None:
+    """单次失败不立刻标红；继续推进即恢复，停下不恢复才变红。"""
     tracker = ProgressTracker()
     tracker.feed(_action(at=T0, action_id="tu_1"))
     tracker.feed(_fail(at=T0 + 1, action_id="tu_1"))
     state = tracker.state_of("some-agent", "s1")
     assert state is not None
-    assert state.light.value == "error"
+    assert state.light.value == "running"
+    assert state.pending_failures
     tracker.feed(_ok(at=T0 + 20, action_id="tu_2", kind="Edit"))
     assert state.light.value == "running"
     assert state.pending_failures == {}
@@ -161,16 +162,16 @@ def test_a_failure_is_not_announced_before_the_window_closes() -> None:
     assert len(tracker.tick(T0 + 121)) == 1
 
 
-def test_repeated_failures_do_not_postpone_the_first_confirmation() -> None:
-    """每 100 秒失败一次，不许把首次确认无限期推后。"""
+def test_repeated_failures_with_progress_do_not_escalate_by_default() -> None:
+    """Agent 一直在尝试就仍算正常推进，不按失败次数升级。"""
     tracker = ProgressTracker()
     notices = []
     for step in range(5):
         at = T0 + step * 100
         tracker.feed(_action(at=at, action_id=f"tu_{step}"))
         notices.extend(tracker.feed(_fail(at=at, action_id=f"tu_{step}")))
-    assert any(n.fingerprint.startswith("retry|") for n in notices)
-    assert not any(n.fingerprint.startswith("fail|") for n in notices)
+    assert notices == []
+    assert tracker.counts()["running"] == 1
 
 
 def test_parallel_actions_each_pair_with_their_own_outcome() -> None:
@@ -243,34 +244,30 @@ def test_a_boundary_clears_every_orphan_not_just_one() -> None:
     assert tracker.tick(T0 + 400) == []
 
 
-def test_the_same_kind_failing_ten_times_pushes_one_primary() -> None:
-    """任务书 §6.5：同一 kind 连错 10 次 → **主通知** 只播 1 条（指纹合并）。
-
-    注意这里数的是主通知。10 次全没恢复时会响 3 条：1 条「出事了」
-    + 2 条「在兜圈子」（第 3、5 次升级）——后者的条数由 §6.6 单独钉。
-    """
+def test_same_kind_failures_with_progress_stay_quiet_by_default() -> None:
+    """同一工具反复失败但 Agent 仍在推进，默认不播兜圈子。"""
     tracker = ProgressTracker()
     notices = []
     for step in range(10):
-        at = T0 + step          # 每步 1 秒，远在 120 s 合并窗口内
+        at = T0 + step
         tracker.feed(_action(at=at, action_id=f"tu_{step}"))
         notices.extend(tracker.feed(_fail(at=at, action_id=f"tu_{step}")))
-    assert len(notices) == 1
-    assert notices[0].fingerprint.startswith("retry|")
-    assert _confirm(tracker, T0 + 9) == []
+    assert notices == []
+    assert tracker.counts()["running"] == 1
+    confirmed = _confirm(tracker, T0 + 9)
+    assert len(confirmed) == 1
+    assert confirmed[0].fingerprint.startswith("fail|")
 
 
-def test_the_same_failure_after_the_window_speaks_again() -> None:
+def test_unrecovered_failure_speaks_once_after_the_window() -> None:
     tracker = ProgressTracker()
     tracker.feed(_action(at=T0))
     tracker.feed(_fail(at=T0 + 1))
-    # 窗口内第二次：同一个待确认条目，不新增
     tracker.feed(_fail(at=T0 + 60))
-    # 第三次失败：重试链当场升级（连续失败本身就是模式，不必等确认）
-    escalated = tracker.feed(_fail(at=T0 + 200))
-    assert any(n.fingerprint.startswith("retry|") for n in escalated)
-    # 同一 incident 已报兜圈子，不再补一条出事了。
-    assert tracker.tick(T0 + 201) == []
+    assert tracker.feed(_fail(at=T0 + 200)) == []
+    notices = tracker.tick(T0 + 321)
+    assert len(notices) == 1
+    assert notices[0].fingerprint.startswith("fail|")
 
 
 def test_a_read_only_failure_stays_silent() -> None:
@@ -301,9 +298,9 @@ def test_an_unpaired_failure_is_loud() -> None:
 
 # ── 3. 重试链 ────────────────────────────────────────────────────────────
 
-def test_the_retry_chain_escalates_exactly_twice() -> None:
-    """任务书 §6.6：同 kind 连错 10 次 → retry 相关 push = 2（第 3、5 次）。"""
-    tracker = ProgressTracker()
+def test_the_retry_chain_escalates_exactly_twice_when_enabled() -> None:
+    """显式开启阈值后，同 kind 连错 10 次仍在第 3、5 次升级。"""
+    tracker = ProgressTracker(TrackerConfig(failure_profile="heavy"))
     retry_pushes = 0
     for step in range(10):
         at = T0 + step * 200        # 跨过 120 s 合并窗口，让每次都算一次失败
@@ -335,7 +332,7 @@ def test_waiting_speaks_immediately_and_names_the_workspace() -> None:
     assert len(notices) == 1
     notice = notices[0]
     assert notice.light.value == "waiting"
-    assert notice.headline == f"{WD} 在等你"
+    assert notice.headline == "proj 在等你"
     assert "允许" in notice.detail
     assert tracker.counts()["waiting"] == 1
 
@@ -647,17 +644,22 @@ def test_a_gate_caused_failure_does_not_erase_a_real_pending_failure() -> None:
     tracker.feed(_sig(Role.OUTCOME, at=T0 + 1, action_id="tu_2",
                       ok=False, self_inflicted=True))        # 闸门造成的
     notices = tracker.tick(T0 + 121)
-    assert [n.headline for n in notices] == [f"{WD} 出事了"]
+    assert [n.headline for n in notices] == ["proj 出事了"]
 
 
-def test_a_gate_caused_failure_leaves_the_light_alone() -> None:
-    """灯也不该被它拉回 🟢——上一次真实的失败还红着。"""
+def test_a_gate_caused_failure_leaves_the_pending_failure_alone() -> None:
+    """自伤失败既不改灯，也不清掉真实失败的确认窗口。"""
     tracker = ProgressTracker()
     tracker.feed(_fail(at=T0, action_id="tu_1"))
-    assert tracker.state_of("some-agent", "s1").light.value == "error"
+    state = tracker.state_of("some-agent", "s1")
+    assert state is not None
+    assert state.light.value == "idle"
     tracker.feed(_sig(Role.OUTCOME, at=T0 + 1, action_id="tu_2",
                       ok=False, self_inflicted=True))
-    assert tracker.state_of("some-agent", "s1").light.value == "error"
+    assert state.light.value == "idle"
+    assert state.pending_failures
+    assert len(tracker.tick(T0 + 121)) == 1
+    assert state.light.value == "error"
 
 
 def test_a_gate_caused_flag_on_a_non_outcome_is_rejected() -> None:
@@ -677,11 +679,12 @@ def test_a_real_failure_is_not_silenced_by_the_flag() -> None:
 
 # ── 6. 指名与身份 ────────────────────────────────────────────────────────
 
-def test_notices_name_the_workspace_not_the_session_id() -> None:
-    """任务书 §6.9：🟡 通知文本含 workspace、不含 session id。"""
+def test_notices_name_the_project_short_name_not_the_session_id() -> None:
+    """通知文本只含项目短名，不含完整路径或 session id。"""
     tracker = ProgressTracker()
     notice = tracker.feed(_wait(at=T0, session="abc123-def456"))[0]
-    assert WD in notice.headline
+    assert "proj" in notice.headline
+    assert WD not in notice.headline
     assert "abc123" not in notice.headline
     assert "abc123" not in notice.detail
 
@@ -739,7 +742,7 @@ def test_a_success_after_a_failure_moves_the_light_back() -> None:
     tracker = ProgressTracker()
     tracker.feed(_action(at=T0))
     tracker.feed(_fail(at=T0 + 1))
-    assert tracker.counts()["error"] == 1
+    assert tracker.counts()["running"] == 1
     tracker.feed(_action(at=T0 + 100, action_id="tu_2"))
     tracker.feed(_ok(at=T0 + 101, action_id="tu_2"))
     assert tracker.counts()["error"] == 0
@@ -761,7 +764,7 @@ def test_new_progress_recovers_the_light_and_cancels_pending_failure() -> None:
     tracker = ProgressTracker()
     tracker.feed(_action(at=T0, kind="PowerShell"))
     tracker.feed(_fail(at=T0 + 1, kind="PowerShell"))
-    assert tracker.counts()["error"] == 1
+    assert tracker.counts()["running"] == 1
     tracker.feed(_action(at=T0 + 2, action_id="tu_2", kind="Bash"))
     state = tracker.state_of("some-agent", "s1")
     assert state is not None
@@ -790,7 +793,10 @@ def test_the_default_thresholds_are_the_documented_ones() -> None:
     assert cfg.unclosed_action_seconds == 300.0
     assert cfg.boundary_round_seconds == 600.0
     assert cfg.fail_coalesce_seconds == 120.0
-    assert cfg.retry_escalate_at == (3, 5)
+    assert cfg.failure_profile == "light"
+    assert cfg.retry_escalate_at == ()
+    assert TrackerConfig(failure_profile="medium").retry_escalate_at == (5, 10)
+    assert TrackerConfig(failure_profile="heavy").retry_escalate_at == (3, 5)
 
 
 def test_the_confirm_window_itself_is_the_loudness_knob() -> None:
@@ -803,10 +809,11 @@ def test_the_confirm_window_itself_is_the_loudness_knob() -> None:
     never.feed(_action(at=T0))
     never.feed(_fail(at=T0 + 1))
     assert never.tick(T0 + 10 ** 9) == []
-    # 但灯确实红过——不是没检测到
+    # 确认窗口未到就不该红；失败已记在 pending 里，不是没检测到。
     state = never.state_of("some-agent", "s1")
     assert state is not None
-    assert state.light.value == "error"
+    assert state.light.value == "running"
+    assert state.pending_failures
 
     instant = ProgressTracker(TrackerConfig(failure_confirm_seconds=0.0))
     instant.feed(_action(at=T0))
@@ -890,61 +897,55 @@ def test_boundary_speaks_when_the_product_opts_in() -> None:
     tracker.feed(_boundary(at=T0 + 3600))
     out = _settle(tracker, T0 + 3600)
     assert [n.role for n in out] == ["boundary"]
-    assert "这一轮跑完了" in out[0].headline
+    assert out[0].headline == "proj · some-agent 停下来了，等你继续"
+    assert out[0].detail == "跑了 1 小时 0 分"
+    assert out[0].lines() == (
+        "proj · some-agent 停下来了，等你继续", "跑了 1 小时 0 分")
 
 
-def test_the_round_tally_lands_in_the_detail() -> None:
-    """detail 要说出这一轮用了什么——只报类别，不报内容。"""
+def test_completion_detail_contains_only_elapsed_time() -> None:
+    """完成通知只保留客观耗时，不列工具名、次数或轮次。"""
     tracker = _tracker(extra_notify_roles=frozenset({"boundary"}))
     tracker.feed(_action(kind="Bash"))
-    tracker.feed(_action(kind="Bash"))
-    tracker.feed(_action(kind="Edit"))
+    tracker.feed(_action(kind="Bash", action_id="tu_2"))
+    tracker.feed(_action(kind="Edit", action_id="tu_3"))
     tracker.feed(_boundary(at=T0 + 3600))
     out = _settle(tracker, T0 + 3600)
-    assert "Bash 2 次" in out[0].detail
-    assert "Edit 1 次" in out[0].detail
-    assert "共 3 步" in out[0].detail
+    assert out[0].detail == "跑了 1 小时 0 分"
+    for banned in ("Bash", "Edit", "次", "步", "轮", "会话", "s1"):
+        assert banned not in out[0].detail
 
 
-def test_the_tally_is_ordered_by_count_not_by_name() -> None:
-    """多的在前——用户先看到它主要在干什么。"""
+def test_completion_detail_does_not_order_or_count_activities() -> None:
     tracker = _tracker(extra_notify_roles=frozenset({"boundary"}))
-    for _ in range(3):
-        tracker.feed(_action(kind="Edit"))
-    tracker.feed(_action(kind="Bash"))
+    for index in range(3):
+        tracker.feed(_action(kind="Edit", action_id=f"edit-{index}"))
+    tracker.feed(_action(kind="Bash", action_id="bash-1"))
     tracker.feed(_boundary(at=T0 + 3600))
-    out = _settle(tracker, T0 + 3600)
-    assert out[0].detail.index("Edit") < out[0].detail.index("Bash")
+    assert _settle(tracker, T0 + 3600)[0].detail == "跑了 1 小时 0 分"
 
 
-def test_the_tally_resets_each_round() -> None:
-    """不清零的话，第二轮会把第一轮的账一起算上。"""
+def test_the_elapsed_detail_resets_each_round() -> None:
+    """新一轮没有新动作 → 一条都不该有；完成状态不能重复播。"""
     tracker = _tracker(extra_notify_roles=frozenset({"boundary"}))
     tracker.feed(_action(kind="Bash"))
     tracker.feed(_boundary(at=T0 + 3600))
     first = _settle(tracker, T0 + 3600)
-    assert "Bash 1 次" in first[0].detail
-    # 第二轮没有新动作 → 一条都不该有（0 步的回合不播）
+    assert first[0].detail == "跑了 1 小时 0 分"
     tracker.feed(_boundary(at=T0 + 7200))
     assert _settle(tracker, T0 + 7200) == []
 
 
-def test_an_empty_kind_is_not_tallied() -> None:
-    """空 kind 表示"说不清是什么工具"，记了只会多一个没有名字的项。"""
+def test_an_empty_kind_does_not_change_the_completion_detail() -> None:
     tracker = _tracker(extra_notify_roles=frozenset({"boundary"}))
     tracker.feed(_action(kind=""))
     tracker.feed(_boundary(at=T0 + 3600))
     out = _settle(tracker, T0 + 3600)
+    assert out[0].detail == "跑了 1 小时 0 分"
     assert "次" not in out[0].detail
-    assert "共 1 步" in out[0].detail
 
 
-def test_the_tally_never_carries_command_text() -> None:
-    """**隐私红线的结构性保证**：detail 里只有类别名，没有任何路径/命令。
-
-    ``Signal`` 没有内容字段（test_progress.py 钉着），所以这里断言的是
-    "我们没把类别以外的任何东西拼进给人看的句子"。
-    """
+def test_the_completion_detail_never_carries_command_text() -> None:
     tracker = _tracker(extra_notify_roles=frozenset({"boundary"}))
     tracker.feed(_action(kind="Bash"))
     tracker.feed(_boundary(at=T0 + 3600))
@@ -969,18 +970,19 @@ def test_the_spoken_line_has_no_path_and_no_uuid() -> None:
     """**这次的真 bug**：念的那句不许带路径，也不许带会话 id。"""
     from plugin.plugins.agent_deskmate.tracker import _spoken_line
 
-    line = _spoken_line("claude-code", 12, [("Bash", 7), ("Edit", 4)])
+    line = _spoken_line("claude-code")
     assert "\\" not in line and "/" not in line
     assert ":" not in line                     # 盘符 / UUID 分隔符都带冒号
     assert "workspace" not in line.lower()
-    assert line == "claude-code 这一轮跑完了，共 12 步，主要是 Bash。"
+    assert "Bash" not in line and "12" not in line
+    assert line == "claude-code 停下来了，等你看看。"
 
 
 def test_the_spoken_line_stays_short_without_a_tally() -> None:
     """一个类别都没记到时也要能念——不能变成一句空话。"""
     from plugin.plugins.agent_deskmate.tracker import _spoken_line
 
-    assert _spoken_line("claude-code", 3, []) == "claude-code 这一轮跑完了，共 3 步。"
+    assert _spoken_line("claude-code") == "claude-code 停下来了，等你看看。"
 
 
 def test_the_boundary_notice_carries_a_spoken_line() -> None:
@@ -991,19 +993,21 @@ def test_the_boundary_notice_carries_a_spoken_line() -> None:
     out = _settle(tracker, T0 + 3600)
     assert out[0].spoken
     assert "\\" not in out[0].spoken
-    assert "Bash" in out[0].spoken
+    assert "Bash" not in out[0].spoken
+    assert out[0].spoken == "some-agent 停下来了，等你看看。"
 
 
-def test_the_detail_still_has_everything_the_voice_left_out() -> None:
-    """语音省掉的，留底一条不少——路径、会话 id、分类计数都在 detail 里。"""
+def test_the_completion_detail_has_only_the_elapsed_time() -> None:
+    """文字留底不补回语音省掉的工具、轮次、路径或会话信息。"""
     tracker = _tracker(extra_notify_roles=frozenset({"boundary"}))
     tracker.feed(_action(kind="Bash"))
     tracker.feed(_boundary(at=T0 + 3600))
     out = _settle(tracker, T0 + 3600)
-    assert "Bash 1 次" in out[0].detail
-    assert "会话 " in out[0].detail
-    assert WD in out[0].headline                 # 目录仍在 headline（给人看）
-    assert WD not in out[0].spoken               # 但不在语音里
+    assert out[0].detail == "跑了 1 小时 0 分"
+    assert WD not in out[0].headline
+    assert "s1" not in out[0].headline + out[0].detail
+
+
 
 
 # ── 2026-11-27：「跑完了」改由安静触发，不再由每一轮结束触发 ──────────
@@ -1086,7 +1090,8 @@ def test_a_new_round_after_settling_reports_again() -> None:
     assert tracker.tick(T0 + 1029) == []
     out = tracker.tick(T0 + 1030)
     assert [n.role for n in out] == ["boundary"]
-    assert "第 2 轮" in out[0].detail
+    assert out[0].detail == "跑了 3 分 20 秒"
+    assert "第 2 轮" not in out[0].detail
     # 发过就没了：下一 tick 不该重复（指纹 + last_round 已清双重保证）
     assert tracker.tick(T0 + 1700) == []
 
@@ -1121,23 +1126,22 @@ def test_a_gateway_only_boundary_makes_no_round() -> None:
     assert st.last_round is None
 
 
-def test_the_reported_step_count_is_this_round_not_cumulative() -> None:
-    """「共 N 步」必须是本轮的。累计那个数只会越报越大，像在说干了很多。"""
+def test_the_reported_elapsed_time_is_this_round_not_cumulative() -> None:
+    """耗时只取本轮开始到结束，不累计会话历史。"""
     tracker = _tracker(extra_notify_roles=frozenset({"boundary"}))
     tracker.feed(_action(at=T0, action_id="a1"))
     tracker.feed(_action(at=T0 + 1, action_id="a2"))
     tracker.feed(_boundary(at=T0 + 2))
     out = tracker.tick(T0 + 700)
     assert len(out) == 1
-    assert "共 2 步" in out[0].detail
+    assert out[0].detail == "跑了 不到 1 分钟"
 
-    # 第二轮只做一步，报出来必须还是 1 步，不是累计的 3 步
     tracker.feed(_action(at=T0 + 800, action_id="a3"))
     tracker.feed(_boundary(at=T0 + 801))
     out = tracker.tick(T0 + 1500)
     assert len(out) == 1
-    assert "共 1 步" in out[0].detail, "报了累计步数"
-    assert "第 2 轮" in out[0].detail
+    assert out[0].detail == "跑了 不到 1 分钟"
+    assert "共" not in out[0].detail and "第" not in out[0].detail
 
 
 def test_an_unknown_kind_still_counts_as_activity() -> None:
@@ -1151,8 +1155,7 @@ def test_an_unknown_kind_still_counts_as_activity() -> None:
     tracker.feed(_sig(Role.BOUNDARY, at=T0 + 10))
     out = tracker.tick(T0 + 700)
     assert len(out) == 1, "说不清是什么工具的活动被当成空轮丢掉了"
-    assert "共 1 步" in out[0].detail
-    # 但汇总里不该出现没有名字的项
+    assert out[0].detail == "跑了 不到 1 分钟"
     assert "次" not in out[0].detail
 
 
@@ -1186,7 +1189,7 @@ def _loop(tracker: ProgressTracker, *, subagent: str = "",
 
 def test_the_loop_notice_names_the_subagent_that_is_looping() -> None:
     """连失三次的那条「在兜圈子」要说出是哪个子代理。"""
-    tracker = ProgressTracker()
+    tracker = ProgressTracker(TrackerConfig(failure_profile="heavy"))
     notices = _loop(tracker, subagent="a01877df2c4e9b31")
     retry = [n for n in notices if n.fingerprint.startswith("retry|")]
     assert retry, "没有升级出「在兜圈子」，这条用例没意义"
@@ -1195,7 +1198,7 @@ def test_the_loop_notice_names_the_subagent_that_is_looping() -> None:
 
 def test_no_subagent_means_no_clause() -> None:
     """父会话自己在兜圈子时，不该硬安一个子代理名字。"""
-    tracker = ProgressTracker()
+    tracker = ProgressTracker(TrackerConfig(failure_profile="heavy"))
     notices = _loop(tracker, subagent="")
     retry = [n for n in notices if n.fingerprint.startswith("retry|")]
     assert retry
@@ -1224,7 +1227,7 @@ def test_it_does_not_blame_a_subagent_that_barely_failed() -> None:
 
 def test_it_names_the_worst_of_several_subagents() -> None:
     """并派好几个子代理时，指名连续失败最多的那个，不是第一个。"""
-    tracker = ProgressTracker()
+    tracker = ProgressTracker(TrackerConfig(failure_profile="heavy"))
     for step, who in enumerate(["aa11bb22", "cc33dd44", "aa11bb22", "cc33dd44",
                                 "aa11bb22"]):
         at = T0 + step
@@ -1335,3 +1338,27 @@ def test_a_main_transcript_line_has_no_subagent_id() -> None:
     events = parse_transcript_line(line)
     assert events
     assert all(e.subagent_id == "" for e in events)
+
+
+def test_failure_profiles_control_immediate_red_and_retry_thresholds() -> None:
+    for profile, expected_light in (("light", "running"),
+                                    ("medium", "running"),
+                                    ("heavy", "error")):
+        tracker = ProgressTracker(TrackerConfig(failure_profile=profile))
+        tracker.feed(_action(at=T0, action_id="tu_1", kind="Bash"))
+        tracker.feed(_fail(at=T0 + 1, action_id="tu_1", kind="Bash"))
+        state = tracker.state_of("some-agent", "s1")
+        assert state is not None
+        assert state.light.value == expected_light
+
+
+def test_medium_profile_waits_for_five_failures_before_loop_notice() -> None:
+    tracker = ProgressTracker(TrackerConfig(failure_profile="medium"))
+    notices = []
+    for step in range(5):
+        at = T0 + step
+        tracker.feed(_action(at=at, action_id=f"tu_{step}", kind="Bash"))
+        notices.extend(tracker.feed(_fail(at=at, action_id=f"tu_{step}",
+                                          kind="Bash")))
+    assert len(notices) == 1
+    assert notices[0].fingerprint.startswith("retry|")

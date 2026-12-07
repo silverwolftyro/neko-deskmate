@@ -97,6 +97,9 @@ class WatcherHost:
     _ensure_watchers = AgentDeskmatePlugin._ensure_watchers
     _poll_source = AgentDeskmatePlugin._poll_source
     _poll_once = AgentDeskmatePlugin._poll_once
+
+    def _restore_pending_completions(self, config):
+        return None
     _drain_session_ends = AgentDeskmatePlugin._drain_session_ends
     _sync_tracker_config = AgentDeskmatePlugin._sync_tracker_config
     _sync_merge_window = AgentDeskmatePlugin._sync_merge_window

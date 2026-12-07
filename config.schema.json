@@ -269,6 +269,21 @@
               "minimum": 0,
               "maximum": 600
             },
+            "failure_profile": {
+              "type": "string",
+              "title": "Failure alert profile",
+              "description": "Light only confirms unrecovered failures; medium adds 5/10 retry notices; heavy flashes red immediately and adds 3/5 retry notices.",
+              "x-title-i18n": {
+                "en": "Failure alert profile",
+                "zh-CN": "失败提醒档位"
+              },
+              "x-description-i18n": {
+                "en": "Light only confirms unrecovered failures; medium adds 5/10 retry notices; heavy flashes red immediately and adds 3/5 retry notices.",
+                "zh-CN": "轻度只确认未恢复失败；中度增加 5/10 次重试提醒；重度立即标红并增加 3/5 次重试提醒。"
+              },
+              "default": "light",
+              "enum": ["light", "medium", "heavy"]
+            },
             "boundary_notify": {
               "type": "boolean",
               "title": "Announce when a round finishes",

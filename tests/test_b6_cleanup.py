@@ -20,8 +20,9 @@ import re
 import tomllib
 from pathlib import Path
 
-import plugin.plugins.agent_deskmate as module
 import pytest
+
+import plugin.plugins.agent_deskmate as module
 from plugin.plugins.agent_deskmate import AgentDeskmatePlugin
 from plugin.plugins.agent_deskmate.approval import (
     DEFAULT_MAX_SEVERITY,
@@ -279,9 +280,10 @@ def test_the_readme_names_the_three_user_facing_tiers() -> None:
 
 def test_the_readme_marks_unbuilt_things_as_planned() -> None:
     text = (PLUGIN_DIR / "README.md").read_text(encoding="utf-8")
-    # turn_end 只解析不播报
-    assert "turn_end" in text
-    assert "只解析" in text
+    # 完成播报已经上线，README 必须描述状态优先，而不是模型总结或旧的“只解析”。
+    assert "停下来了，等你继续" in text
+    assert "自然语言结论" not in text
+    assert "turn_end 目前只解析" not in text
     # 停滞未实现
     assert "停滞未实现" in text or "停滞播报未实现" in text
     # L2 后端未接

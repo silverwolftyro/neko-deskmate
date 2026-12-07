@@ -796,11 +796,11 @@ def broadcast_notice(push: Callable[..., dict], notice: Notice, *, source: str,
 
     **刻意不与 Broadcaster 合体**：规则层播 RuleHit（要脱敏、要合并、要按
     严重度定优先级），状态机播 Notice（tracker 已经按 fingerprint 去过重、
-    已经定好两行、优先级按灯定）。硬塞进一个类，两边都会改不动。
+    已经定好行数与优先级、按灯定）。硬塞进一个类，两边都会改不动。
 
     ``log_commands=True`` 不是"这是命令"，而是"这条要整条落盘"：通知不是命令，
-    走默认的 40 字截断会得到 ``命令 47 字：…`` 这种前言不搭后语的日志，
-    而 Notice 全文也就两行、每行有 120 字上限。脱敏仍然照跑。
+    走默认的 40 字截断会得到 ``命令 47 字：…`` 这种前言不搭后语的日志。
+    脱敏仍然照跑。
 
     **正文不脱敏**（既定策略：聊天窗给人看原文，for_log 管落盘那份）。
     但 ``Notice.detail`` 将来会装 ``WAITING`` 的自由文本理由——等
@@ -828,9 +828,7 @@ def broadcast_notice(push: Callable[..., dict], notice: Notice, *, source: str,
         ai_behavior=ai_behavior,
     )
     if outcome == "sent":
-        # 通知的第一行就是 headline（谁、怎么了），detail 是第二行。
-        # 两行都落——detail 里有"第几轮、共几步、用了什么"，
-        # 那正是判断"跑完提醒有没有真的带信息"的依据。
+        # 通知的第一行是 headline（谁、怎么了）；detail 有内容时再落第二行。
         # ``ai_behavior`` 也落：``respond`` 才是"她开口了"，
         # ``blind`` 只上文字。没有这一项就分不清"说了"和"写了"。
         logger.info("已播通知 [{}/{}] {}（{}）", key, ai_behavior,

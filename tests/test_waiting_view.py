@@ -29,6 +29,7 @@ from plugin.plugins.agent_deskmate.waiting_view import (
     IDLE_AFTER_SECONDS,
     MAX_SESSIONS,
     TITLE,
+    WAITING_CSS,
     WaitingState,
     _elapsed,
     _session_html,
@@ -49,7 +50,7 @@ def _session(agent="claude-code", session="s1", light="running",
         last_event_at=NOW - age,
         round_kinds=dict(kinds or {"Bash": 3}),
         workspace=workspace,
-        # 2026-11-29 方向二：这两个字段驱动「正在执行 X」与「已完成」。
+        # 这两个字段驱动人话活动与完成状态。
         # 默认给 rounds=1（真跑完过一轮），不然新测试会掉进"从没跑过"那一支。
         open_actions=dict(open_actions or {}),
         rounds=rounds,
@@ -249,7 +250,7 @@ def test_everything_dynamic_is_escaped() -> None:
 
 @pytest.mark.parametrize("light,expected", [
     ("running", "运行中"), ("waiting", "等你回话"), ("error", "出事了"),
-    # 2026-11-29：``idle`` 不再是四态之一的效果。**跑完过又安静 → 「已完成」**，
+    # 跑完过又安静 → 「已停下来」，
     # 只有从没跑过东西的会话才配「闲着」。所以这里显式传 rounds=0 才落到 idle；
     # rounds>0 的那条由 ``test_a_finished_round_is_labelled_done_not_idle`` 钉。
     ("idle", "闲着"),
@@ -260,6 +261,16 @@ def test_status_wording_comes_from_the_light(light, expected) -> None:
     assert expected in build_waiting_html(_state(cards))
 
 
+def test_scrollbar_and_badge_layout_cannot_feed_back_into_each_other() -> None:
+    """滚动条必须固定占位，徽标不许被挤换行，避免布局死循环。"""
+    assert "scrollbar-gutter: stable" in WAITING_CSS
+    assert "overflow-y: auto" in WAITING_CSS
+    badge_rule = re.search(r"\.badge\s*\{([^}]*)\}", WAITING_CSS)
+    assert badge_rule is not None
+    assert "white-space: nowrap" in badge_rule.group(1)
+    assert "flex-shrink: 0" in badge_rule.group(1)
+
+
 def test_elapsed_wording() -> None:
     assert _elapsed(0) == "不到 1 分钟"
     assert _elapsed(59) == "不到 1 分钟"
@@ -268,12 +279,12 @@ def test_elapsed_wording() -> None:
     assert _elapsed(3780) == "1 小时 3 分钟"
 
 
-def test_summary_reports_categories_only() -> None:
-    """只报类别（bash 7 次），不报内容——和 boundary 通知同一套话。
-    ``Signal`` 没有能装内容的字段，那是隐私红线的结构性保证。"""
+def test_running_summary_ignores_tool_names_and_counts() -> None:
     cards = _cards(sessions=[_session(kinds={"Bash": 7, "Edit": 4})])
-    assert "Bash 7 次" in cards[0].summary
-    assert "Edit 4 次" in cards[0].summary
+    assert cards[0].summary == ""
+    html = build_waiting_html(_state(cards))
+    assert "Bash" not in html
+    assert "7 次" not in html
 
 
 def test_count_and_oldest_age_span_all_cards() -> None:
@@ -590,21 +601,22 @@ def test_the_rendered_age_actually_moves() -> None:
 
 
 def test_a_running_session_shows_what_it_is_doing() -> None:
-    """「正在执行 Bash」——这是"谁在跑什么"里"什么"的那一半。"""
+    """只显示人话活动，同类并行调用合并且不报次数。"""
     state = _session(open_actions={"a1": ("Bash", NOW - 5),
                                    "a2": ("Bash", NOW - 4)})
     card = _cards(sessions=[state])[0]
-    assert card.doing == "正在执行 Bash ×2"
-    assert "正在执行 Bash ×2" in build_waiting_html(_state([card]))
+    assert card.doing == "正在执行命令"
+    assert "正在执行命令" in build_waiting_html(_state([card]))
+    assert "Bash" not in card.doing and "×2" not in card.doing
 
 
-def test_parallel_tools_are_listed_not_swallowed() -> None:
-    """Claude Code 会并行发多个工具调用（实测常见），不能只显示最后一个。"""
+def test_parallel_tools_are_listed_as_human_activities() -> None:
+    """Claude Code 会并行发多个工具调用，不能只显示最后一个。"""
     state = _session(open_actions={"a1": ("Bash", NOW - 5),
                                    "a2": ("Edit", NOW - 4),
                                    "a3": ("Read", NOW - 3)})
     card = _cards(sessions=[state])[0]
-    assert card.doing == "正在执行 Bash、Edit、Read"
+    assert card.doing == "正在修改文件、执行命令、查阅文件"
 
 
 def test_no_open_actions_means_no_doing_line() -> None:
@@ -614,14 +626,22 @@ def test_no_open_actions_means_no_doing_line() -> None:
     assert "正在执行" not in build_waiting_html(_state([card]))
 
 
-def test_the_card_shows_the_workspace_not_just_a_hash() -> None:
-    """目录是"这是哪个项目"的唯一答案；只有哈希时用户什么都看不出来。"""
-    # 有待审批才会展开；折叠行不展示目录，避免一张卡占半屏。
-    card = _cards(approvals=[_approval("r1")],
-                  sessions=[_session(workspace=r"D:\work\neko")])[0]
+def test_an_ordinary_card_shows_project_short_name_and_agent() -> None:
+    html = build_waiting_html(_state(_cards(
+        sessions=[_session(workspace=r"D:\work\neko", session="sess-1")])))
+    assert "neko · claude-code" in html
+    assert "sess-1" not in html
+    assert r"D:\work\neko" not in html
+
+
+def test_an_expanded_card_keeps_full_path_and_diagnostic_session() -> None:
+    card = _cards(approvals=[_approval("r1", session="sess-1")],
+                  sessions=[_session(workspace=r"D:\work\neko",
+                                     session="sess-1")])[0]
     html = build_waiting_html(_state([card]))
     assert r"在目录 D:\work\neko" in html
-    assert "claude-code · s1" in html          # agent 名与短 id 仍在
+    assert "neko · claude-code" in html
+    assert "会话 sess-1" in html
 
 
 def test_the_card_carries_the_resume_command() -> None:
@@ -650,14 +670,14 @@ def test_resume_is_only_offered_for_claude() -> None:
 
 
 def test_a_finished_round_is_labelled_done_not_idle() -> None:
-    """真跑完过 → 「已完成」；从没跑过 → 「闲着」。两者对用户是不同的事。
+    """真跑完过 → 「已停下来」；从没跑过 → 「闲着」。
 
     2026-11-27 真机：用户还在跑，Yui 说「已经跑完闲着啦」——因为每一轮
     结束灯都置 IDLE。用户原话「不可能跑完一条你就死了，需要整体跑完才算结束」。
     """
     done = _cards(sessions=[_session(light="idle", rounds=3)])[0]
     assert done.status == "done"
-    assert "已完成" in build_waiting_html(_state([done]))
+    assert "已停下来" in build_waiting_html(_state([done]))
 
     never = _cards(sessions=[_session(light="idle", rounds=0)])[0]
     assert never.status == "idle"
@@ -665,7 +685,7 @@ def test_a_finished_round_is_labelled_done_not_idle() -> None:
 
 
 def test_a_done_card_survives_the_grace_window() -> None:
-    """grace 期内的「已完成」必须留着——那 300 秒就是"完成后还看得见一会儿"。
+    """grace 期内的「已停下来」必须留着——那 300 秒就是"完成后还看得见一会儿"。
 
     不需要另造一套计时器：``IDLE_AFTER_SECONDS`` 本来就是干这个的。
     """
@@ -681,7 +701,7 @@ def test_a_done_card_survives_the_grace_window() -> None:
 def test_the_new_fields_participate_in_the_signature() -> None:
     """doing / resume / workspace 变了必须重画。
 
-    不进签名的话，「正在执行 Bash」出现又消失，屏幕上还是老样子——
+    不进签名的话，「正在执行命令」出现又消失，屏幕上还是老样子——
     和 0.6.31 修的「等了 N 分钟」冻结是同一类病。
     """
     quiet = _cards(sessions=[_session(open_actions={})])[0]

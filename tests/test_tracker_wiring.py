@@ -20,6 +20,7 @@ import queue
 import time
 from collections import deque
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -169,6 +170,9 @@ class _Host:
     _ensure_watchers = AgentDeskmatePlugin._ensure_watchers
     _poll_source = AgentDeskmatePlugin._poll_source
     _poll_once = AgentDeskmatePlugin._poll_once
+
+    def _restore_pending_completions(self, config):
+        return None
     _drain_session_ends = AgentDeskmatePlugin._drain_session_ends
     _sync_tracker_config = AgentDeskmatePlugin._sync_tracker_config
     _sync_merge_window = AgentDeskmatePlugin._sync_merge_window
@@ -488,7 +492,7 @@ def test_a_round_that_ends_clears_the_orphans() -> None:
 
 
 def test_a_round_that_ends_announces_itself() -> None:
-    """2026-11-26 起，「这一轮跑完了」默认开口，并带上这一轮用了什么。
+    """一轮结束默认播报状态，文字只带项目、agent 与耗时。
 
     契约默认是关（progress.NOTIFY_DEFAULTS），产品默认由
     ``boundary_notify`` 传 ``extra_notify_roles`` 进来。
@@ -499,9 +503,10 @@ def test_a_round_that_ends_announces_itself() -> None:
     host.poll()
     assert len(host.pushed) == 1
     text = host.pushed[0]["parts"][0]["text"]
-    assert "这一轮跑完了" in text
-    assert "共 1 步" in text
-    assert "Bash 1 次" in text
+    lines = text.splitlines()
+    assert lines[0] == "claude-code 停下来了，等你继续"
+    assert lines[1].startswith("跑了 ")
+    assert "Bash" not in text and "共" not in text and "会话 " not in text
 
 
 def _boundary(at: float, session: str = "sess-1"):
@@ -908,7 +913,7 @@ def test_three_sessions_in_one_directory_send_one_notice() -> None:
     assert len(host.pushed) == 1
     text = host.pushed[0]["parts"][0]["text"]
     assert "同目录另有 2 个会话" in text
-    assert text.startswith(r"D:\proj")
+    assert text.startswith("proj ")
 
 
 def test_two_directories_stay_two_notices() -> None:
@@ -995,7 +1000,7 @@ def test_two_sessions_failing_in_different_polls_send_one_notice(monkeypatch) ->
     host._poll_once(host.config())
     assert len(host.pushed) == 1, "跨批次没有合并——这正是真机测试 8 的根因"
     text = host.pushed[0]["parts"][0]["text"]
-    assert text.startswith(r"D:\proj")
+    assert text.startswith("proj ")
     assert "（同目录另有 1 个会话）" in text
 
 
@@ -1094,8 +1099,7 @@ def test_has_model_key_reads_model_then_approval() -> None:
 def test_a_finished_round_speaks_when_a_key_is_set() -> None:
     """填了 key → 走 ``speak()``：respond 指示 + 一条 blind 留底。
 
-    这就是用户要的"有 key 可以提供大概的简单结论"——内容由主模型生成，
-    插件只给事实（谁、哪轮、几步、用了什么类别）。
+    有 key 时仍只播报确定状态，不调用模型生成完成总结。
 
     **两条不是重复**：``speak()`` 的形状是 respond 指示配 ``visibility=[]``
     （指令不上屏，用户只听到她说话），另发一条 blind 把精确文字留下。
@@ -1112,11 +1116,11 @@ def test_a_finished_round_speaks_when_a_key_is_set() -> None:
     assert spoken[0]["visibility"] == []          # 指令不上屏
     assert len(kept) == 1                          # 精确文字留底
     text = kept[0]["parts"][0]["text"]
-    assert "这一轮跑完了" in text
-    # headline 指名 agent + 目录，detail 带会话短 id（0.6.13 真机反馈：
-    # 主语是一整个文件路径，用户根本看不出"这是我的会话跑完了"）
-    assert text.startswith("claude-code · ")
-    assert "会话 " in text
+    lines = text.splitlines()
+    assert lines[0] == "claude-code 停下来了，等你继续"
+    assert lines[1].startswith("跑了 ")
+    assert "自然语言" not in text and "Bash" not in text
+    assert "会话 " not in text
 
 
 def test_a_finished_round_is_text_only_without_a_key() -> None:
@@ -1151,7 +1155,9 @@ def test_the_master_speak_switch_actually_stops_her() -> None:
     # 文字照旧留底（她只是不开口），一条 blind
     assert len(host.pushed) == 1
     assert host.pushed[0]["ai_behavior"] == "blind"
-    assert "这一轮跑完了" in host.pushed[0]["parts"][0]["text"]
+    text = host.pushed[0]["parts"][0]["text"]
+    assert text.startswith("claude-code 停下来了，等你继续")
+    assert "这一阶段" not in text and "这一轮跑完了" not in text
 
 
 def test_a_duplicate_turn_end_produces_nothing() -> None:
@@ -1315,18 +1321,36 @@ class _Done:
         return True
 
 
-def test_the_spoken_line_and_the_record_are_different_texts() -> None:
-    r"""**0.6.16 的真 bug**：念的与留底的必须是两句不同的话。
+def test_finished_round_never_uses_a_model_summary() -> None:
+    at = _now() - 1400
+    host = _Host([_action_step(at, action_id="tu_1", kind="Bash",
+                               working_directory=r"D:\work\proj"),
+                  _boundary(at + 700)], model={"api_key": "k"})
+    host._advisor = SimpleNamespace()  # noqa: SLF001
+    host._advice_pool = SimpleNamespace(  # noqa: SLF001
+        submit=lambda *_args, **_kwargs: pytest.fail("完成播报不得提交模型任务"))
 
-    0.6.15 及之前，``_speak_notice`` 把 ``notice.lines()`` 同时当台词和留底，
-    于是 Yui 把「claude-code · D:\demo\…gent_deskmate 这一轮跑完了
-    第 1 轮，共 2 步（Bash 2 次） · 会话 xxxxxxxx」整条念了出来。
-    用户原话：「他把这句话读出来了，他真就读出来了」
-    「特别是直接读路径，那个更不应该」。
+    host.poll()
+
+    spoken = [p for p in host.pushed if p["ai_behavior"] == "respond"]
+    kept = [p for p in host.pushed if p["ai_behavior"] == "blind"]
+    assert len(spoken) == 1 and len(kept) == 1
+    assert "claude-code 停下来了，等你看看。" in spoken[0]["parts"][0]["text"]
+    text = kept[0]["parts"][0]["text"]
+    assert text.startswith("proj · claude-code 停下来了，等你继续\n跑了 ")
+    for banned in ("Bash", "共", "次", "轮", "会话 ", "自然语言", r"D:\work"):
+        assert banned not in text
+
+
+def test_the_spoken_line_and_the_record_are_different_texts() -> None:
+    r"""念的与留底的必须是两句不同的话。
+
+    语音只带 agent 与状态；文字另带项目短名和客观耗时，但不带路径、
+    工具名、次数、轮次或会话 ID。
     """
     at = _now() - 1400
     host = _Host([_action_step(at, action_id="tu_1", kind="Bash",
-                               working_directory=r"D:proj"),
+                               working_directory=r"D:\work\proj"),
                   _boundary(at + 700)], model={"api_key": "k"})
     host.poll()
     directive = [p for p in host.pushed if p["ai_behavior"] == "respond"][0]
@@ -1335,14 +1359,16 @@ def test_the_spoken_line_and_the_record_are_different_texts() -> None:
     said = directive["parts"][0]["text"]
     kept = record["parts"][0]["text"]
 
-    # 念的那句：短、能念、**没有路径**
-    assert "\\" not in said
-    assert r"D:proj" not in said
-    assert "这一轮跑完了" in said
-    assert len(said) < 120
-    # 留底那条：完整精确记录，一样不少
-    assert r"D:proj" in kept
-    assert "Bash 1 次" in kept
-    assert "会话 " in kept
-    # 两句确实不同
+    assert "claude-code 停下来了，等你看看。" in said
+    assert "\\" not in said and r"D:\work" not in said
+    assert "Bash" not in said and len(said) < 120
+    assert kept.startswith("proj · claude-code 停下来了，等你继续\n跑了 ")
+    for banned in (r"D:\work", "Bash", "共", "次", "会话 "):
+        assert banned not in kept
     assert said != kept
+
+
+def test_failure_profile_is_read_and_bad_values_fall_back_to_light() -> None:
+    assert _tracker_config({"failure_profile": "medium"}).failure_profile == "medium"
+    assert _tracker_config({"failure_profile": "heavy"}).failure_profile == "heavy"
+    assert _tracker_config({"failure_profile": "loud"}).failure_profile == "light"

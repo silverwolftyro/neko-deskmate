@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Container, Iterable
+from typing import Any, Container, Iterable
 
 from .progress import (
     Light,
@@ -48,7 +48,7 @@ class TrackerConfig:
     # 判据**必须**是"有 action 无配对 outcome"，不能是"多久没新事件"——
     # 实测有无新记录的空档达 12 h / 36 h，那些是会话根本没动。
     unclosed_action_seconds: float = 300.0
-    # 两次 boundary 间隔超过它才值得说「这一轮跑完了」（防滴答感）。
+    # 两次 boundary 间隔超过它才值得播报完成状态（防滴答感）。
     boundary_round_seconds: float = 600.0
     # 显式 end_turn 后，安静多久确认一次完成。独立于旧 boundary 门槛，
     # 避免用户已有配置里的 600 秒继续推迟完成播报。
@@ -74,8 +74,22 @@ class TrackerConfig:
     # 代价是"它卡住了"这件事晚 2 分钟才知道——对"出错发现晚"来说，
     # 2 分钟是噪音；对"别拿假警报训练我无视你"来说，这是生死线。
     failure_confirm_seconds: float = 120.0
-    # 同一类别连续失败到第几次时升级成「它在兜圈子」。到过就再也不升。
-    retry_escalate_at: tuple[int, ...] = (3, 5)
+    # 失败提醒档位：light 默认只确认未恢复失败；medium 增加 5/10 次
+    # 重试提醒；heavy 立即标红并在 3/5 次提醒。Agent 碰壁后换思路是
+    # 正常推进，轻度/中度都不会因单次失败立刻标红。
+    failure_profile: str = "light"
+    @property
+    def retry_escalate_at(self) -> tuple[int, ...]:
+        return {
+            "light": (),
+            "medium": (5, 10),
+            "heavy": (3, 5),
+        }[self.failure_profile]
+
+    def __post_init__(self) -> None:
+        if self.failure_profile not in {"light", "medium", "heavy"}:
+            raise ValueError(f"unknown failure_profile: {self.failure_profile!r}")
+
     # **会话清理门槛**：超过这么久没有动静的会话从 ``_sessions`` 里删掉，
     # 连它自己的 ``fingerprints`` 一起。
     #
@@ -100,9 +114,9 @@ DEFAULT_CONFIG = TrackerConfig()
 class Notice:
     """一条要播出去的通知。与 `Signal` 一样不含内容字段。
 
-    `who` 指名用（workspace 优先，退回 agent 名）；
-    `headline` 第一行必须是结论；`detail` 第二行说它到底在干什么——
-    **类别级，不含命令行**。想带命令原文的调用方（审批中继那条路）
+    `who` 指名用（workspace 项目短名，退回 agent 名）；
+    `headline` 第一行必须是结论；`detail` 是可选第二行——
+    **只含安全信息，不含命令行**。想带命令原文的调用方（审批中继那条路）
     自己拼，那条路有它自己的披露规则。
     """
 
@@ -136,8 +150,10 @@ class Notice:
     voice_allowed: bool = True
 
     def lines(self) -> tuple[str, ...]:
-        """固定三行，不加第四行（B12 P0-2 定稿）。"""
-        return (self.headline, self.detail)
+        """普通视图只返回有信息的行；空 detail 不占第二行。"""
+        if self.detail:
+            return (self.headline, self.detail)
+        return (self.headline,)
 
 
 # ── 每会话状态 ──────────────────────────────────────────────────────────
@@ -239,6 +255,8 @@ class SessionState:
     retry_reported: set[tuple[tuple[str, str], int]] = field(default_factory=set)
     # 显式回合结束后的完成确认与交互等待状态。
     completion_due_at: float | None = None
+    # 本轮第一个 action 的时刻；只用于完成通知显示客观耗时。
+    round_started_at: float | None = None
     waiting_kind: str = ""
     waiting_action_id: str | None = None
 
@@ -311,6 +329,104 @@ class ProgressTracker:
         for state in self._sessions.values():
             result[state.light.value] = result.get(state.light.value, 0) + 1
         return result
+
+    def pending_completions(self) -> list[dict[str, Any]]:
+        """导出正在等待 30 秒确认的完成状态，供重载前暂存。
+
+        只含恢复所需的时间、项目目录与计数，不含命令或会话内容，也不送模型。
+        旧 boundary 的 600 秒静默语义不在这里——它没有明确的
+        ``completion_due_at``。
+        """
+        items: list[dict[str, Any]] = []
+        for state in self._sessions.values():
+            if (state.last_round is None or state.completion_due_at is None
+                    or state.light is not Light.WAITING
+                    or state.waiting_kind != "input"):
+                continue
+            rounds, actions, ranked, ended_at = state.last_round
+            items.append({
+                "agent": state.agent,
+                "session": state.session,
+                "workspace": state.workspace,
+                "rounds": rounds,
+                "actions": actions,
+                "ranked": list(ranked),
+                "started_at": state.round_started_at,
+                "ended_at": ended_at,
+                "due_at": state.completion_due_at,
+            })
+        return items
+
+    def restore_completion(self, record: dict[str, Any]) -> bool:
+        """恢复一条重载前的完成确认；数据不合法或会话已继续前进就拒绝。"""
+        try:
+            agent = str(record.get("agent") or "")
+            session = str(record.get("session") or "")
+            workspace = record.get("workspace")
+            workspace = None if workspace in (None, "") else str(workspace)
+            ended_at = float(record["ended_at"])
+            due_at = float(record["due_at"])
+            raw_started_at = record.get("started_at")
+            started_at = (None if raw_started_at in (None, "")
+                          else float(raw_started_at))
+            rounds = int(record["rounds"])
+            actions = int(record["actions"])
+            raw_ranked = record["ranked"]
+        except (KeyError, TypeError, ValueError):
+            return False
+        if not isinstance(raw_ranked, list):
+            return False
+        # 复用 Signal 的字段校验：agent/session/workspace/时间/类别都不许
+        # 控制字符或超长。恢复文件是本插件写的，但仍按不可信输入处理。
+        try:
+            Signal(role=Role.BOUNDARY, agent=agent, session=session,
+                   workspace=workspace, at=ended_at)
+            Signal(role=Role.BOUNDARY, agent=agent, session=session,
+                   workspace=workspace, at=due_at)
+        except ValueError:
+            return False
+        if rounds <= 0 or actions <= 0 or due_at < ended_at:
+            return False
+        if started_at is not None and (started_at < 0 or started_at > ended_at):
+            return False
+        ranked: list[tuple[str, int]] = []
+        for item in raw_ranked:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                return False
+            kind, count = item
+            if not isinstance(kind, str) or not isinstance(count, int)                     or isinstance(count, bool) or count <= 0:
+                return False
+            try:
+                Signal(role=Role.BOUNDARY, agent=agent, session=session,
+                       workspace=workspace, at=ended_at, kind=kind)
+            except ValueError:
+                return False
+            ranked.append((kind, count))
+        key = (agent, session)
+        state = self._sessions.get(key)
+        if state is not None:
+            if state.light is Light.STOPPED or state.last_event_at > ended_at:
+                return False
+            if state.last_round is not None and state.completion_due_at is not None:
+                return False
+        else:
+            state = SessionState(agent=agent, session=session)
+            self._sessions[key] = state
+        if workspace and not state.workspace:
+            state.workspace = workspace
+        state.last_event_at = max(state.last_event_at, ended_at)
+        state.last_activity_at = max(state.last_activity_at, ended_at)
+        state.rounds = max(state.rounds, rounds)
+        state.actions = max(state.actions, actions)
+        state.last_round = (rounds, actions, tuple(ranked), ended_at)
+        state.round_started_at = started_at
+        state.completion_due_at = due_at
+        state.light = Light.WAITING
+        state.waiting_kind = "input"
+        state.waiting_action_id = None
+        state.waiting_episode = None
+        state.waiting_escalated = False
+        return True
 
     # ── 主入口 ───────────────────────────────────────────────────────────
 
@@ -543,7 +659,7 @@ class ProgressTracker:
         if state.waiting_kind in {"plan_review", "question", "approval"}:
             return []
 
-        rounds, actions, ranked, _ended_at = state.last_round
+        rounds, _actions, _ranked, ended_at = state.last_round
         if state.completion_due_at is not None:
             if state.light is not Light.WAITING or state.waiting_kind != "input":
                 return []
@@ -555,27 +671,26 @@ class ProgressTracker:
         if now < due:
             return []
 
+        started_at = state.round_started_at
+        duration = (max(0.0, ended_at - started_at)
+                    if started_at is not None else None)
         state.last_round = None
         state.completion_due_at = None
+        state.round_started_at = None
         state.waiting_kind = ""
         state.waiting_action_id = None
         state.light = Light.IDLE
 
-        tally = ", ".join(f"{name} {count} 次"
-                          for name, count in ranked[:4])
-        detail = f"第 {rounds} 轮，共 {actions} 步"
-        if tally:
-            detail += f"（{tally}）"
-        short = state.session[:8] if state.session else ""
-        if short:
-            detail += f" · 会话 {short}"
+        detail = f"跑了 {_elapsed(duration)}" if duration is not None else ""
+        who = self._who(state)
+        subject = who if who == state.agent else f"{who} · {state.agent}"
         notice = self._emit(
             state, now,
             role=Role.BOUNDARY, light=Light.IDLE,
             fingerprint=f"round|{state.agent}|{state.session}|{rounds}",
-            headline=f"{state.agent} · {self._who(state)} 这一轮跑完了",
+            headline=f"{subject} 停下来了，等你继续",
             detail=detail,
-            spoken=_spoken_line(state.agent, actions, ranked),
+            spoken=_spoken_line(state.agent),
         )
         return [notice] if notice is not None else []
 
@@ -586,6 +701,8 @@ class ProgressTracker:
         state.pending_failures.clear()
         if state.light is Light.ERROR:
             state.light = Light.RUNNING
+        if state.round_actions == 0:
+            state.round_started_at = signal.at
         state.actions += 1
         state.round_actions += 1
         if signal.kind:
@@ -680,7 +797,10 @@ class ProgressTracker:
         streak_n = state.fail_streak.get(key, 0)
         loud = failure_is_loud(kind)
         if loud:
-            state.light = Light.ERROR
+            # 轻度/中度：单次失败先保持当前灯，进入确认窗口。只有重度
+            # 才立即标红；确认未恢复或显式重试升级在任意档位都会变红。
+            if self._config.failure_profile == "heavy":
+                state.light = Light.ERROR
             pending = state.pending_failures.get(key)
             if pending is None:
                 state.pending_failures[key] = [signal.at, 1]
@@ -735,6 +855,7 @@ class ProgressTracker:
             if now - first_at < cfg.failure_confirm_seconds:
                 continue
             del state.pending_failures[key]
+            state.light = Light.ERROR
             # 同一 incident 已经报过“兜圈子”，不再补一条“出事了”。
             if key in state.reported_incidents:
                 continue
@@ -823,27 +944,9 @@ class ProgressTracker:
 
         state.rounds += 1
 
-        # 这一轮用了什么。**只报类别**（见 SessionState.round_kinds 的说明）：
-        # 「bash 7 次、edit 4 次」是有信息量的概括，也是 Yui 开口时
-        # 唯一能凭的事实。按次数倒序，多的在前——用户先看到它主要在干什么。
+        # 类别与次数只保留为内部诊断事实，不再进入普通完成通知或任务卡。
         ranked = sorted(state.round_kinds.items(),
                         key=lambda kv: (-kv[1], kv[0]))
-        # **本轮步数从 round_kinds 求和，不用 state.actions**——后者从不清零，
-        # 是会话累计。2026-11-29 真机：通知说「共 221 步」，而那一轮其实一步
-        # 都没有（边界来自网关行）；221 是整个会话累计的工具调用数。
-        # 拿累计当本轮报，数字越大越像在说"这一轮干了很多"。
-        tally = ", ".join(f"{name} {count} 次"
-                          for name, count in ranked[:4])
-        detail = f"第 {state.rounds} 轮，共 {state.round_actions} 步"
-        if tally:
-            detail += f"（{tally}）"
-        # 会话短 id 也进 detail。**headline 只放 agent + 目录**：用户要的是
-        # "一眼认出是谁在哪干活"，UUID 全串没有辨认价值（0.6.13 真机反馈：
-        # 播报主语是一整个文件路径，用户根本看不出"这是我的会话跑完了"）。
-        # 但"哪个会话"仍然要可查——所以放 detail，不放 headline。
-        short = state.session[:8] if state.session else ""
-        if short:
-            detail += f" · 会话 {short}"
 
         # **只记账，不设灯、不发通知**——那一轮结束了不等于任务结束了。
         #
@@ -856,10 +959,8 @@ class ProgressTracker:
         # 「两轮之间安静这么久算上一轮结束了」（见 config.example.toml）
         # ——门槛是现成的，不用另立一个。
         #
-        # 通知由 _tick_one 的安静过渡发，见那儿。
-        # ``ranked`` 是 ``sorted()`` 出来的新 list，清 round_kinds 不影响它，
-        # 所以直接存快照（**存 list 不存 dict**——``_spoken_line`` 要
-        # ``ranked[0][0]`` 这种下标访问，dict 会炸 unhashable slice）。
+        # 通知由 _tick_one 的安静过渡发，见那儿。``ranked`` 是 ``sorted()``
+        # 出来的新 list，清 round_kinds 不影响它；快照只供内部诊断与恢复。
         state.last_round = (state.rounds, state.round_actions, tuple(ranked),
                             signal.at)
         state.round_kinds = {}
@@ -909,8 +1010,10 @@ class ProgressTracker:
     # ── 共用 ─────────────────────────────────────────────────────────────
 
     def _who(self, state: SessionState) -> str:
-        """指名。用户认识目录，不认识 UUID。"""
-        return state.workspace or state.agent
+        """普通视图只显示项目短名；完整路径留在面板详情与诊断信息里。"""
+        text = str(state.workspace or "").strip().replace("\\", "/")
+        name = text.rsplit("/", 1)[-1].strip() if text else ""
+        return name or state.agent
 
     def _says(self, state: SessionState, what: str) -> str:
         """给 Yui 念的那一句里的**主语**。只要 agent 名，不要路径。
@@ -975,53 +1078,30 @@ _HANDLERS = {
 }
 
 
-#: 能进语音台的 agent 名 / 类别名。**白名单，不是黑名单**。
+#: 能进语音台的 agent 名。**白名单，不是黑名单**。
 #:
-#: 2026-11-28 注入面窄修。这两个值都是从转译文件里读出来的，只过了
-#: "非空 / 不太长 / 无控制字符"三重校验——没有字符集约束。它们会原样进
+#: 2026-11-28 注入面窄修。agent 名从转译文件里读出来，只过了
+#: "非空 / 不太长 / 无控制字符"三重校验——没有字符集约束。它会原样进
 #: ``_spoken_line`` 的台词，而台词进 ``read_instruction`` 的指令区，
-#: 那一轮**已确认带工具权限**。所以这里再加一道：工具名与 agent 名
-#: 本来就是 ``[A-Za-z0-9_.\- ]`` 这一档，出现别的直接弃用这一项。
+#: 那一轮**已确认带工具权限**。所以这里再加一道：agent 名本来就是
+#: ``[A-Za-z0-9_.\- ]`` 这一档，出现别的直接弃用。
 #:
 #: 白名单而不是黑名单的理由：黑名单只能列已知的坏字符，
 #: 而这一档的价值恰在于"只放行认得出来的那种"。
 _SPEAKABLE_NAME_RE = re.compile(r"[A-Za-z0-9_.\- ]+")
 
 
-def _spoken_line(agent: str, steps: int, ranked: list[tuple[str, int]]) -> str:
-    """给 Yui 念的那一句。**短、能念、没有路径、没有 UUID**。
+def _spoken_line(agent: str, text: str = "停下来了，等你看看。") -> str:
+    """给 Yui 念的短状态句。**只带 agent 名，不带路径、工具名或次数**。
 
-    2026-11-26 真机：她把 ``headline + detail`` 整条念了出来——
-
-        「claude-code · D:\\demo\\…\\agent_deskmate 这一轮跑完了
-          第 1 轮，共 2 步（Bash 2 次） · 会话 xxxxxxxx」
-
-    用户原话：「他把这句话读出来了，他真就读出来了」
-    「但是这么大、这么长一段，而且对于人类来说难以使用和读取的信息，
-      真的不能被用上」「特别是直接读路径，那个更不应该」。
-
-    所以念的这一句只用**说得出口**的部分：谁、跑完了、几步、主要干什么。
-    路径与会话 id 只进 detail（聊天里可复制可查），**不进语音**。
-
-    ``ranked`` 是 ``(kind, count)`` 按次数倒序的**快照**——调用方拼完 detail
-    就会清空 ``round_kinds``，所以这里不能再去读那个 dict。
-
-    **两个入参都要过字符集白名单**（2026-11-28，注入面窄修）。
-    ``agent`` 与 ``kind`` 都是从转译文件里读出来的，只做过"非空 / 不太长 /
-    无控制字符"三重校验——**没有字符集白名单**。它们会原样进这句台词，
-    而台词会进 ``read_instruction`` 的指令区，那一轮带工具权限。
-    上游漏一个，这里不能再漏：不合格就弃用这一项（``top`` 留空、
-    ``agent`` 退回"它"），不猜、不截断——截断会把攻击载荷切剩一半，
-    反而看不出它想干什么。
+    agent 名来自转译文件，仍按不可信输入处理：只允许白名单字符，不合格
+    就退回“它”。完成通知不再根据工具统计生成语义。
     """
-    who = agent if _SPEAKABLE_NAME_RE.fullmatch(agent or "") else ""
-    top = ranked[0][0] if ranked else ""
-    if top and not _SPEAKABLE_NAME_RE.fullmatch(top):
-        top = ""
-    text = f"{who or '它'} 这一轮跑完了，共 {steps} 步"
-    if top:
-        text += f"，主要是 {top}"
-    return text + "。"
+    who = agent if _SPEAKABLE_NAME_RE.fullmatch(agent or "") else "它"
+    line = " ".join(str(text or "").split()) or "停下来了，等你看看。"
+    if not line.endswith("。"):
+        line += "。"
+    return f"{who} {line}"
 
 
 def _elapsed(seconds: float) -> str:

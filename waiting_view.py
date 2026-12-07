@@ -58,6 +58,7 @@ from dataclasses import dataclass
 from .approval import IRREVERSIBLE_CLASSES, compact_path
 from .broadcast import SEVERITY_LABEL
 from .commands import COMMAND_DISPLAY_MAX
+from .completion import activity_label
 
 #: 面板标题。窗口内直接以视图标题显示页签，与「任务」并列。
 TITLE = "同桌猫 · 任务卡"
@@ -86,6 +87,7 @@ WAITING_RETRY_SECONDS = 30.0
 WAITING_CSS = """
 section { padding: 12px; font-size: 13px; line-height: 1.5; max-width: 100%;
           width: 100%; box-sizing: border-box; overflow-x: hidden;
+          overflow-y: auto; scrollbar-gutter: stable;
           overflow-wrap: anywhere; word-break: break-word;
           color: var(--neko-popup-text, #333); }
 .head { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; }
@@ -96,7 +98,8 @@ section { padding: 12px; font-size: 13px; line-height: 1.5; max-width: 100%;
            max-width: 100%; width: 100%; min-width: 0; box-sizing: border-box;
            overflow-x: hidden; overflow-wrap: anywhere;
            word-break: break-word; }
-.session.expanded { max-height: 360px; overflow: auto; }
+.session.expanded { max-height: 360px; overflow: auto;
+                    scrollbar-gutter: stable; }
 .session.collapsed { padding: 6px 10px; }
 .session.waiting { border-color: var(--neko-popup-accent, #2a7bc4); }
 .session.error { border-color: var(--neko-popup-error, #dc2626); }
@@ -107,7 +110,8 @@ section { padding: 12px; font-size: 13px; line-height: 1.5; max-width: 100%;
 .pending { color: var(--neko-popup-text-sub, #666); font-size: 11px;
            font-weight: 400; }
 .badge { display: inline-block; font-size: 10px; padding: 1px 6px;
-         border-radius: 999px; vertical-align: middle; }
+         border-radius: 999px; vertical-align: middle;
+         white-space: nowrap; flex-shrink: 0; }
 .badge.run { background: var(--neko-popup-success-bg, #dcfce7);
              color: var(--neko-popup-success, #166534); }
 .badge.wait { background: var(--neko-popup-accent-bg, #fef3c7);
@@ -174,8 +178,8 @@ section { padding: 12px; font-size: 13px; line-height: 1.5; max-width: 100%;
 #: 四态灯 → 徽标文案与 class。**给用户看的是人话，不是枚举名**。
 #:
 #: ``done``（2026-11-29 加）= 真跑完过、现在安静了。**和 ``idle`` 不是一回事**：
-#: ``idle`` 是"从没跑过东西"，``done`` 是"刚干完一波"。用户看见「已完成」
-#: 知道该去收成果，看见「闲着」知道那是个空会话。原来的四态把两者混成一个，
+#: ``idle`` 是"从没跑过东西"，``done`` 是"刚停下来"。用户看见「已停下来」
+#: 知道控制权回到自己手上，看见「闲着」知道那是个空会话。原来的四态把两者混成一个，
 #: 于是刚跑完的会话显示「闲着」——2026-11-27 真机上 Yui 就说错过
 #: 「已经跑完闲着啦」，用户原话「不可能跑完一条你就死了」。
 _STATUS = {
@@ -183,7 +187,7 @@ _STATUS = {
     "waiting": ("等你回话", "wait"),
     "error": ("出事了", "err"),
     "idle": ("闲着", "idle"),
-    "done": ("已完成", "done"),
+    "done": ("已停下来", "done"),
     "stopped": ("已关闭", "idle"),
 }
 
@@ -248,7 +252,7 @@ class SessionCard:
     session: str
     status: str                 # running / waiting / error / idle / done
     elapsed: float
-    summary: str                # 这一轮在干什么（类别概括）
+    summary: str                # 普通视图的一句确定状态；不含工具统计
     approvals: tuple[ApprovalRow, ...]
     workspace: str = ""
     #: **此刻正在执行什么**（``tracker.SessionState.open_actions`` 的类别）。
@@ -287,7 +291,7 @@ class SessionCard:
                 # 摘要与目录也必须进签名：它们变了屏幕上的文字就变了。
                 self.summary,
                 # 这三个也必须进签名：它们变了屏幕上那一行就变了
-                # （「正在执行 Bash」出现/消失、目录换了、命令文案换了），
+                # （「正在执行命令」出现/消失、目录换了、命令文案换了），
                 # 不进签名就不会重画——和 0.6.31 修的年龄冻结同一类病。
                 self.doing, self.resume, self.workspace, self.waiting_kind)
 
@@ -386,7 +390,7 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
             status = "waiting"
         else:
             status = light if light in _STATUS else "idle"
-            # **跑完过又安静 → 「已完成」，不是「闲着」**（2026-11-29）。
+            # **跑完过又安静 → 「已停下来」，不是「闲着」**（2026-11-29）。
             # 2026-11-27 真机：用户还在跑，Yui 说「已经跑完闲着啦」——
             # 因为每一轮结束灯都置 IDLE。用户原话「不可能跑完一条你就死了」。
             # 判据取 ``rounds > 0``：至少完整走过一轮，那才是"干完一波"；
@@ -476,28 +480,19 @@ def _risk_badge(row: ApprovalRow) -> str:
 
 
 def _doing_now(state: object) -> str:
-    """此刻正在执行什么。取 ``open_actions`` 的类别，**不取内容**。
-
-    ``open_actions`` 是 ``action_id -> (kind, since)``：Claude Code 会并行发
-    多个工具调用（实测常见），所以同一时刻可能有好几条。这里只报类别与条数——
-    「正在执行 Bash（2 个）」。内容碰不得：``progress.Signal`` 没有 content
-    字段，那是隐私红线的结构性保证。
-    """
+    """此刻正在执行什么。只显示人话活动，不显示原始工具名与数量。"""
     actions = getattr(state, "open_actions", None) or {}
-    kinds: dict[str, int] = {}
+    labels: set[str] = set()
     for value in actions.values():
         try:
             kind = str(value[0] or "")
         except (TypeError, IndexError):
             continue
         if kind:
-            kinds[kind] = kinds.get(kind, 0) + 1
-    if not kinds:
+            labels.add(activity_label(kind))
+    if not labels:
         return ""
-    ranked = sorted(kinds.items(), key=lambda kv: (-kv[1], kv[0]))
-    parts = [f"{name}" if count == 1 else f"{name} ×{count}"
-             for name, count in ranked[:3]]
-    return "正在执行 " + "、".join(parts)
+    return "正在" + "、".join(sorted(labels))
 
 
 def _resume_command(agent: str, session: str) -> str:
@@ -519,14 +514,12 @@ def _resume_command(agent: str, session: str) -> str:
 
 
 def _round_summary(state: object) -> str:
-    """这一轮在干什么。**只报类别**，和 tracker 的 boundary 通知同一套话——
-    不能面板一套、播报一套。"""
-    kinds = getattr(state, "round_kinds", None) or {}
-    ranked = sorted(kinds.items(), key=lambda kv: (-kv[1], kv[0]))
-    if not ranked:
-        return ""
-    tally = ", ".join(f"{name} {count} 次" for name, count in ranked[:3])
-    return f"这一轮 {tally}"
+    """普通视图只报确定状态；工具统计不进入任务卡。"""
+    light = str(getattr(getattr(state, "light", ""), "value",
+                        getattr(state, "light", "")) or "")
+    if light == "idle" and int(getattr(state, "rounds", 0) or 0) > 0:
+        return "已停下来，等你继续"
+    return ""
 
 
 def _elapsed(seconds: float) -> str:
@@ -581,15 +574,21 @@ def _cwd_html(path: str) -> str:
     )
 
 
+def _project_name(path: str) -> str:
+    """普通视图只显示项目短名；完整路径留在展开详情里。"""
+    text = str(path or "").strip().replace("\\", "/")
+    return text.rsplit("/", 1)[-1].strip() if text else ""
+
+
 def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
     label, css = _STATUS.get(card.status, _STATUS["idle"])
     if card.status == "waiting":
         label = {"input": "等你输入", "plan_review": "计划待审阅",
                  "question": "等你回答"}.get(card.waiting_kind, label)
-    who = f"{html.escape(card.agent or '未知')}"
-    short = card.session[:8]
-    if short:
-        who += f" · {html.escape(short)}"
+    project = _project_name(card.workspace)
+    who = html.escape(project or card.agent or "未知")
+    if project and card.agent:
+        who += f" · {html.escape(card.agent)}"
 
     if not expanded:
         # 折叠行：会话 + 状态 + 待审批数 + 一句概括。没有假“点开”按钮——
@@ -645,6 +644,10 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
             if card.resume else
             f'<p class="doing">请回到 Claude Code {action}</p>')
     where_html = _cwd_html(card.workspace)
+    diagnostics_html = (
+        '<details class="path-more"><summary>诊断信息</summary>'
+        f'<p>会话 {html.escape(card.session)}</p></details>'
+        if card.session else "")
     asks = "".join(_ask_html(row) for row in card.approvals)
     real_high_risk = any(
         not row.dry_run and not row.target_missing
@@ -670,7 +673,8 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
     return (f'<div class="session expanded {css}">'
             f'<p class="who">{who}'
             f'<span class="badge {css}">{label}</span></p>'
-            f"{risk_html}{doing_html}{guidance_html}{meta_html}{where_html}{asks}</div>")
+            f"{risk_html}{doing_html}{guidance_html}{meta_html}{where_html}"
+            f"{diagnostics_html}{asks}</div>")
 
 
 def _ask_html(row: ApprovalRow) -> str:
