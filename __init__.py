@@ -1583,7 +1583,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
             self.logger.info(
                 "提示：未配置 [agent_deskmate.mine] roots，删除类播报的主语将显示为"
                 "「发起者未知」。想让它显示「你自己开的 claude-code」，在配置里声明"
-                "你常开会话的目录（例如 roots = [\"D:\\\\workspace\"]）。"
+                "你常开会话的目录（例如 roots = [\"D:\\\\demo\"]）。"
                 "这是你自己给的事实，插件不猜；详见 config.example.toml。"
             )
         self.logger.info(

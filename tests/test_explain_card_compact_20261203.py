@@ -342,7 +342,7 @@ def test_shell_redirection_is_not_filtered_as_noise() -> None:
 
 
 def test_multi_target_delete_shows_all_targets() -> None:
-    command = "rm -rf D:/definitely-missing-target D:/workspace/N.E.K.O/N.E.K.O-agent_help/TODO.md"
+    command = "rm -rf D:/definitely-missing-target D:/demo/N.E.K.O-agent_help/TODO.md"
     known, unknown = card_action_split_from_analysis(analyze_command(command))
     assert unknown == 0
     assert known
@@ -382,7 +382,7 @@ def test_cmd_delayed_expansion_target_is_not_reported_missing() -> None:
 
 
 def test_parent_relative_target_is_not_claimed_inside_workspace() -> None:
-    scope = scope_line(translate("rm -rf ../definitely-missing-neko-691"), r"D:\workspace\N.E.K.O")
+    scope = scope_line(translate("rm -rf ../definitely-missing-neko-691"), r"D:\demo\N.E.K.O")
     assert "工作目录之内" not in scope
     assert "当前目录之内" not in scope
     assert "之外" in scope or "不确定" in scope
@@ -508,7 +508,7 @@ def test_compound_explanation_lists_preview_and_real_delete_separately() -> None
     explanation = explain_request(
         tool_name="Bash",
         tool_summary=f"Bash: {command}",
-        working_directory=r"D:\workspace\N.E.K.O\N.E.K.O-agent_help",
+        working_directory=r"D:\demo\N.E.K.O\N.E.K.O-agent_help",
         rule="delete",
         severity="critical",
         command=command,
