@@ -11,7 +11,14 @@
 
 from __future__ import annotations
 
-from plugin.plugins.agent_deskmate import _normalize_root
+import asyncio
+
+from plugin.plugins.agent_deskmate import (
+    MINE_ROOT_MAX_CHARS,
+    MINE_ROOTS_MAX,
+    AgentDeskmatePlugin,
+    _normalize_root,
+)
 
 
 def test_a_drive_root_keeps_its_tail() -> None:
@@ -46,3 +53,49 @@ def test_a_relative_or_bare_name_is_untouched() -> None:
     """没有分隔符可折的，原样返回——不猜用户想表达什么。"""
     assert _normalize_root("neko") == "neko"
     assert _normalize_root("") == ""
+
+
+class _Config:
+    def __init__(self) -> None:
+        self.values = {}
+
+    async def set(self, key, value, timeout=0):
+        self.values[key] = value
+
+
+class _Logger:
+    def info(self, message, *args):
+        pass
+
+    def error(self, message, *args):
+        pass
+
+
+def _host():
+    host = object.__new__(AgentDeskmatePlugin)
+    host.config = _Config()
+    host.logger = _Logger()
+    return host
+
+
+def test_roots_entry_rejects_relative_and_non_list_values() -> None:
+    host = _host()
+    assert "绝对路径" in str(asyncio.run(host.settings_set_roots(["relative"])))
+    assert "列表" in str(asyncio.run(host.settings_set_roots("D:\\demo")))
+    assert host.config.values == {}
+
+
+def test_roots_entry_enforces_count_and_length_limits() -> None:
+    host = _host()
+    too_many = [rf"D:\dir{index}" for index in range(MINE_ROOTS_MAX + 1)]
+    assert "最多" in str(asyncio.run(host.settings_set_roots(too_many)))
+    too_long = "D:\\" + "a" * MINE_ROOT_MAX_CHARS
+    assert "过长" in str(asyncio.run(host.settings_set_roots([too_long])))
+    assert host.config.values == {}
+
+
+def test_roots_entry_accepts_absolute_paths_and_normalizes() -> None:
+    host = _host()
+    result = asyncio.run(host.settings_set_roots(["D:/demo/", "D:\\demo", ""]))
+    assert host.config.values["agent_deskmate.mine.roots"] == ["D:\\demo"]
+    assert "已保存" in str(result)

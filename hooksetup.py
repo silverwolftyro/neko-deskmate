@@ -6,8 +6,8 @@
 
 所以装配必须是插件自己的一个入口，而且必须满足三条：
 
-1. **改哪个文件说清楚**：只动 ``~/.claude/settings.json``，先备份再写，
-   备份路径在返回值里给全。
+1. **改哪个文件说清楚**：只动 ``~/.claude/settings.json``，调用方传
+   ``backup_dir`` 时先备份再写，备份路径在返回值里给全；``None`` 明确表示不备份。
 2. **只碰自己的那一条**：别人的 hook 原样留着；我们自己的条目按标记识别，
    重复装配是幂等的（改端口后重装 = 替换，不是追加）。
 3. **装不上就别装**：装配前先用 ``--selfcheck`` 真跑一遍中继脚本，
@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -51,6 +52,19 @@ LEGACY_URL_HOSTS = ("127.0.0.1", "localhost")
 # 自检用的解释器。刻意用 PATH 上的 python 而不是 sys.executable——
 # 宿主进程可能是 Nuitka/mypyc 冻结的，那个"解释器"跑不了独立脚本。
 RELAY_INTERPRETER = "python"
+
+
+def resolve_relay_interpreter() -> str:
+    """Resolve the standalone Python used by both selfcheck and the hook command.
+
+    宿主进程可能是冻结的，``sys.executable`` 不等于可用解释器；这里只在 PATH
+    上找独立 Python，并让自检与最终 command 使用同一个结果。
+    """
+    for name in ("python", "python3"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return RELAY_INTERPRETER
 # hook 命令自身必须 fail-open：脚本缺失、语法错误、异常退出都不能变成
 # Claude Code 的 exit 2（拒绝）。这段代码没有空格，便于跨平台引号解析。
 RELAY_RUNNER = (
@@ -74,6 +88,11 @@ SESSION_END_TIMEOUT_SECONDS = 10
 def settings_path() -> Path:
     """Claude Code 的用户级 settings。只在这里算，别处不许拼路径。"""
     return Path.home() / ".claude" / "settings.json"
+
+
+def default_data_dir(settings: Any) -> Path:
+    """未显式传 data_dir 时的统一回退位置。"""
+    return Path(settings).parent / "agent_deskmate-data"
 
 
 def source_relay_path(plugin_dir: Any) -> Path:
@@ -194,7 +213,7 @@ def relay_command(relay_path: Any, port: int) -> str:
     标记是识别用的唯一凭据：卸载与重复装配都靠它认"这是我的"，
     不按端口认（端口会变），也不按脚本路径认（插件可能被搬到别处）。
     """
-    return relay_command_for(RELAY_INTERPRETER, str(Path(relay_path)), port)
+    return relay_command_for(resolve_relay_interpreter(), str(Path(relay_path)), port)
 
 
 def relay_command_for(interpreter: str, script: str, port: int, *,
@@ -206,7 +225,8 @@ def relay_command_for(interpreter: str, script: str, port: int, *,
     失败兜底全部在 ``RELAY_RUNNER`` 的 Python 层完成，不依赖 shell 的
     ``||``——Git Bash 与 cmd 对退出语义不同，不能把正确性押在壳上。
     """
-    return (f'{interpreter} -c "{RELAY_RUNNER}" "{script}" '
+    rendered = f'"{interpreter}"' if any(char.isspace() for char in interpreter) else interpreter
+    return (f'{rendered} -c "{RELAY_RUNNER}" "{script}" '
             f"{int(port)} --marker {marker}")
 
 
@@ -232,6 +252,11 @@ def _split_command_tokens(text: str) -> list[str]:
     if current:
         tokens.append("".join(current))
     return tokens
+
+
+def _is_python_interpreter(token: str) -> bool:
+    name = re.split(r"[/\\]", str(token or ""))[-1].lower()
+    return re.fullmatch(r"python(?:\d+(?:\.\d+)*)?(?:\.exe)?", name) is not None
 
 
 def parse_relay_command(command: Any) -> dict[str, Any]:
@@ -262,7 +287,7 @@ def parse_relay_command(command: Any) -> dict[str, Any]:
     tokens = _split_command_tokens(body.strip())
     if not tokens:
         return {"script": None, "port": None}
-    tokens = tokens[1:] if tokens[0] in {RELAY_INTERPRETER, "python3"} else tokens
+    tokens = tokens[1:] if _is_python_interpreter(tokens[0]) else tokens
     if not tokens:
         return {"script": None, "port": None}
     if tokens[0] == "-c":
@@ -428,14 +453,15 @@ def selfcheck(relay_path: Any) -> tuple[bool, str]:
     script = Path(relay_path)
     if not script.is_file():
         return False, f"中继脚本不在：{script}"
+    interpreter = resolve_relay_interpreter()
     try:
         proc = subprocess.run(
-            [RELAY_INTERPRETER, str(script), "--selfcheck"],
+            [interpreter, str(script), "--selfcheck"],
             capture_output=True, text=True, timeout=SELFCHECK_TIMEOUT,
             check=False,
         )
     except FileNotFoundError:
-        return False, (f"找不到解释器 {RELAY_INTERPRETER!r}（PATH 里没有 python）。"
+        return False, (f"找不到解释器 {interpreter!r}（PATH 里没有 python）。"
                        "Claude Code 的 hook 会在一个干净的环境里跑，"
                        "请先让 python 在 PATH 上可用")
     except subprocess.TimeoutExpired:
@@ -553,6 +579,7 @@ def install_hook(plugin_dir: Any, port: int, *, settings: Any = None,
     """把中继 hook 装进 Claude Code 的 settings.json。
 
     幂等：已装过就**替换**（端口改了照样正确），不会追加出第二条。
+    ``backup_dir=None`` 表示明确不备份；传了路径但备份失败会拒绝修改。
 
     **中继脚本装在插件自己的数据目录**，hook 指向那一份，不指源码目录、
     也不指宿主的安装副本（宿主会清空安装副本，2026-11-22 真机事故）。
@@ -566,7 +593,7 @@ def install_hook(plugin_dir: Any, port: int, *, settings: Any = None,
     """
     path = Path(settings) if settings is not None else settings_path()
     target = installed_relay_path(data_dir if data_dir is not None
-                                  else Path(path).parent / "agent_deskmate-data")
+                                  else default_data_dir(path))
     ok, why = sync_relay(source_relay_path(plugin_dir), target)
     if not ok:
         return {"ok": False, "action": "install", "settings_file": str(path),
@@ -586,7 +613,8 @@ def install_hook(plugin_dir: Any, port: int, *, settings: Any = None,
     if path.is_file() and backup_dir is not None and backup is None:
         return {"ok": False, "action": "install", "settings_file": str(path),
                 "reason": "备份失败，拒绝修改 settings"}
-    command = relay_command(target, port)
+    interpreter = resolve_relay_interpreter()
+    command = relay_command_for(interpreter, str(target), int(port))
 
     hooks = data.get("hooks")
     if not isinstance(hooks, dict):
@@ -600,7 +628,7 @@ def install_hook(plugin_dir: Any, port: int, *, settings: Any = None,
     end_entries, end_replaced = _strip_our_hooks(
         _entries_of(data, SESSION_END_EVENT_NAME))
     end_command = relay_command_for(
-        RELAY_INTERPRETER, str(target), int(port), marker=SESSION_END_MARKER)
+        interpreter, str(target), int(port), marker=SESSION_END_MARKER)
     end_entries.append({"matcher": "", "hooks": [{
         "type": HOOK_TYPE, "command": end_command,
         "timeout": SESSION_END_TIMEOUT_SECONDS,

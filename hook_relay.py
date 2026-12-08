@@ -333,7 +333,7 @@ def _alive(port: str, token: str) -> bool:
             if response.status != 200:
                 return False
             raw = response.read(MAX_HEALTH_BYTES)
-        payload = json.loads(raw.decode("utf-8", "replace"))
+        payload = json.loads(raw.decode("utf-8"))
     except Exception:  # noqa: BLE001  探活失败的原因不影响下一步：交还原生流程
         return False
     if not isinstance(payload, dict):
@@ -358,7 +358,7 @@ def _valid_decision(body: bytes) -> dict | None:
         _warn(f"应答 {len(body)} 字节超过上限 {MAX_RESPONSE_BYTES}，丢弃")
         return None
     try:
-        payload = json.loads(body.decode("utf-8", "replace"))
+        payload = json.loads(body.decode("utf-8"))
     except ValueError:
         _warn("应答不是合法 JSON，丢弃")
         return None
@@ -393,7 +393,7 @@ def _with_upstream(body: bytes) -> bytes:
     if not chain:
         return body
     try:
-        payload = json.loads(body.decode("utf-8", "replace"))
+        payload = json.loads(body.decode("utf-8"))
     except ValueError:
         return body
     if not isinstance(payload, dict):

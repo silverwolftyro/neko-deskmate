@@ -45,6 +45,7 @@ type AttentionItem = {
   title?: string
   detail?: string
   action?: string | null
+  action_scopes?: string | null
 }
 
 type LogItem = { ts?: number; tone?: string; text?: string }
@@ -265,6 +266,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   // 视图由宿主管，插件不记 view_id（视图不持久化，记了下次运行也对不上）。
   const [probing, setProbing] = useLocalState("probing", false)
   const [sendingTestCard, setSendingTestCard] = useState(false)
+  const [authorizing, setAuthorizing] = useState(false)
   // Tabs 的 activeId 是受控的：状态页的「去声明」要能把它切到设置页。
   // （原来用 querySelector 猜 data-neko-tab，Tabs 没这个属性，点了没反应。）
   const [tab, setTab] = useLocalState("tabs:deskmate", "status")
@@ -340,6 +342,25 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       toast.error(String(err && err.message ? err.message : err))
     } finally {
       setSendingTestCard(false)
+    }
+  }
+
+  const onRequestAuthorization = async (scopes: string) => {
+    setAuthorizing(true)
+    try {
+      const res: any = await props.api.call(
+        "approval_authorize",
+        { scopes, confirm: false },
+        { userInitiated: true },
+      )
+      await props.api.refresh()
+      toast.success(
+        res?.message || "授权确认卡已弹出；请在卡片上确认，未确认前不会生效。",
+      )
+    } catch (err: any) {
+      toast.error(String(err && err.message ? err.message : err))
+    } finally {
+      setAuthorizing(false)
     }
   }
 
@@ -1408,6 +1429,52 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     </Stack>
   )
 
+  const onAttentionAction = async (item: AttentionItem) => {
+    if (item.action === "approval_authorize") {
+      await onRequestAuthorization(item.action_scopes || "auto_review")
+    } else if (item.action === "hook_install") {
+      await onInstallHook()
+    } else if (item.action === "codex_hook_install") {
+      await onInstallCodex()
+    }
+  }
+
+  const attentionActionButton = (item: AttentionItem) => {
+    if (!item.action || !hasAction(item.action)) return null
+    if (item.action === "approval_authorize") {
+      return (
+        <Button
+          tone="primary"
+          disabled={!running || authorizing}
+          onClick={() => onAttentionAction(item)}
+        >
+          {authorizing
+            ? t("panel.settings.saving", { defaultValue: "保存中…" })
+            : t("panel.action.authorize", { defaultValue: "去签字" })}
+        </Button>
+      )
+    }
+    if (item.action === "hook_install") {
+      return (
+        <Button tone="primary" disabled={!running} onClick={() => onAttentionAction(item)}>
+          {t("panel.action.install", { defaultValue: "连接" })}
+        </Button>
+      )
+    }
+    if (item.action === "codex_hook_install") {
+      return (
+        <Button
+          tone="primary"
+          disabled={!running || installingCodex || uninstallingCodex}
+          onClick={() => onAttentionAction(item)}
+        >
+          {t("panel.codex.install", { defaultValue: "装配并授信" })}
+        </Button>
+      )
+    }
+    return null
+  }
+
   // ── 日志页 ─────────────────────────────────────────────────────────────
   const logTab = (
     <Stack gap="md">
@@ -1424,6 +1491,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
                   {whenText(a.ts)} · {a.title || ""}
                 </Text>
                 <Alert tone={toneOf(a.tone)} message={a.detail || ""} />
+                {attentionActionButton(a)}
               </Stack>
             ))}
           </Stack>

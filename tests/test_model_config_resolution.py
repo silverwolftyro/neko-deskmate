@@ -172,3 +172,40 @@ def test_notification_settings_reject_unknown_failure_profile() -> None:
     )))
     assert host.config.values == {}
     assert "light / medium / heavy" in str(result)
+
+
+def test_broadcast_review_requires_complete_reviewer_config() -> None:
+    host = object.__new__(AgentDeskmatePlugin)
+    host.config = _Config()
+    host._last_config = {
+        "model": {"protocol": "openai", "base_url": "https://model.test",
+                  "api_key": "k", "model": "m"},
+        "auto_review": {"base_url": "file:///not-http"},
+    }
+
+    async def plugin_config():
+        return host._last_config
+
+    host._plugin_config = plugin_config
+    host.logger = _Logger()
+    result = asyncio.run(host.settings_set_broadcast_review(True))
+    assert host.config.values == {}
+    assert "base_url" in str(result)
+
+
+def test_broadcast_review_accepts_valid_shared_connection() -> None:
+    host = object.__new__(AgentDeskmatePlugin)
+    host.config = _Config()
+    host._last_config = {
+        "model": {"protocol": "openai", "base_url": "https://model.test",
+                  "api_key": "k", "model": "m"},
+    }
+
+    async def plugin_config():
+        return host._last_config
+
+    host._plugin_config = plugin_config
+    host.logger = _Logger()
+    result = asyncio.run(host.settings_set_broadcast_review(True))
+    assert host.config.values["agent_deskmate.auto_review.enabled"] is True
+    assert "已保存" in str(result)

@@ -83,7 +83,7 @@ def _tag(body: bytes) -> bytes:
     为了一个展示字段把整个审批请求搞坏，是本末倒置（同 ``_with_upstream``）。
     """
     try:
-        payload = hook_relay.json.loads(body.decode("utf-8", "replace"))
+        payload = hook_relay.json.loads(body.decode("utf-8"))
     except ValueError:
         return body
     if not isinstance(payload, dict):

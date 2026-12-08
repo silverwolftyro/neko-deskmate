@@ -128,6 +128,7 @@ def build_panel_state(
             "detail": "配置里开着，但你还没在「确认授权」里签过字，"
                       "所以它不会替你放行任何东西。去签字，或者关掉它。",
             "action": "approval_authorize",
+            "action_scopes": "auto_review",
         })
 
     # ── 会话列表 ───────────────────────────────────────────────────────────

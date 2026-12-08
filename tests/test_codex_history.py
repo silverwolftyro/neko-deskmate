@@ -32,10 +32,12 @@ import shutil
 import sqlite3
 from pathlib import Path
 
+import plugin.plugins.agent_deskmate.adapters.codex as codex_module
 import pytest
 from plugin.plugins.agent_deskmate.adapters.codex import CodexAdapter
 from plugin.plugins.agent_deskmate.adapters.codex_history import (
     HistoryReadError,
+    HistoryTemporarilyUnavailable,
     _sqlite_uri,
     current_cursor,
     history_db_path,
@@ -653,7 +655,7 @@ def test_unc_path_uses_empty_sqlite_authority() -> None:
     assert "invalid uri authority" not in uri
 
 
-def test_wal_without_shm_is_read_from_a_private_copy(tmp_path: Path) -> None:
+def test_wal_without_shm_is_temporarily_unavailable_without_temp_copy(tmp_path: Path) -> None:
     source = _db(tmp_path, name="source.sqlite")
     writer = sqlite3.connect(source)
     try:
@@ -673,11 +675,44 @@ def test_wal_without_shm_is_read_from_a_private_copy(tmp_path: Path) -> None:
         writer.close()
 
     before = {p.name for p in target_dir.iterdir()}
-    events, _, _ = read_new_history_events(target, 0)
-    after = {p.name for p in target_dir.iterdir()}
-    assert after == before, f"只读却新建了文件：{after - before}"
-    assert "call_no_shm" in {
-        event.tool_use_id for event in events if event.event == EVENT_TOOL_USE}
+    with pytest.raises(HistoryTemporarilyUnavailable):
+        read_new_history_events(target, 0)
+    with pytest.raises(HistoryTemporarilyUnavailable):
+        probe(target)
+    with pytest.raises(HistoryTemporarilyUnavailable):
+        current_cursor(target)
+    assert {p.name for p in target_dir.iterdir()} == before
+
+
+def test_temporary_history_failure_keeps_cursor_pending(monkeypatch, tmp_path: Path) -> None:
+    db = tmp_path / "thread_history_1.sqlite"
+    db.write_bytes(b"not opened by this test")
+    adapter = object.__new__(CodexAdapter)
+    adapter._history_db = db
+    adapter._logger = None
+    state = {
+        "history_broken": False,
+        "history_note": "",
+        "history_cursor": (0, 0),
+        "history_cursor_pending": True,
+    }
+
+    def unavailable(_path):
+        raise HistoryTemporarilyUnavailable("temporary")
+
+    monkeypatch.setattr(codex_module, "current_cursor", unavailable)
+    assert adapter._poll_history(state) == []
+    assert state["history_cursor_pending"] is True
+    assert state["history_broken"] is False
+
+    monkeypatch.setattr(codex_module, "current_cursor", lambda _path: (1, 2))
+    monkeypatch.setattr(
+        codex_module, "read_new_history_events",
+        lambda _path, _items, _turns: ([], 3, 4),
+    )
+    assert adapter._poll_history(state) == []
+    assert state["history_cursor_pending"] is False
+    assert state["history_cursor"] == (3, 4)
 
 
 def test_projection_state_and_stale_note_do_not_create_wal_or_shm(

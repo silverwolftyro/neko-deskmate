@@ -17,7 +17,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from .hooksetup import RELAY_INTERPRETER, relay_command_for, relay_matches, source_relay_path
+from .hooksetup import RELAY_INTERPRETER, relay_command_for, relay_matches, resolve_relay_interpreter, source_relay_path
 
 # 状态码。顺序按严重度排，面板据此着色。
 OK = "ok"
@@ -163,8 +163,12 @@ def classify_hook(installed: dict[str, Any] | None, *, target: str,
         )
 
     command = installed.get("command")
-    if isinstance(command, str) and command != relay_command_for(
-            RELAY_INTERPRETER, script, int(expected_port)):
+    expected_commands = {
+        relay_command_for(resolve_relay_interpreter(), script, int(expected_port)),
+        relay_command_for(RELAY_INTERPRETER, script, int(expected_port)),
+        relay_command_for("python3", script, int(expected_port)),
+    }
+    if isinstance(command, str) and command not in expected_commands:
         return HookHealth(
             state=COMMAND_OUTDATED, tone="warning",
             title="hook 命令形态过期",

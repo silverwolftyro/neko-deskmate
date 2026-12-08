@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from ..events import UnifiedEvent, parse_transcript_line
+from .file_window import FileWindow, event_timestamp, sort_events_chronologically
 
 # 单轮最多读 1 MiB，避免巨型转录/rollout 一次读入内存。
 JSONL_READ_MAX_BYTES = 1024 * 1024
@@ -153,17 +154,24 @@ class CwdCache:
 
     def __init__(self) -> None:
         self._by_session: dict[str, str] = {}
+        self._ts_by_session: dict[str, float] = {}
 
     def copy(self) -> "CwdCache":
         copied = CwdCache()
         copied._by_session = self._by_session.copy()
+        copied._ts_by_session = self._ts_by_session.copy()
         return copied
 
-    def remember(self, session: str, cwd: str | None) -> None:
-        """记下一条记录给出的 cwd。空值不记账（不许用 None 覆盖已知值）。"""
+    def remember(self, session: str, cwd: str | None, ts: float | None = None) -> None:
+        """记下一条记录给出的 cwd。空值不记账；旧时间戳不能覆盖新目录。"""
         text = str(cwd or "").strip()
-        if session and text:
-            self._by_session[session] = text
+        if not session or not text:
+            return
+        if ts is not None and session in self._ts_by_session and ts < self._ts_by_session[session]:
+            return
+        self._by_session[session] = text
+        if ts is not None:
+            self._ts_by_session[session] = ts
 
     def fill(self, events: list[UnifiedEvent]) -> list[UnifiedEvent]:
         """按顺序给这批事件补 cwd，返回新列表（不改原对象）。
@@ -173,7 +181,8 @@ class CwdCache:
         """
         filled: list[UnifiedEvent] = []
         for event in events:
-            self.remember(event.session, event.working_directory)
+            self.remember(event.session, event.working_directory,
+                          event_timestamp(event))
             if event.working_directory or not event.session:
                 filled.append(event)
                 continue
@@ -205,6 +214,7 @@ class ClaudeCodeAdapter:
         # B8：跨轮次记住每个会话的 cwd。放在适配器里而不是全局——
         # 它是"这一批观测源"的状态，跟 offset 一样重启即失效。
         self._cwd = CwdCache()
+        self._file_window = FileWindow()
         # B4：构造时目录里已经有的文件。用于区分"历史"与"刚刚产生"。
         self._seen_at_startup: frozenset[str] = frozenset(
             str(path) for path in iter_transcript_files(self.projects_dir))
@@ -243,7 +253,9 @@ class ClaudeCodeAdapter:
         prefixes = self._prefixes.copy()
         initialized = self._initialized.copy()
         cwd = self._cwd.copy()
-        for path in iter_transcript_files(self.projects_dir)[:max_files]:
+        window = self._file_window.copy()
+        paths = window.select(iter_transcript_files(self.projects_dir), max_files)
+        for path in paths:
             key = str(path)
             old_offset = offsets.get(key)
             old_prefix = prefixes.get(key)
@@ -292,7 +304,8 @@ class ClaudeCodeAdapter:
                 self._logger.warning(
                     "转录文件读取失败（{}），已跳过：{}", type(exc).__name__, exc)
         # 补 cwd 放在返回之前，但只改暂存副本；commit 前最终缓存不变。
-        filled = cwd.fill(events)
+        # 跨文件按事件时间排序，mtime 只用于发现文件，不代表事件先后。
+        filled = cwd.fill(sort_events_chronologically(events))
         committed = False
 
         def commit() -> None:
@@ -303,6 +316,7 @@ class ClaudeCodeAdapter:
             self._prefixes = prefixes
             self._initialized = initialized
             self._cwd = cwd
+            self._file_window = window
             committed = True
 
         return PollBatch(filled, commit)

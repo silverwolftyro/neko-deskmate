@@ -96,10 +96,7 @@ rowid 是**两套独立序列**，合成一个整数会让其中一张表永远�
 
 from __future__ import annotations
 
-import shutil
 import sqlite3
-import tempfile
-import weakref
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -135,6 +132,10 @@ class HistoryReadError(Exception):
     """
 
 
+class HistoryTemporarilyUnavailable(HistoryReadError):
+    """投影暂时读不了；保留游标，下轮重试，不永久弃用。"""
+
+
 #: 算"工具执行结果"的 item 类型。其余（reasoning / agentMessage / userMessage）
 #: 是对话内容，读了也没有 role 可落。
 _OUTCOME_TYPES = ("commandExecution", "fileChange")
@@ -167,10 +168,6 @@ def history_db_path(codex_home: Any) -> Path | None:
     return found[0] if found else None
 
 
-class _TempCopyConnection(sqlite3.Connection):
-    """可被 weakref 的连接，用于在对象回收时删掉私有 WAL 副本。"""
-
-
 def _sqlite_uri(path: Path, query: str) -> str:
     uri_path = quote(path.as_posix(), safe='/:')
     if uri_path.startswith("//"):
@@ -188,25 +185,16 @@ def _connect(path: Path) -> sqlite3.Connection:
     而 `immutable=1` 在**有** `-wal` 的库上会整个忽略 WAL（直接 `no such table`），
     所以两种模式按 `-wal` 在不在选，不能只用一个。
 
-    WAL 存在但 SHM 缺失（崩溃恢复形态）时，`mode=ro` 仍会新建 SHM。此时把
-    DB+WAL 复制到私有临时目录再读，副作用只落在副本上。
+    WAL 存在但 SHM 缺失（崩溃恢复形态）时，`mode=ro` 仍会新建 SHM。此时
+    **不再复制整库**：临时副本没有磁盘上限，也无法保证 DB/WAL 是同一快照。
+    抛暂时不可用，让调用方保留游标下轮重试；持续不可用时会按既有逻辑改走
+    rollout tail。
     """
     wal = path.with_name(path.name + "-wal")
     shm = path.with_name(path.name + "-shm")
     if wal.is_file() and not shm.is_file():
-        temp_dir = Path(tempfile.mkdtemp(prefix="neko-codex-history-"))
-        try:
-            copied = temp_dir / path.name
-            shutil.copy2(path, copied)
-            shutil.copy2(wal, copied.with_name(copied.name + "-wal"))
-            connection = sqlite3.connect(
-                _sqlite_uri(copied, "mode=ro"), uri=True,
-                factory=_TempCopyConnection)
-        except Exception:
-            shutil.rmtree(temp_dir, ignore_errors=True)
-            raise
-        weakref.finalize(connection, shutil.rmtree, temp_dir, True)
-        return connection
+        raise HistoryTemporarilyUnavailable(
+            "WAL 存在但 SHM 缺失，跳过临时整库复制，等待 Codex 重建或改走 rollout")
     if wal.is_file():
         return sqlite3.connect(_sqlite_uri(path, "mode=ro"), uri=True)
     return sqlite3.connect(_sqlite_uri(path, "immutable=1"), uri=True)
@@ -339,6 +327,8 @@ def current_cursor(db_path: Any) -> tuple[int, int]:
         return 0, 0
     try:
         connection = _connect(path)
+    except HistoryTemporarilyUnavailable:
+        raise
     except sqlite3.Error:
         return 0, 0
     try:
@@ -443,7 +433,7 @@ def projection_state(db_path: Any) -> dict[str, int]:
         return {}
     try:
         connection = _connect(path)
-    except sqlite3.Error:
+    except (sqlite3.Error, HistoryTemporarilyUnavailable):
         return {}
     try:
         connection.row_factory = sqlite3.Row
@@ -486,6 +476,8 @@ def probe(db_path: Any) -> str:
         return f"投影文件不在：{path}"
     try:
         connection = _connect(path)
+    except HistoryTemporarilyUnavailable:
+        raise
     except sqlite3.Error as exc:
         return f"投影打不开（{type(exc).__name__}）：{exc}"
     try:
@@ -535,6 +527,7 @@ __all__ = [
     "DEFAULT_HISTORY_DB",
     "MAX_ROWS",
     "HistoryReadError",
+    "HistoryTemporarilyUnavailable",
     "current_cursor",
     "history_db_path",
     "iter_history_dbs",

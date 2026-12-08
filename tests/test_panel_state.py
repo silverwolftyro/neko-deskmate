@@ -124,6 +124,7 @@ def test_auto_review_enabled_without_signature_is_danger() -> None:
     item = next(a for a in state["attention"] if "自动审查" in a["title"])
     assert item["tone"] == "danger"
     assert item["action"] == "approval_authorize"
+    assert item["action_scopes"] == "auto_review"
 
 
 def test_signed_auto_review_produces_no_attention() -> None:

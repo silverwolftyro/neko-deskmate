@@ -86,12 +86,14 @@ from ..events import (
 )
 from .codex_history import (
     HistoryReadError,
+    HistoryTemporarilyUnavailable,
     current_cursor,
     history_db_path,
     probe,
     read_new_history_events,
     stale_note,
 )
+from .file_window import FileWindow, parse_timestamp, sort_events_chronologically
 
 # 单轮最多读 1 MiB，避免巨型转录/rollout 一次读入内存。
 JSONL_READ_MAX_BYTES = 1024 * 1024
@@ -255,7 +257,7 @@ def _events_of(record: dict[str, Any],
         session = _text(payload.get("session_id"))
         cwd = _text(payload.get("cwd"))
         if session and cwd and cwd_cache is not None:
-            cwd_cache.remember(session, cwd)
+            cwd_cache.remember(session, cwd, parse_timestamp(ts))
         return []
 
     if outer == "turn_context":
@@ -390,21 +392,27 @@ class CwdCache:
 
     def __init__(self) -> None:
         self._by_session: dict[str, str] = {}
+        self._ts_by_session: dict[str, float] = {}
         self._last: str = ""
         self._last_session: str = ""
 
     def copy(self) -> "CwdCache":
         copied = CwdCache()
         copied._by_session = self._by_session.copy()
+        copied._ts_by_session = self._ts_by_session.copy()
         copied._last = self._last
         copied._last_session = self._last_session
         return copied
 
-    def remember(self, session: str, cwd: str) -> None:
+    def remember(self, session: str, cwd: str, ts: float | None = None) -> None:
         if session and cwd:
+            if ts is not None and session in self._ts_by_session and ts < self._ts_by_session[session]:
+                return
             self._by_session[session] = cwd
             self._last = cwd
             self._last_session = session
+            if ts is not None:
+                self._ts_by_session[session] = ts
 
     def remember_last(self, cwd: str) -> None:
         if cwd:
@@ -451,6 +459,7 @@ class CodexAdapter:
             str(p) for p in iter_rollout_files(self.sessions_dir))
         self._initialized: set[str] = set()
         self._cwd = CwdCache()
+        self._file_window = FileWindow()
         self._logger = logger
         #: 见过的新格式文件数（``.jsonl.zst``）。只增不减，用来让
         #: ``unreadable_note`` 报一次实话——见那边的说明。
@@ -462,6 +471,7 @@ class CodexAdapter:
         #: 全局收单个整数会让新会话被永久过滤（codex_history 模块 docstring
         #: 「游标是 rowid」那节）。
         self._history_cursor: tuple[int, int] = (0, 0)
+        self._history_cursor_pending = False
         #: 投影路径。None = 这台机器上没有（那 jsonl tail 是唯一的路）。
         self._history_db = history_db_path(self.sessions_dir.parent)
         #: 投影结构性不可用（打不开 / 缺表 / 形状不对）。**构造时探一次**，
@@ -472,21 +482,28 @@ class CodexAdapter:
         self._empty_history_polls = 0
         self._last_rollout_signature = self._rollout_signature()
         if self._history_db is not None:
-            why = probe(self._history_db)
-            if why:
-                self._history_broken = True
-                self._history_note = f"Codex 历史投影不可用，已改走 rollout tail：{why}"
+            try:
+                why = probe(self._history_db)
+            except HistoryTemporarilyUnavailable as exc:
+                self._history_cursor_pending = True
+                self._history_note = f"Codex 历史投影暂时读不了，下轮重试：{exc}"
                 if self._logger is not None:
-                    self._logger.warning(
-                        "Codex 历史投影不可用，已弃用改走 rollout tail：{}", why)
+                    self._logger.warning("%s", self._history_note)
             else:
-                # **跳过已有历史**（2026-11-30 真机抓到，见
-                # `codex_history.current_cursor`）：游标从 0 开始会让每次
-                # 插件启动都把投影里全部历史当新事件重播——本机 63 个历史
-                # 会话在一轮 poll 里全部重播，用户看到几十条假警报。
-                # jsonl 那条路早就做了「启动时已存在的文件从末尾开始」
-                # （本类的 `_seen_at_startup`），投影这条路补齐同一个口径。
-                self._history_cursor = current_cursor(self._history_db)
+                if why:
+                    self._history_broken = True
+                    self._history_note = f"Codex 历史投影不可用，已改走 rollout tail：{why}"
+                    if self._logger is not None:
+                        self._logger.warning(
+                            "Codex 历史投影不可用，已弃用改走 rollout tail：{}", why)
+                else:
+                    # **跳过已有历史**（2026-11-30 真机抓到，见
+                    # `codex_history.current_cursor`）：游标从 0 开始会让每次
+                    # 插件启动都把投影里全部历史当新事件重播——本机 63 个历史
+                    # 会话在一轮 poll 里全部重播，用户看到几十条假警报。
+                    # jsonl 那条路早就做了「启动时已存在的文件从末尾开始」
+                    # （本类的 `_seen_at_startup`），投影这条路补齐同一个口径。
+                    self._history_cursor = current_cursor(self._history_db)
 
     def available(self) -> bool:
         return self.sessions_dir.is_dir()
@@ -535,9 +552,21 @@ class CodexAdapter:
             state["history_broken"] = True
             state["history_note"] = "Codex 历史投影文件已被删除，已改走 rollout tail"
             return []
+        if state["history_cursor_pending"]:
+            try:
+                state["history_cursor"] = current_cursor(self._history_db)
+            except HistoryTemporarilyUnavailable:
+                return []
+            state["history_cursor_pending"] = False
         try:
             events, new_items, new_turns = read_new_history_events(
                 self._history_db, *state["history_cursor"])
+        except HistoryTemporarilyUnavailable as exc:
+            if self._logger is not None:
+                self._logger.warning(
+                    "Codex 历史投影暂时读不了，下轮重试（{}）：{}",
+                    type(exc).__name__, exc)
+            return []
         except sqlite3.OperationalError as exc:
             message = str(exc).lower()
             if any(word in message for word in ("locked", "busy", "i/o", "io error")):
@@ -576,7 +605,9 @@ class CodexAdapter:
             "offsets": self._offsets.copy(),
             "initialized": self._initialized.copy(),
             "cwd": self._cwd.copy(),
+            "file_window": self._file_window.copy(),
             "history_cursor": self._history_cursor,
+            "history_cursor_pending": self._history_cursor_pending,
             "history_broken": self._history_broken,
             "history_note": self._history_note,
             "empty_history_polls": self._empty_history_polls,
@@ -606,7 +637,7 @@ class CodexAdapter:
                 state["warnings"].append(state["history_note"])
                 events.extend(self._poll_rollouts(max_files, state))
         self._note_compressed(state)
-        filled = state["cwd"].fill(events)
+        filled = state["cwd"].fill(sort_events_chronologically(events))
         committed = False
 
         def commit() -> None:
@@ -616,7 +647,9 @@ class CodexAdapter:
             self._offsets = state["offsets"]
             self._initialized = state["initialized"]
             self._cwd = state["cwd"]
+            self._file_window = state["file_window"]
             self._history_cursor = state["history_cursor"]
+            self._history_cursor_pending = state["history_cursor_pending"]
             self._history_broken = state["history_broken"]
             self._history_note = state["history_note"]
             self._empty_history_polls = state["empty_history_polls"]
@@ -635,7 +668,9 @@ class CodexAdapter:
         events: list[UnifiedEvent] = []
         offsets = state["offsets"]
         initialized = state["initialized"]
-        for path in iter_rollout_files(self.sessions_dir)[:max_files]:
+        paths = state["file_window"].select(
+            iter_rollout_files(self.sessions_dir), max_files)
+        for path in paths:
             key = str(path)
             old_offset = offsets.get(key)
             old_initialized = key in initialized

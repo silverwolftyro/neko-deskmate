@@ -568,6 +568,10 @@ def _expand(path_value: object) -> Path | None:
     return Path(os.path.expanduser(os.path.expandvars(text)))
 
 
+MINE_ROOTS_MAX = 32
+MINE_ROOT_MAX_CHARS = 1024
+
+
 def _normalize_root(text: str) -> str:
     """把用户手敲的根目录归一成一种：``/`` → ``\\``，去末尾分隔符。
 
@@ -3994,15 +3998,31 @@ class AgentDeskmatePlugin(NekoPluginBase):
         就归到不同的盘里去（可能只匹配一个子目录，也可能匹配整个 C:）。
         顺带 ``"/"`` 也因为后面的 ``or text`` 逃过归一化，原样存成 ``/``。
         """
-        raw = roots if isinstance(roots, list) else []
+        if roots is None:
+            raw: list[Any] = []
+        elif isinstance(roots, list):
+            raw = roots
+        else:
+            return Err(SdkError("目录声明必须是列表；空列表等于撤销声明。"))
         cleaned: list[str] = []
         for item in raw:
-            text = str(item or "").strip()
+            if not isinstance(item, str):
+                return Err(SdkError("目录声明里的每一项都必须是路径字符串。"))
+            text = item.strip()
             if not text:
                 continue
+            if len(text) > MINE_ROOT_MAX_CHARS:
+                return Err(SdkError(
+                    f"单个目录路径过长（上限 {MINE_ROOT_MAX_CHARS} 字）。"))
+            if "\x00" in text:
+                return Err(SdkError("目录路径不能包含 NUL 字符。"))
+            if not Path(text).is_absolute():
+                return Err(SdkError(f"目录必须是绝对路径：{text}"))
             path = _normalize_root(text)
             if path not in cleaned:
                 cleaned.append(path)
+        if len(cleaned) > MINE_ROOTS_MAX:
+            return Err(SdkError(f"目录声明最多 {MINE_ROOTS_MAX} 条。"))
         # 不存在的目录也收：用户可能先声明、后建目录。
         # 但**不**帮它 expanduser/expandvars——那会让配置里出现
         # 一个用户没写过的路径，回来看时不认得。
@@ -4265,10 +4285,12 @@ class AgentDeskmatePlugin(NekoPluginBase):
         want = bool(enabled)
         if want:
             config = await self._plugin_config()
-            if not _has_model_key(config):
+            connection = resolve_model_config(config, purpose="review")
+            reviewer = AutoReviewer(enabled=True, **connection)
+            gap = reviewer.missing()
+            if gap:
                 return Err(SdkError(
-                    "没配 API key，送审需要模型接一轮——那是花 key 的。"
-                    "先在「AI 解释（可选）」里填 key，再来开这个。"))
+                    f"审查配置不完整：{gap}。先在「AI 解释（可选）」里补完整连接，再来开这个。"))
         try:
             await self.config.set("agent_deskmate.auto_review.enabled",
                                   want, timeout=5.0)
