@@ -85,17 +85,20 @@ def test_roots_entry_rejects_relative_and_non_list_values() -> None:
     assert host.config.values == {}
 
 
-def test_roots_entry_enforces_count_and_length_limits() -> None:
+def test_roots_entry_enforces_count_and_length_limits(tmp_path) -> None:
     host = _host()
-    too_many = [rf"D:\dir{index}" for index in range(MINE_ROOTS_MAX + 1)]
+    too_many = [str(tmp_path / f"dir{index}") for index in range(MINE_ROOTS_MAX + 1)]
     assert "最多" in str(asyncio.run(host.settings_set_roots(too_many)))
-    too_long = "D:\\" + "a" * MINE_ROOT_MAX_CHARS
+    too_long = str(tmp_path / ("a" * MINE_ROOT_MAX_CHARS))
     assert "过长" in str(asyncio.run(host.settings_set_roots([too_long])))
     assert host.config.values == {}
 
 
-def test_roots_entry_accepts_absolute_paths_and_normalizes() -> None:
+def test_roots_entry_accepts_absolute_paths_and_normalizes(tmp_path) -> None:
     host = _host()
-    result = asyncio.run(host.settings_set_roots(["D:/demo/", "D:\\demo", ""]))
-    assert host.config.values["agent_deskmate.mine.roots"] == ["D:\\demo"]
+    result = asyncio.run(host.settings_set_roots([
+        str(tmp_path / "demo") + "/", str(tmp_path / "demo"), "",
+    ]))
+    expected = str(tmp_path / "demo")
+    assert host.config.values["agent_deskmate.mine.roots"] == [expected]
     assert "已保存" in str(result)
