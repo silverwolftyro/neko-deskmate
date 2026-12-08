@@ -212,6 +212,7 @@ class SessionState:
     # 已播过主通知的 incident；同一次失败不再补一条“出事了”。
     reported_incidents: set[tuple[str, str]] = field(default_factory=set)
     failure_notified: dict[tuple[str, str], float] = field(default_factory=dict)
+    # 每个 incident 是否已获得语音资格；成功恢复时按 key 清除。
     failure_voice_at: dict[tuple[str, str], float] = field(default_factory=dict)
     last_failure_voice_at: float = 0.0
     # 转录 system error 与网关同一模型请求过去重。
@@ -819,9 +820,7 @@ class ProgressTracker:
                         and signal.at - last < self._config.fail_coalesce_seconds):
                     continue
                 state.light = Light.ERROR
-                voice = (state.last_failure_voice_at == 0.0
-                         or signal.at - state.last_failure_voice_at
-                         >= self._config.fail_coalesce_seconds)
+                voice = self._failure_voice_allowed(state, key, signal.at)
                 notice = self._emit(
                     state, signal.at,
                     role=Role.OUTCOME, light=Light.ERROR,
@@ -844,6 +843,16 @@ class ProgressTracker:
                         state.last_failure_voice_at = signal.at
         return notices
 
+    def _failure_voice_allowed(self, state: SessionState,
+                               key: tuple[str, str], at: float) -> bool:
+        """同一 incident 只给一次语音资格；会话级冷却仍然生效。"""
+        return (
+            key not in state.failure_voice_at
+            and (state.last_failure_voice_at == 0.0
+                 or at - state.last_failure_voice_at
+                 >= self._config.fail_coalesce_seconds)
+        )
+
     def _confirm_failures(self, state: SessionState,
                           now: float) -> list[Notice]:
         """确认窗口过了还没恢复的失败，才发一条主通知。"""
@@ -859,8 +868,7 @@ class ProgressTracker:
             # 同一 incident 已经报过“兜圈子”，不再补一条“出事了”。
             if key in state.reported_incidents:
                 continue
-            voice = (state.last_failure_voice_at == 0.0
-                     or now - state.last_failure_voice_at >= cfg.fail_coalesce_seconds)
+            voice = self._failure_voice_allowed(state, key, now)
             notice = self._emit(
                 state, now,
                 role=Role.OUTCOME, light=Light.ERROR,
@@ -986,8 +994,8 @@ class ProgressTracker:
         state.light = Light.WAITING
         if kind == "plan_review":
             headline = f"{self._who(state)} 计划已写好"
-            detail = "请回到 Claude Code 审阅计划，确认后再继续"
-            spoken = self._says(state, "计划写好了，回到 Claude Code 审阅吧。")
+            detail = "请在审批卡或 Hub 中审核计划，确认后再继续"
+            spoken = self._says(state, "计划写好了，请在审批卡或 Hub 中审核吧。")
         elif kind == "question":
             headline = f"{self._who(state)} 有问题等你回答"
             detail = "请回到 Claude Code 回答它的问题"

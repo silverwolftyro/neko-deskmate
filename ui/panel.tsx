@@ -1,4 +1,5 @@
 import {
+  Accordion,
   ActionButton,
   Alert,
   Button,
@@ -6,11 +7,15 @@ import {
   EmptyState,
   Field,
   Grid,
+  Input,
   Inline,
   Page,
+  PasswordInput,
+  Select,
   Stack,
   StatCard,
   StatusBadge,
+  Switch,
   Tabs,
   Text,
   Textarea,
@@ -166,6 +171,21 @@ type DeskmateState = {
   broadcast_review?: boolean
   broadcast_review_available?: boolean
   broadcast_review_stats?: Record<string, number>
+  // 模型连接。只存配置状态与连接信息，绝不返回 key。
+  model?: {
+    enabled?: boolean
+    configured?: boolean
+    model?: string
+    protocol?: string
+    base_url?: string
+    missing?: string
+  }
+  // 通知设置。
+  notifications?: {
+    boundary_notify?: boolean
+    failure_profile?: string
+    voice?: boolean
+  }
   session_count?: number
   last_broadcast_at?: number
   sessions?: SessionRow[]
@@ -244,6 +264,17 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   // Tabs 的 activeId 是受控的：状态页的「去声明」要能把它切到设置页。
   // （原来用 querySelector 猜 data-neko-tab，Tabs 没这个属性，点了没反应。）
   const [tab, setTab] = useLocalState("tabs:deskmate", "status")
+  // 模型连接表单。
+  const [savingModel, setSavingModel] = useLocalState("saving_model", false)
+  const [testingModel, setTestingModel] = useLocalState("testing_model", false)
+  const [apiKeyDraft, setApiKeyDraft] = useState("")
+  const [modelProtocol, setModelProtocol] = useState("")
+  const [modelBaseUrl, setModelBaseUrl] = useState("")
+  const [modelName, setModelName] = useState("")
+  const [editingModel, setEditingModel] = useState(false)
+  // 通知设置。
+  const [savingNotifications, setSavingNotifications] = useLocalState("saving_notifications", false)
+  const [savingVoice, setSavingVoice] = useLocalState("saving_voice", false)
 
   const hasAction = (id: string): boolean =>
     (props.actions || []).some(
@@ -526,6 +557,118 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     } finally {
       setProbing(false)
     }
+  }
+
+  const onSetNotifications = async (params: Record<string, any>) => {
+    setSavingNotifications(true)
+    try {
+      await props.api.call(
+        "settings_set_notifications",
+        params,
+        { userInitiated: true },
+      )
+      await props.api.refresh()
+      toast.success(t("panel.settings.saved", { defaultValue: "已保存" }))
+    } catch (err: any) {
+      toast.error(String(err && err.message ? err.message : err))
+    } finally {
+      setSavingNotifications(false)
+    }
+  }
+
+  const onSetVoice = async (want: boolean) => {
+    setSavingVoice(true)
+    try {
+      await props.api.call(
+        "settings_set_voice",
+        { voice: want },
+        { userInitiated: true },
+      )
+      await props.api.refresh()
+      toast.success(t("panel.settings.saved", { defaultValue: "已保存" }))
+    } catch (err: any) {
+      toast.error(String(err && err.message ? err.message : err))
+    } finally {
+      setSavingVoice(false)
+    }
+  }
+
+  const onSaveModelConnection = async () => {
+    setSavingModel(true)
+    try {
+      const params: Record<string, any> = {
+        protocol: modelProtocol,
+        base_url: modelBaseUrl,
+        model: modelName,
+      }
+      if (apiKeyDraft) {
+        params.api_key = apiKeyDraft
+      }
+      const res: any = await props.api.call(
+        "settings_set_model_connection",
+        params,
+        { userInitiated: true },
+      )
+      setApiKeyDraft("")
+      await props.api.refresh()
+      setEditingModel(false)
+      toast.success(res?.message || t("panel.settings.saved", { defaultValue: "已保存" }))
+    } catch (err: any) {
+      toast.error(String(err && err.message ? err.message : err))
+    } finally {
+      setSavingModel(false)
+    }
+  }
+
+  const onClearModelApiKey = async () => {
+    const ok = await confirm({
+      title: "清除模型密钥？",
+      message: "清除后，AI 解释、猫娘复述与自动审查会停止；审批和文字播报不受影响。",
+      confirmLabel: "清除",
+    })
+    if (!ok) return
+    setSavingModel(true)
+    try {
+      await props.api.call(
+        "settings_set_model_connection",
+        { clear_api_key: true },
+        { userInitiated: true },
+      )
+      await props.api.refresh()
+      toast.success(t("panel.settings.saved", { defaultValue: "已保存" }))
+    } catch (err: any) {
+      toast.error(String(err && err.message ? err.message : err))
+    } finally {
+      setSavingModel(false)
+    }
+  }
+
+  const onTestModel = async () => {
+    setTestingModel(true)
+    try {
+      const res: any = await props.api.call(
+        "model_test",
+        {},
+        { userInitiated: true },
+      )
+      const msg =
+        res && typeof res === "object" && "message" in res
+          ? String((res as any).message)
+          : t("panel.settings.model_test_done", { defaultValue: "连接正常。" })
+      toast.success(msg)
+    } catch (err: any) {
+      toast.error(String(err && err.message ? err.message : err))
+    } finally {
+      setTestingModel(false)
+    }
+  }
+
+  const onReconfigureModel = () => {
+    setModelProtocol(state.model?.protocol || "openai")
+    setModelBaseUrl(state.model?.base_url || "")
+    setModelName(state.model?.model || "")
+    setApiKeyDraft("")
+    setEditingModel(true)
   }
 
   // ── 状态页 ─────────────────────────────────────────────────────────────
@@ -989,414 +1132,275 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   // ── 设置页 ─────────────────────────────────────────────────────────────
   const settingsTab = (
     <Stack gap="md">
-      <Card title={t("panel.settings.roots", { defaultValue: "你自己的目录" })}>
+      <Card title={t("panel.settings.notifications", { defaultValue: "通知与播报" })}>
         <Stack gap="sm">
-          <Field
-            label={t("panel.settings.roots", { defaultValue: "你自己的目录" })}
-            help={t("panel.settings.roots_help", {
-              defaultValue:
-                "落在这些目录里的会话，播报会说「你自己开的」。留空则高危通知显示「发起者未知」。一行一个。",
-            })}
-          >
-            <Textarea
-              value={rootsDraft}
-              placeholder={t("panel.settings.roots_placeholder", {
-                defaultValue: "D:\\demo",
-              })}
-              onChange={(v: string) => setRootsDraft(v)}
-            />
-          </Field>
-          {hasAction("settings_set_roots") ? (
-            <Button
-              tone="primary"
-              disabled={!running || savingRoots}
-              onClick={onSaveRoots}
-            >
-              {t("panel.settings.save", { defaultValue: "保存" })}
-            </Button>
-          ) : null}
-        </Stack>
-      </Card>
-
-      <Card title={t("panel.settings.speak", { defaultValue: "播报方式" })}>
-        <Stack gap="sm">
-          {/* 两个按钮而不是下拉：只有两个值，而且当前值要一眼看得出来。
-              下拉默认显示当前值，用户分不清"这是设置"还是"这是状态"。 */}
           <Inline gap="sm">
             {hasAction("settings_set_speak") ? (
               <>
-            <Button
-              tone={state.speak ? "default" : "primary"}
-              disabled={!running || savingSpeak || state.speak === true}
-              onClick={() => {
-                onSetSpeak(false)
-              }}
-            >
-              {t("panel.settings.speak.off", { defaultValue: "只出文字" })}
-            </Button>
-            <Button
-              tone={state.speak ? "primary" : "default"}
-              disabled={!running || savingSpeak || !state.speak_available}
-              onClick={() => {
-                onSetSpeak(true)
-              }}
-            >
-              {t("panel.settings.speak.on", { defaultValue: "让猫娘说一说" })}
-            </Button>
+                <Button
+                  tone={state.speak ? "default" : "primary"}
+                  disabled={!running || savingSpeak || state.speak === true}
+                  onClick={() => onSetSpeak(false)}
+                >
+                  {t("panel.settings.speak.off", { defaultValue: "只出文字" })}
+                </Button>
+                <Button
+                  tone={state.speak ? "primary" : "default"}
+                  disabled={!running || savingSpeak || !state.speak_available}
+                  onClick={() => onSetSpeak(true)}
+                >
+                  {t("panel.settings.speak.on", { defaultValue: "让猫娘说一说" })}
+                </Button>
               </>
             ) : null}
           </Inline>
-          <StatusBadge
-            tone={state.speak ? "success" : "default"}
-            label={state.speak
-              ? t("panel.settings.speak.on", { defaultValue: "让猫娘说一说" })
-              : t("panel.settings.speak.off", { defaultValue: "只出文字" })}
-          />
           <Text>
             {t("panel.settings.speak_help", {
-              defaultValue:
-                "「让猫娘说一说」= 每条播报让主模型接一轮，用她自己的话复述。"
-                + "原文照旧上屏，所以语音漏了你也看得见。",
+              defaultValue: "「让猫娘说一说」会让主模型复述一遍；原文始终上屏。没配 key 时只能只出文字。",
             })}
           </Text>
-          {/* 没配 key 时必须说清为什么点不了——红线 3。 */}
-          {!state.speak_available ? (
+          {state.speak && !state.speak_available ? (
             <Alert
               tone="warning"
-              message={t("panel.settings.speak_need_key", {
-                defaultValue:
-                  "没配 API key，只能用「只出文字」——让猫娘复述需要主模型接一轮。"
-                  + "去上面填 key。",
+              message={t("panel.settings.speak_enabled_without_key", {
+                defaultValue: "猫娘复述还开着，但模型密钥不可用，所以目前只会出文字。",
               })}
             />
           ) : null}
-          <Text>
-            {t("panel.settings.speak_voice_note", {
-              defaultValue:
-                "它不保证语音：那一轮话会不会被念出来，取决于你在 N.E.K.O 里"
-                + "有没有开角色语音。插件只能让她开口，不能让她出声。",
-            })}
-          </Text>
-          {/* 30 秒限制必须写在明面上。2026-11-26 真机：用户连着点三次，
-              后两次被静默挡下，聊天框里只剩文字没有声音，看着像"该说的没说"。
-              用户的裁决是限制保留、但不许静默——所以它是常驻文案，不是注释。 */}
-          <Alert
-            tone="info"
-            message={t("panel.settings.speak_cooldown", {
-              defaultValue:
-                "有 30 秒的时间限制：30 秒内不会重复让她说，只把文字留在聊天窗。"
-                + "这是为了绕开宿主前端一个连发声响会弄坏音频的问题。",
-            })}
-          />
+          {hasAction("settings_set_notifications") ? (
+            <Stack gap="sm">
+              <Switch
+                checked={state.notifications?.boundary_notify ?? true}
+                label={t("panel.settings.boundary_notify", { defaultValue: "完成播报" })}
+                disabled={!running || savingNotifications}
+                onChange={(value: boolean) => onSetNotifications({ boundary_notify: value })}
+              />
+              <Field
+                label={t("panel.settings.failure_profile", { defaultValue: "失败提醒档位" })}
+                help={t("panel.settings.failure_profile_help", {
+                  defaultValue: "轻度默认不打断正常试错；中度提醒兜圈子；重度更早标红。",
+                })}
+              >
+                <Select
+                  value={state.notifications?.failure_profile || "light"}
+                  disabled={!running || savingNotifications}
+                  options={[
+                    { label: t("panel.settings.failure_profile.light", { defaultValue: "轻度（推荐）" }), value: "light" },
+                    { label: t("panel.settings.failure_profile.medium", { defaultValue: "中度" }), value: "medium" },
+                    { label: t("panel.settings.failure_profile.heavy", { defaultValue: "重度" }), value: "heavy" },
+                  ]}
+                  onChange={(value: string) => onSetNotifications({ failure_profile: value })}
+                />
+              </Field>
+              <Switch
+                checked={state.notifications?.voice ?? true}
+                label={t("panel.settings.voice", { defaultValue: "语音提醒" })}
+                disabled={!running || savingNotifications || !state.api_key_set}
+                onChange={(value: boolean) => onSetNotifications({ voice: value })}
+              />
+            </Stack>
+          ) : null}
         </Stack>
       </Card>
 
-      {hasAction("settings_set_explain_context") ? (
-        <Card
-          title={t("panel.settings.explain_context", {
-            defaultValue: "解释时参考任务上下文",
-          })}
-        >
-          <Stack gap="sm">
-            <Inline gap="sm">
-              <Button
-                tone={state.explain_include_context ? "default" : "primary"}
-                disabled={!running || savingExplainContext || state.explain_include_context !== true}
-                onClick={() => onSetExplainContext(false)}
-              >
-                {t("panel.settings.explain_context.off", {
-                  defaultValue: "关闭，不读取对话记录",
-                })}
-              </Button>
-              <Button
-                tone={state.explain_include_context ? "primary" : "default"}
-                disabled={!running || savingExplainContext || state.explain_include_context === true}
-                onClick={() => onSetExplainContext(true)}
-              >
-                {t("panel.settings.explain_context.on", {
-                  defaultValue: "已开启，解释时参考任务上下文",
-                })}
-              </Button>
-            </Inline>
-            <StatusBadge
-              tone={state.explain_include_context ? "success" : "default"}
-              label={
-                state.explain_include_context
-                  ? t("panel.settings.explain_context.on", {
-                      defaultValue: "已开启，解释时参考任务上下文",
-                    })
-                  : t("panel.settings.explain_context.off", {
-                      defaultValue: "关闭，不读取对话记录",
-                    })
-              }
-            />
-            <Text>
-              {t("panel.settings.explain_context_help", {
-                defaultValue:
-                  "支持 Claude Code 与 Codex。开启后，解释时会参考你最近的消息和 Agent 调用前的说明（各最多 500 字）；不保存、不缓存、不写盘。关闭时不读取对话记录。",
-              })}
-            </Text>
-          </Stack>
-        </Card>
-      ) : null}
+      <Card title={t("panel.settings.ai", { defaultValue: "AI 解释（可选）" })}>
+        <Stack gap="sm">
+          <Text>
+            {t("panel.settings.ai_help", {
+              defaultValue: "不配 key 也能用：审批、状态与文字播报不受影响。只有 AI 解释、猫娘复述和自动审查需要模型。",
+            })}
+          </Text>
+          <StatusBadge
+            tone={state.api_key_set ? "success" : "warning"}
+            label={state.api_key_set
+              ? t("panel.settings.model_configured", { defaultValue: "已配置，AI 功能可用" })
+              : t("panel.settings.model_unconfigured", { defaultValue: "未配置，AI 功能不可用" })}
+          />
+          {state.model?.missing && !state.api_key_set ? (
+            <Text>{String(state.model.missing)}</Text>
+          ) : null}
 
-      {/* B11：让模型先过一遍，不值一提的就不播。
-          设计依据（2026-11-26 实测 120 条删除命中）：L0 判出 69 条【警告】，
-          其中 59 条目标是工作区内的相对路径——agent 在自己项目里清理。
-          这类播报每条都要人看一眼，看多了就是"见到红条就点确认"。
-          铁律：只有模型明确说 low+allow 才不播；任何失败照旧播；
-          【严重】永远不送审。 */}
-      {hasAction("settings_set_broadcast_review") ? (
-        <Card
-          title={t("panel.settings.broadcast_review", {
-            defaultValue: "先审一遍再播",
-          })}
-        >
-          <Stack gap="sm">
+          {!state.api_key_set || editingModel ? (
+            hasAction("settings_set_model_connection") ? (
+              <Stack gap="sm">
+                <Field label={t("panel.settings.model_protocol", { defaultValue: "接口类型" })}>
+                  <Select
+                    value={modelProtocol || "openai"}
+                    disabled={!running || savingModel}
+                    options={[
+                      { label: "OpenAI 兼容", value: "openai" },
+                      { label: "Anthropic", value: "anthropic" },
+                    ]}
+                    onChange={(value: string) => setModelProtocol(value)}
+                  />
+                </Field>
+                <Field
+                  label={t("panel.settings.model_base_url", { defaultValue: "接口地址" })}
+                  help={t("panel.settings.model_base_url_help", {
+                    defaultValue: "只填服务根地址，末尾不要带 /v1 或 /chat/completions。",
+                  })}
+                >
+                  <Input
+                    value={modelBaseUrl}
+                    placeholder="https://api.deepseek.com"
+                    disabled={!running || savingModel}
+                    onChange={(value: string) => setModelBaseUrl(value)}
+                  />
+                </Field>
+                <Field label={t("panel.settings.model_name", { defaultValue: "模型名称" })}>
+                  <Input
+                    value={modelName}
+                    placeholder="deepseek-chat"
+                    disabled={!running || savingModel}
+                    onChange={(value: string) => setModelName(value)}
+                  />
+                </Field>
+                <Field
+                  label={t("panel.settings.model_key", { defaultValue: "接口密钥" })}
+                  help={t("panel.settings.model_key_help", {
+                    defaultValue: "只填一次，建议、解释与审查共用。保存后不回显。",
+                  })}
+                >
+                  <PasswordInput
+                    value={apiKeyDraft}
+                    placeholder={state.api_key_set ? "留空保持不变" : "填写接口密钥"}
+                    disabled={!running || savingModel}
+                    onChange={(value: string) => setApiKeyDraft(value)}
+                  />
+                </Field>
+                <Inline gap="sm">
+                  <Button tone="primary" disabled={!running || savingModel} onClick={onSaveModelConnection}>
+                    {savingModel ? t("panel.settings.saving", { defaultValue: "保存中…" }) : t("panel.settings.save", { defaultValue: "保存" })}
+                  </Button>
+                  {editingModel ? (
+                    <Button disabled={savingModel} onClick={() => { setEditingModel(false); setApiKeyDraft("") }}>
+                      {t("panel.settings.cancel", { defaultValue: "取消" })}
+                    </Button>
+                  ) : null}
+                </Inline>
+              </Stack>
+            ) : null
+          ) : (
             <Inline gap="sm">
-              <Button
-                tone={state.broadcast_review ? "default" : "primary"}
-                disabled={
-                  !running ||
-                  savingReview ||
-                  state.broadcast_review === false
-                }
-                onClick={() => {
-                  onSetBroadcastReview(false)
-                }}
-              >
-                {t("panel.settings.broadcast_review.off", {
-                  defaultValue: "全部照旧播",
-                })}
+              <Button disabled={!running} onClick={onReconfigureModel}>
+                {t("panel.settings.model_edit", { defaultValue: "修改连接" })}
               </Button>
-              <Button
-                tone={state.broadcast_review ? "primary" : "default"}
-                disabled={
-                  !running ||
-                  savingReview ||
-                  !state.broadcast_review_available
-                }
-                onClick={() => {
-                  onSetBroadcastReview(true)
-                }}
-              >
-                {t("panel.settings.broadcast_review.on", {
-                  defaultValue: "让模型先审一遍",
-                })}
-              </Button>
+              {hasAction("model_test") ? (
+                <Button disabled={!running || testingModel} onClick={onTestModel}>
+                  {testingModel ? t("panel.settings.model_testing", { defaultValue: "测试中…" }) : t("panel.settings.model_test", { defaultValue: "测试连接" })}
+                </Button>
+              ) : null}
+              {hasAction("settings_set_model_connection") ? (
+                <Button disabled={!running || savingModel} onClick={onClearModelApiKey}>
+                  {t("panel.settings.model_clear", { defaultValue: "清除密钥" })}
+                </Button>
+              ) : null}
             </Inline>
-            <StatusBadge
-              tone={state.broadcast_review ? "success" : "default"}
-              label={
-                state.broadcast_review
-                  ? t("panel.settings.broadcast_review.on", {
-                      defaultValue: "让模型先审一遍",
-                    })
-                  : t("panel.settings.broadcast_review.off", {
-                      defaultValue: "全部照旧播",
-                    })
-              }
-            />
-            <Text>
-              {t("panel.settings.broadcast_review_help", {
-                defaultValue:
-                  "开着的时候，【警告】和【提示】两档会先送模型问一句"
-                  + "「这事值不值得说」。它认为不值一提的就不再播，"
-                  + "其余的照旧播。【严重】永远不送审。",
-              })}
-            </Text>
-            {/* 三个必须说清的点，缺一个就是假控件。 */}
-            <Alert
-              tone="info"
-              message={t("panel.settings.broadcast_review_scope", {
-                defaultValue:
-                  "压制的只有【警告】和【提示】。【严重】一条不动——"
-                  + "删到家目录、删到工作区外、目标说不清的，照样整行红字。",
-              })}
-            />
-            {/* 明说门槛：只有 key 与连通性。成本是事实不是警告——
-                要不要花是用户自己的取舍，不由插件替他紧张。 */}
-            <Alert
-              tone="info"
-              message={t("panel.settings.broadcast_review_cost", {
-                defaultValue:
-                  "要填 API key 才能用：送审走你自己的模型端点，"
-                  + "每一批最多 5 条、每条一次请求。填了 key 的日常情况下，"
-                  + "agent 在自己项目里清理这类不值一提的播报大部分会被压掉，"
-                  + "不用你一条条点过去。没有 key 这条路整个不存在，播报照旧。",
-              })}
-            />
-            <Alert
-              tone="info"
-              message={t("panel.settings.broadcast_review_failopen", {
-                defaultValue:
-                  "任何岔子都照旧播：没填 key、连不上模型、答得不像样、"
-                  + "它判「中等」或「高风险」——全部当没审过。"
-                  + "答得不像样时会按原样再问，最多 3 遍；3 遍都答不齐"
-                  + "就放弃，那几条照旧播。"
-                  + "只有它明确说「低风险 + 可以不说」才不播。"
-                  + "所以开着它不会让该说的变成不说。",
-              })}
-            />
-            {state.broadcast_review ? (
-              <Text>
-                {t("panel.settings.broadcast_review_stats", {
-                  defaultValue:
-                    "本次启动以来：送审 {submitted} 条，"
-                    + "压掉 {suppressed} 条，没审成 {failed} 条，"
-                    + "一共问了模型 {attempts} 遍。",
-                  submitted: String(
-                    (state.broadcast_review_stats || {}).submitted || 0,
-                  ),
-                  suppressed: String(
-                    (state.broadcast_review_stats || {}).suppressed || 0,
-                  ),
-                  failed: String(
-                    (state.broadcast_review_stats || {}).failed || 0,
-                  ),
-                  attempts: String(
-                    (state.broadcast_review_stats || {}).attempts || 0,
-                  ),
-                })}
-              </Text>
-            ) : null}
-            {!state.broadcast_review_available ? (
-              <Alert
-                tone="warning"
-                message={t("panel.settings.broadcast_review_need_key", {
-                  defaultValue:
-                    "没填 API key，用不了——送审走你自己的模型端点。"
-                    + "去下面填 key，日常那些不值一提的播报就能大部分压掉。",
-                })}
-              />
-            ) : null}
-          </Stack>
-        </Card>
-      ) : null}
+          )}
 
-      {/* 语音链调试入口。存在的理由：插件能自主触发的播报只有规则命中，
-          那条路的文本永远是「事件报告：<命令>」形状，指示会被包在里面，
-          她合理地当成命令文本——所以「让她按脚本说话」必须有一个能推
-          任意文本的口子，这就是那个口子。 */}
-      {hasAction("speak_test") ? (
-        <Card
-          title={t("panel.settings.speak_test", {
-            defaultValue: "让她念一句（调试）",
-          })}
-        >
+          {hasAction("settings_set_explain_context") ? (
+            <Switch
+              checked={state.explain_include_context === true}
+              label={t("panel.settings.explain_context", { defaultValue: "解释时参考任务上下文" })}
+              disabled={!running || savingExplainContext}
+              onChange={(value: boolean) => onSetExplainContext(value)}
+            />
+          ) : null}
+        </Stack>
+      </Card>
+
+      <Accordion title={t("panel.settings.advanced", { defaultValue: "高级设置" })} open={false}>
+        <Stack gap="md">
           <Stack gap="sm">
-            <Text>
-              {t("panel.settings.speak_test_help", {
-                defaultValue:
-                  "验证语音链用的。她会把这句话原样念出来，同时精确文字也留一份在聊天窗。"
-                  + "有 30 秒的时间限制，30 秒内不会重复让她说。",
-              })}
-            </Text>
+            <Text><strong>{t("panel.settings.roots", { defaultValue: "你自己的目录" })}</strong></Text>
             <Field
-              label={t("panel.settings.speak_test_label", {
-                defaultValue: "要她念的话",
+              label={t("panel.settings.roots", { defaultValue: "你自己的目录" })}
+              help={t("panel.settings.roots_help", {
+                defaultValue: "落在这些目录里的会话，播报会说「你自己开的」。一行一个。",
               })}
             >
               <Textarea
-                value={speakDraft}
-                placeholder={t("panel.settings.speak_test_placeholder", {
-                  defaultValue: "例如：已自动放行，这条命令只是打印一句话，风险很低。",
-                })}
-                onChange={(v: string) => setSpeakDraft(v)}
+                value={rootsDraft}
+                placeholder={t("panel.settings.roots_placeholder", { defaultValue: "D:\\demo" })}
+                onChange={(v: string) => setRootsDraft(v)}
               />
             </Field>
-            <Button
-              tone="primary"
-              disabled={!running || !state.api_key_set || speaking}
-              onClick={onSpeakTest}
-            >
-              {speaking
-                ? t("panel.settings.speak_test_running", {
-                    defaultValue: "在等她说完…",
-                  })
-                : t("panel.settings.speak_test_go", {
-                    defaultValue: "让她念",
-                  })}
-            </Button>
-            {!state.api_key_set ? (
-              <Alert
-                tone="warning"
-                message={t("panel.settings.speak_need_key", {
-                  defaultValue:
-                    "没配 API key，只能用「只出文字」——让猫娘复述需要主模型接一轮。"
-                    + "去上面填 key。",
-                })}
-              />
+            {hasAction("settings_set_roots") ? (
+              <Button tone="primary" disabled={!running || savingRoots} onClick={onSaveRoots}>
+                {t("panel.settings.save", { defaultValue: "保存" })}
+              </Button>
             ) : null}
           </Stack>
-        </Card>
-      ) : null}
 
-      {/* AgentHUD 视图调试入口（2026-11-27，ctx.create_view 首次接入）。
-          存在的理由：宿主没有通用的「跑入口」列表，而这条探针要**反复触发**
-          才有意义——要验的其中一条就是「已有视图时再 create 会怎样」。
-          放在自己面板里，那条实测才做得成。
-          它和审批卡是两条路：审批卡进聊天，视图进 AgentHUD 的插件内容页签。 */}
-      {hasAction("view_probe") ? (
-        <Card
-          title={t("panel.settings.view_probe", {
-            defaultValue: "AgentHUD 视图探针（调试）",
-          })}
-        >
+          {hasAction("settings_set_broadcast_review") ? (
+            <Stack gap="sm">
+              <Switch
+                checked={state.broadcast_review === true}
+                label={t("panel.settings.broadcast_review", { defaultValue: "先审一遍再播" })}
+                disabled={!running || savingReview || !state.broadcast_review_available}
+                onChange={(value: boolean) => onSetBroadcastReview(value)}
+              />
+              <Text>
+                {t("panel.settings.broadcast_review_help", {
+                  defaultValue: "【警告】和【提示】先送模型问一句值不值得说；【严重】永远不送审，任何失败照旧播。",
+                })}
+              </Text>
+              {!state.broadcast_review_available ? (
+                <Alert
+                  tone="warning"
+                  message={t("panel.settings.broadcast_review_need_key", {
+                    defaultValue: "未配置模型密钥，自动审查不可用。",
+                  })}
+                />
+              ) : null}
+            </Stack>
+          ) : null}
+
           <Stack gap="sm">
             <Text>
-              {t("panel.settings.view_probe_help", {
-                defaultValue:
-                  "在右侧「喵能力任务」里弹一张假审批卡（允许 / 拒绝 / 关掉），"
-                  + "用来验证 ctx.create_view：视图能不能弹出、按钮回调能不能拿到 args "
-                  + "并改卡片。它不对应任何真实请求，点哪个都不会影响 Claude Code。",
+              {t("panel.settings.advanced_current", {
+                defaultValue: "当前解释详细程度：{verbosity}；高风险警示：{warning}。",
+                verbosity: String(state.explain_verbosity || "standard"),
+                warning: String(state.warning_emphasis || "first_n"),
               })}
             </Text>
-            <Button onClick={onViewProbe} disabled={probing}>
-              {probing
-                ? t("panel.settings.view_probe_running", {
-                    defaultValue: "弹…",
-                  })
-                : t("panel.settings.view_probe_go", {
-                    defaultValue: "弹一个探针视图",
-                  })}
-            </Button>
+            <Text>
+              {t("panel.settings.advanced_hint", {
+                defaultValue: "更细的阈值与说明选项仍在插件管理器配置页；日常使用不需要动。",
+              })}
+            </Text>
           </Stack>
-        </Card>
-      ) : null}
-
-      <Card title={t("panel.settings.api_key", { defaultValue: "API key" })}>
-        <Stack gap="sm">
-          <StatusBadge
-            tone={state.api_key_set ? "success" : "warning"}
-            label={
-              state.api_key_set
-                ? t("panel.settings.api_key_set", { defaultValue: "已设置" })
-                : t("panel.settings.api_key_empty", { defaultValue: "未设置" })
-            }
-          />
-          <Text>
-            {t("panel.settings.api_key_help", {
-              defaultValue:
-                "只用于模型建议与自动审查。不写日志、不进卡片、不给模型看。要改请在插件管理器的「配置」页。",
-            })}
-          </Text>
         </Stack>
-      </Card>
+      </Accordion>
 
-      <Card
-        title={t("panel.settings.elsewhere", {
-          defaultValue: "其他设置",
-        })}
-      >
-        <Text>
-          {t("panel.settings.elsewhere_help", {
-            defaultValue:
-              "讲解程度、警示强度、自动审查等都在插件管理器的「配置」页。"
-              + "这里只放会直接影响「它看起来是否在工作」的那几项。",
-          })}
-        </Text>
-      </Card>
+      <Accordion title={t("panel.settings.debug", { defaultValue: "调试工具" })} open={false}>
+        <Stack gap="md">
+          {hasAction("speak_test") ? (
+            <Stack gap="sm">
+              <Text><strong>{t("panel.settings.speak_test", { defaultValue: "让她念一句（调试）" })}</strong></Text>
+              <Field label={t("panel.settings.speak_test_label", { defaultValue: "要她念的话" })}>
+                <Textarea
+                  value={speakDraft}
+                  placeholder={t("panel.settings.speak_test_placeholder", { defaultValue: "例如：已自动放行，这条命令只是打印一句话，风险很低。" })}
+                  onChange={(v: string) => setSpeakDraft(v)}
+                />
+              </Field>
+              <Button tone="primary" disabled={!running || !state.api_key_set || speaking} onClick={onSpeakTest}>
+                {speaking ? t("panel.settings.speak_test_running", { defaultValue: "在等她说完…" }) : t("panel.settings.speak_test_go", { defaultValue: "让她念" })}
+              </Button>
+            </Stack>
+          ) : null}
+          {hasAction("view_probe") ? (
+            <Stack gap="sm">
+              <Text><strong>{t("panel.settings.view_probe", { defaultValue: "AgentHUD 视图探针（调试）" })}</strong></Text>
+              <Text>{t("panel.settings.view_probe_help", { defaultValue: "弹一张假审批卡验证视图与按钮，不影响真实请求。" })}</Text>
+              <Button onClick={onViewProbe} disabled={probing}>
+                {probing ? t("panel.settings.view_probe_running", { defaultValue: "弹…" }) : t("panel.settings.view_probe_go", { defaultValue: "弹一个探针视图" })}
+              </Button>
+            </Stack>
+          ) : null}
+        </Stack>
+      </Accordion>
     </Stack>
   )
 

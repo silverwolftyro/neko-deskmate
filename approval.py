@@ -73,7 +73,9 @@ import hmac
 import json
 import os
 import re
+import select
 import shlex
+import socket
 import subprocess
 import threading
 import time
@@ -86,6 +88,7 @@ from typing import Any
 from pydantic import BaseModel, Field, ValidationError
 
 from .adapters.codex import AGENT_CODEX
+from .agent_intent import tool_input_digest
 from .allowrules import SCOPE_ALWAYS, SCOPE_SESSION, AllowRules, rule_key
 from .auto_review import REVIEW_MAX_COMMAND_CHARS
 
@@ -164,12 +167,139 @@ def agent_display(agent: str) -> str:
     return AGENT_DISPLAY_NAMES.get(text) or text or "未知 Agent"
 
 
+_TOOL_ACTION_TITLES = {
+    "Edit": "想修改文件",
+    "Write": "想写入文件",
+    "Read": "想读取文件",
+    "NotebookEdit": "想修改笔记本",
+    "Glob": "想查找文件",
+    "Grep": "想搜索文件内容",
+    "WebFetch": "想读取网页",
+    "WebSearch": "想搜索网页",
+    "Task": "想启动子任务",
+    "Agent": "想启动子代理",
+}
+
+
+def tool_action_title(tool_name: str) -> str:
+    """非 shell 工具的卡片标题；不再统一说“想执行”。"""
+    return _TOOL_ACTION_TITLES.get(str(tool_name or "").strip(), "想调用工具")
+
+
+def _tool_path(tool_input: dict[str, Any]) -> str:
+    for key in ("file_path", "path", "notebook_path"):
+        value = str(tool_input.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _bounded_tool_preview(text: str, limit: int = 1600) -> str:
+    value = str(text or "")
+    if len(value) <= limit:
+        return value
+    return value[:limit] + "\n…（预览已截断）"
+
+
+def tool_action_summary(tool_name: str, tool_input: dict[str, Any]) -> str:
+    """非 shell 工具的一句话事实；只读输入，不执行、不猜测。"""
+    name = str(tool_name or "").strip()
+    data = tool_input if isinstance(tool_input, dict) else {}
+    path = _tool_path(data)
+    if name == "Edit":
+        old = str(data.get("old_string") or "")
+        new = str(data.get("new_string") or "")
+        scope = "所有匹配项" if data.get("replace_all") is True else "一处旧文本"
+        return f"修改文件 {path or '（路径未提供）'}：替换{scope}，旧内容 {len(old)} 字，新内容 {len(new)} 字"
+    if name == "Write":
+        content = str(data.get("content") or "")
+        return f"写入文件 {path or '（路径未提供）'}：新内容 {len(content)} 字"
+    if name in {"Read", "NotebookEdit"}:
+        return f"{'读取' if name == 'Read' else '修改'}文件 {path or '（路径未提供）'}"
+    if name in {"Glob", "Grep"}:
+        pattern = str(data.get("pattern") or "").strip()
+        return f"{'查找' if name == 'Glob' else '搜索'}文件：{pattern or '（未提供关键词）'}"
+    if name in {"WebFetch", "WebSearch"}:
+        target = str(data.get("url") or data.get("query") or "").strip()
+        return f"{'读取网页' if name == 'WebFetch' else '搜索网页'}：{target or '（未提供目标）'}"
+    return f"调用工具 {name or '（未提供名称）'}"
+
+
+def tool_action_explanation(*, tool_name: str, tool_input: dict[str, Any],
+                            agent: str, working_directory: str | None,
+                            session_id: str = "",
+                            timeout_seconds: float = 570.0) -> dict[str, str]:
+    """文件/工具审核的专用说明；不走命令翻译，也不调用模型。"""
+    who = agent_display(agent)
+    data = tool_input if isinstance(tool_input, dict) else {}
+    summary = tool_action_summary(tool_name, data)
+    path = _tool_path(data)
+    short_session = (session_id or "")[:8]
+    where = working_directory or "工作目录未知"
+    location = (f"会话 {short_session} 的工作目录：{where}"
+                if short_session else f"工作目录：{where}")
+    change_preview = ""
+    if tool_name == "Edit":
+        old = _bounded_tool_preview(str(data.get("old_string") or ""))
+        new = _bounded_tool_preview(str(data.get("new_string") or ""))
+        change_preview = f"旧内容（预览）：\n{old}\n\n新内容（预览）：\n{new}"
+    elif tool_name == "Write":
+        change_preview = "新内容（预览）：\n" + _bounded_tool_preview(str(data.get("content") or ""))
+    return {
+        "title": "这是什么",
+        "tool_review": "yes",
+        "what": f"{who} {summary}。",
+        "verdict": "这是工具调用，不是 shell 命令。",
+        "does": ("允许后只执行这一次文件改动；后续命令仍按各自权限处理。"
+                 if tool_name in {"Edit", "Write", "NotebookEdit"}
+                 else "允许后只执行这一次工具调用；后续操作仍按各自权限处理。"),
+        "ask": "确认目标和改动范围后，再决定是否允许。",
+        "timeout": (f"允许后 {who} 继续；拒绝则中止这次调用。"
+                    f"{_minutes(timeout_seconds)}后仍无人决定，这条视为未决定，"
+                    f"交还给 {who} 原本的确认流程，插件不代你判断。"),
+        "location": location + (f"\n目标：{path}" if path else ""),
+        "change_preview": change_preview,
+        "note": "允许这一次不等于批量批准后续操作。",
+    }
+
+
+def build_tool_explain_html(explanation: dict[str, str]) -> str:
+    """文件/工具说明卡；不出现“它想运行 / 未识别命令”。"""
+    parts = [
+        '<p class="verdict"><strong>这是工具调用，不是命令执行</strong></p>',
+        f"<p>{_escape(explanation.get('what') or '')}</p>",
+    ]
+    for key, label in (("does", "会影响什么"), ("ask", "你需要确认")):
+        value = str(explanation.get(key) or "").strip()
+        if value:
+            parts.append(f"<p><strong>{label}：</strong>{_escape(value)}</p>")
+    preview = str(explanation.get("change_preview") or "").strip()
+    if preview:
+        parts.append(
+            '<details><summary>改动预览</summary>'
+            f'<pre class="cmd">{_escape(preview)}</pre></details>'
+        )
+    location = str(explanation.get("location") or "").strip()
+    if location:
+        parts.append(f'<p class="src">{_escape(location)}</p>')
+    note = str(explanation.get("note") or "").strip()
+    if note:
+        parts.append(f"<p>{_escape(note)}</p>")
+    return "<section>" + "".join(parts) + "</section>"
+
+
 # 决策取值。只有用户点按钮、或 L2 在用户显式授权下自动放行，才能产生这两个值。
 APPROVE_ALLOW = "allow"
 APPROVE_DENY = "deny"
 DECISIONS = (APPROVE_ALLOW, APPROVE_DENY)
 #: Agent TUI 自己负责交互的工具，不由插件创建审批。精确匹配，避免模糊扩权。
 PASSTHROUGH_TOOLS = frozenset({"AskUserQuestion"})
+#: 计划审核必须由用户明确选择，不进入自动放行或允许规则。
+PLAN_REVIEW_TOOL = "ExitPlanMode"
+PLAN_OPTION_ACCEPT_EDITS = "accept_edits"
+PLAN_OPTION_MANUAL = "manual"
+PLAN_OPTION_DENY = "deny"
+PLAN_OPTIONS = (PLAN_OPTION_ACCEPT_EDITS, PLAN_OPTION_MANUAL, PLAN_OPTION_DENY)
 
 
 def is_user_interaction_tool(payload: Any) -> bool:
@@ -183,6 +313,7 @@ def is_user_interaction_tool(payload: Any) -> bool:
 DECIDED_BY_USER = "user"                # 用户点了 → 回填
 DECIDED_BY_EXPIRED = "expired"          # 我们先到期 → **不回填、不记成拒绝**
 DECIDED_BY_HOST_TIMEOUT = "host_timeout"  # 连接被宿主断开 → **不回填**
+DECIDED_BY_TERMINAL = "terminal"      # Agent 终端接管并关闭 hook → 同步卡片
 DECIDED_BY_AI = "ai"                    # L2 自动放行 → 回填，但必须可审计
 DECIDED_BY_RULE = "rule"                  # 用户点过「始终允许/这件事里都允许」→ 回填
 # 只出现在 kind="authorization" 的审计行上：那是"谁确认了授权"，
@@ -551,6 +682,22 @@ def _command_of_record(record: Any) -> str:
     return str(getattr(request, "full_command", "") or "")
 
 
+def request_has_command(request: Any) -> bool:
+    """这条审批是否真的是 shell 命令请求。
+
+    ``build_request`` 会精确设置 ``has_command``；兼容旧测试/手工构造的
+    ``ApprovalRequest`` 时，再认工具名与非空 ``full_command``，避免把 Bash
+    误判成文件工具。
+    """
+    if bool(getattr(request, "has_command", False)):
+        return True
+    if str(getattr(request, "full_command", "") or "").strip():
+        return True
+    return str(getattr(request, "tool_name", "") or "").strip() in {
+        "Bash", "bash", "shell", "Shell", "run_command", "execute_command",
+    }
+
+
 def local_facts_for(record: Any) -> str:
     """B10 第 3 类输入：**目标本地事实**，一行给人也給模型看的话。
 
@@ -880,6 +1027,15 @@ class ApprovalRequest(BaseModel):
     # 挂多个请求）。P1c 靠它把"审批没放行 → 紧随其后的 is_error"认成自伤失败。
     # hook 负载没带就留空——留空有降级路径，猜一个会把无关的失败一起静音。
     tool_use_id: str = Field(default="", description="Claude Code 的 tool_use_id，仅用于配对")
+    #: 工具输入的稳定指纹；PermissionRequest 没有 tool_use_id 时用于唯一定位当前调用。
+    tool_input_digest: str = Field(default="", exclude=True, repr=False,
+                                   description="工具输入指纹，仅内存定位")
+    #: ExitPlanMode 的计划正文；只用于展示与 allow 时原样回填，不写审计。
+    plan: str = Field(default="", exclude=True, repr=False,
+                      description="计划正文，仅内存流转")
+    #: 原始工具输入；只用于文件/工具说明，不写审计、不进日志。
+    tool_input: dict[str, Any] = Field(default_factory=dict, exclude=True, repr=False,
+                                       description="工具输入，仅内存流转")
     #: Codex hook 的轮次 id；仅用于把当前调用限制在正确轮次，不参与审批决定。
     turn_id: str = Field(default="", description="Codex 的 turn_id，仅内存流转")
     tool_summary: str = Field(default="", description="工具调用的一行摘要（给人看）")
@@ -922,6 +1078,9 @@ class PendingApproval:
         self.event = threading.Event()
         self.decision: str | None = None       # allow / deny，仅用户或 L2 能填
         self.decided_by: str | None = None
+        #: 计划审核选项；普通审批为空。
+        self.decision_option: str = ""
+        self.permission_mode: str = ""
         self.card_id: str | None = None
         self.card_announced = False
         # 风险、规则命中与**动作类别**：建请求时就由 L0 定好。
@@ -990,7 +1149,7 @@ class PendingApproval:
 
     def needs_card(self) -> bool:
         """该建卡片吗。**审查结果出来之前不算**（P1）。"""
-        return self.card_id is None and not self.auto and not self.reviewing
+        return self.card_id is None and not self.settled() and not self.auto and not self.reviewing
 
     def needs_announce(self) -> bool:
         return self.card_id is not None and self.settled() and not self.card_announced
@@ -1017,6 +1176,8 @@ class PendingApproval:
                 or self.decision == APPROVE_DENY),
             "tool_name": self.request.tool_name,
             "tool_summary": self.request.tool_summary,
+            "plan": self.request.plan,
+            "decision_option": self.decision_option,
             "actions": ([action_phrase(fact) for fact in self.analysis.actions
                          if fact.known] if self.analysis is not None else []),
             # **完整命令**的字数，不是摘要的字数（2026-11-28 B 条）。
@@ -1167,6 +1328,11 @@ def build_request(payload: Any) -> ApprovalRequest:
     transcript_path = (str(data.get("transcript_path") or "")
                        if agent in (AGENT_CLAUDE_CODE, AGENT_CODEX) else "")
     turn_id = str(data.get("turn_id") or "") if agent == AGENT_CODEX else ""
+    plan = (str(tool_input.get("plan") or "")
+            if tool_name == PLAN_REVIEW_TOOL and isinstance(tool_input, dict) else "")
+    summary = _tool_summary(tool_name, tool_input)
+    if plan:
+        summary = f"{tool_name}: {_clip(plan)}"
     return ApprovalRequest(
         session_id=str(data.get("session_id") or ""),
         request_id=uuid.uuid4().hex[:12],
@@ -1174,11 +1340,16 @@ def build_request(payload: Any) -> ApprovalRequest:
         # 中继原样转发整个 hook 体（只加一个 upstream 字段），所以
         # tool_use_id 能从负载里直接拿到。拿不到就留空，走降级路径。
         tool_use_id=str(data.get("tool_use_id") or ""),
+        tool_input_digest=tool_input_digest(tool_input),
+        plan=plan,
+        tool_input=tool_input if isinstance(tool_input, dict) else {},
         turn_id=turn_id,
-        tool_summary=_tool_summary(tool_name, tool_input),
+        tool_summary=summary,
         # 全文单独存一份：卡片、解释卡、模型 prompt 都用它，
-        # 不再有人从截断的 summary 里反推命令。
-        full_command=_full_command(tool_name, tool_input),
+        # 不再有人从截断的 summary 里反推命令。非 shell 工具的路径/内容
+        # 不是命令，必须留空，避免后续规则层把文件路径当 shell 解析。
+        full_command=(_full_command(tool_name, tool_input)
+                      if _primary_key(tool_input) == "command" else ""),
         has_command=_primary_key(tool_input) == "command",
         command_argv=_argv_of(tool_input),
         transcript_path=transcript_path,
@@ -1253,20 +1424,22 @@ def _port_in_use(port: int) -> bool:
         return probe.connect_ex(("127.0.0.1", int(port))) == 0
 
 
-def hook_response(behavior: str, *, message: str = "") -> dict:
+def hook_response(behavior: str, *, message: str = "",
+                  updated_input: dict[str, Any] | None = None,
+                  updated_permissions: list[dict[str, Any]] | None = None) -> dict:
     """按官方 schema 组装回填体。
 
-    ``message`` / ``interrupt`` 是 **deny 专属字段**（官方文档：deny 可带
-    message/interrupt）。给 allow 挂 message 不但是无用信息，还是 schema 外的
-    字段——L2 自动放行的说明走通知与审计，不回填。
-
-    **allow 时刻意不带 ``updatedInput`` / ``updatedPermissions``**
-    （规格 P5.2）：实测无害，但某些版本可能把空对象理解成"把参数清空"。
-    我们没有要改写的参数，那就什么都别带——少给一个字段比多给一个
-    可能被误解的字段安全。deny 仍按官方示例带齐。
+    普通 allow 仍不带 ``updatedInput`` / ``updatedPermissions``，避免某些版本
+    把空对象理解成“把参数清空”。ExitPlanMode 的 allow 必须显式带回
+    ``updatedInput``，并用 ``setMode`` 对齐 Claude 原生的计划审核选项。
     """
     decision: dict[str, Any] = {"behavior": behavior}
-    if behavior != APPROVE_ALLOW:
+    if behavior == APPROVE_ALLOW:
+        if updated_input is not None:
+            decision["updatedInput"] = updated_input
+        if updated_permissions is not None:
+            decision["updatedPermissions"] = updated_permissions
+    else:
         decision["updatedInput"] = {}
         decision["updatedPermissions"] = []
     if message:
@@ -1319,6 +1492,9 @@ def no_decision_response(*, reason: str, timeout_seconds: float,
 ACTION_APPROVE = "deskmate_approve"
 ACTION_DENY = "deskmate_deny"
 ACTION_EXPLAIN = "deskmate_explain"
+ACTION_PLAN_ACCEPT = "deskmate_plan_accept"
+ACTION_PLAN_MANUAL = "deskmate_plan_manual"
+ACTION_PLAN_DENY = "deskmate_plan_deny"
 # 「这是什么」讲多细（规格 P5.3）。三档，默认 standard。
 #   brief     只讲结论与最坏结果
 #   standard  加上范围与规则判据
@@ -1735,6 +1911,8 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
                     action_class: str = DEFAULT_ACTION_CLASS,
                     rule: str = "",
                     command: str = "",
+                    tool_name: str = "",
+                    plan: str = "",
                     upstream: Any = (), warning: WarningPolicy | None = None,
                     logger: Any = None,
                     agent: str = "",
@@ -1742,6 +1920,8 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
                     uncertainty_reasons: tuple[str, ...] = (),
                     analysis: Any | None = None,
                     target_missing: bool | None = None,
+                    command_request: bool = True,
+                    tool_action: str = "",
                     interactive: bool = True) -> str:
     """审批卡片的 HTML。纯函数——卡片文案是验收项，必须能单测。
 
@@ -1768,6 +1948,8 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
             )
         advice_state = ADVICE_STATE_FALLBACK
 
+    is_plan_review = tool_name == PLAN_REVIEW_TOOL
+    is_command_request = bool(command_request) and not is_plan_review
     # ── 视觉（2026-11-30 改版：只换皮，不换语义）─────────────────────────
     #
     # 照官方 ``static/app/app-nekopower-ask.js`` 里 ``task-ask`` 那张卡抄的
@@ -1825,24 +2007,25 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     # 高风险警示（规格 §2 硬规则 3 + §17.2）。判据是**动作类别或极高危档**，
     # 不是规则名（C3）——规则名会随规则库变，警示不能跟着漏。
     # ``WarningPolicy`` 只决定它长成红字还是徽标，**不决定放不放行**。
-    file_fact = file_facts(command, working_directory) if command else ""
-    dry_run = _is_git_clean_dry_run(command, analysis)
-    opaque_target = _target_is_opaque(analysis)
+    file_fact = file_facts(command, working_directory) if is_command_request and command else ""
+    dry_run = _is_git_clean_dry_run(command, analysis) if is_command_request else False
+    opaque_target = _target_is_opaque(analysis) if is_command_request else False
     if opaque_target:
         target_missing = False
         file_fact = ""
     if target_missing is False and file_fact == "目标不存在":
         file_fact = ""
-    high_risk = (action_class in IRREVERSIBLE_CLASSES
+    high_risk = (is_command_request and (action_class in IRREVERSIBLE_CLASSES
                  or rule == RULE_DISCARD
-                 or SEVERITY_ORDER.get(risk, 0) >= SEVERITY_ORDER["critical"])
+                 or SEVERITY_ORDER.get(risk, 0) >= SEVERITY_ORDER["critical"]))
     if target_missing is None:
         target_missing = rule == RULE_DELETE and "目标不存在" in file_fact
     # 目标不存在只改变展示，不改分类与门控：检查时没有可删除内容，就不该
     # 用红色高风险横幅制造矛盾；多目标/通配符不会走这条分支。
     display_high_risk = high_risk and not target_missing and not dry_run
     warn_kind = (warning or WarningPolicy()).kind() if display_high_risk else "none"
-    uncertain = bool(uncertainty_reasons) or (analysis is not None and not analysis.certain)
+    uncertain = bool(uncertainty_reasons) or (
+        is_command_request and analysis is not None and not analysis.certain)
     if dry_run:
         warn_html = (f'<div class="notice" style="{flat_style};'
                      'padding:7px 9px;border-radius:7px;'
@@ -1885,7 +2068,7 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     else:
         warn_html = ""
     uncertainty_html = ""
-    if uncertainty_reasons:
+    if is_command_request and uncertainty_reasons:
         uncertainty_html = (
             f'<div class="also" style="{flat_style};{whole_style}">'
             f"命令解析不确定：{_escape(uncertainty_text(uncertainty_reasons))}；"
@@ -1895,7 +2078,7 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     # 它不替代事实摘要，也不改变分类/门控；只是让用户在点允许前
     # 至少看得见这次要执行的内容。HTML 必须转义，空白压平只在主卡。
     preview_html = ""
-    if command:
+    if is_command_request and command:
         preview = _clip(command, COMMAND_DISPLAY_MAX)
         truncated = command_length(command) > COMMAND_DISPLAY_MAX
         preview_note = ("还有未显示部分，全文在「这是什么」" if truncated else "")
@@ -1922,8 +2105,9 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     #
     # 预算：**一句人话 + 目录 + 允许/拒绝 + 至多两行辅助 + 三个按钮**，
     # 超出的一律进「这是什么」。
-    lines = card_lines(command=command or tool_summary,
-                       working_directory=working_directory)
+    lines = (card_lines(command=command or tool_summary,
+                        working_directory=working_directory)
+             if is_command_request else {"known": False})
 
     # 2026-11-24 真机验收 §5.4：**模型的结论整行从主卡撤出**，搬进「这是什么」。
     # 理由：正文只留「删哪个文件 + 允许/拒绝分别会怎样」，而结论是别人的判断，
@@ -1957,9 +2141,11 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     # 认得的动作逐条列 + 认不出的报数量（commands.card_action_split）。
     # 主卡不摊原始命令，只给一句「共 N 个动作：…」；每个动作仍然被说到。
     known_actions, unknown_count = (
-        card_action_split_from_analysis(analysis) if analysis is not None
-        else card_action_split(command or tool_summary,
-                               working_directory=working_directory))
+        (card_action_split_from_analysis(analysis) if analysis is not None
+         else card_action_split(command or tool_summary,
+                                working_directory=working_directory))
+        if is_command_request else ([], 0)
+    )
     if dry_run:
         # 只读预览不需要再把“未知命令”凑成动作行；事实行已经说明会列出什么。
         known_actions, unknown_count = [], 0
@@ -2009,7 +2195,7 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
             action_html = (
                 f'<p class="act" style="{flat_style};font-size:12px;{clamp_style}">'
                 f"{_escape(text)}</p>")
-    if not action_html and not lines["known"] and not total_actions and not dry_run:
+    if is_command_request and not action_html and not lines["known"] and not total_actions and not dry_run:
         action_html = (
             f'<p class="act" style="{flat_style};font-size:12px;{clamp_style}">'
             "⚠️ 这条命令暂未识别出具体动作；点「这是什么」查看细节</p>")
@@ -2045,6 +2231,11 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
                 'font:11px/1.5 Consolas,Menlo,monospace">'
                 f"{_escape(working_directory)}</code></details>")
         cwd_html += "</div>"
+    tool_action_html = ""
+    if not is_command_request and not is_plan_review and tool_action:
+        tool_action_html = (
+            f'<p class="fact" style="{flat_style};{clamp_style}">'
+            f"{_escape(tool_action)}</p>")
     # 结论行**置于最上**（规格 P2）：快速扫读时眼睛先落在哪里，
     # 结论就该在那里。P3 的四行样例把结论排在最后，与 P2 的"置于最上"冲突；
     # 这里按 P2 排，因为 P2 给了理由（误读），P3 只给了内容清单。
@@ -2053,8 +2244,21 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
     # 高风险永远置顶且不折叠；执行内容只给有界预览，完整原文进「这是什么」。
     body_lines = ([warn_html] if warn_html else []) + \
         ([uncertainty_html] if uncertainty_html else []) + \
-        [line for line in (fact_html, preview_html, cwd_html, outcome_html) if line] + \
+        [line for line in (fact_html, tool_action_html, preview_html, cwd_html, outcome_html) if line] + \
         auxiliary + ([action_html] if action_html else [])
+    if is_plan_review:
+        plan_text = plan.strip() or "本次请求没有提供计划正文。"
+        body_lines = [
+            '<div class="notice" style="max-width:100%;padding:7px 9px;'
+            'border-radius:7px;background:var(--neko-hud-subtle-bg,rgba(0,0,0,.05));'
+            'border:1px solid var(--neko-popup-border-color,#e5e7eb);'
+            'white-space:normal;overflow-wrap:anywhere">'
+            '这不是命令。批准后会退出计划模式；计划里的具体命令仍会单独审批。'
+            '</div>',
+            f'<pre class="cmd" style="{flat_style};max-height:260px;overflow:auto;'
+            'white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;'
+            f'font:12px/1.5 Consolas,Menlo,monospace">{_escape(plan_text)}</pre>'
+        ]
 
     # B7 第 3 条：执行者与上游**移出主卡**，进「这是什么」。
     # 它们回答"这是我自己开的吗"，属于定位信息；原来压在卡片最下面两行，
@@ -2064,14 +2268,49 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
         approve_attr = f' data-neko-action="{ACTION_APPROVE}"'
         deny_attr = f' data-neko-action="{ACTION_DENY}"'
         explain_attr = f' data-neko-action="{ACTION_EXPLAIN}"'
+        plan_accept_attr = f' data-neko-action="{ACTION_PLAN_ACCEPT}"'
+        plan_manual_attr = f' data-neko-action="{ACTION_PLAN_MANUAL}"'
+        plan_deny_attr = f' data-neko-action="{ACTION_PLAN_DENY}"'
         disabled_attr = ""
         inert_style = ""
     else:
         approve_attr = deny_attr = explain_attr = ""
+        plan_accept_attr = plan_manual_attr = plan_deny_attr = ""
         disabled_attr = " disabled"
         inert_style = ";opacity:.55;cursor:default"
-    footer_text = "风险提示 · " + ("已启用模型建议" if advice_state == ADVICE_STATE_READY
-                                   else "未启用模型建议")
+    if is_plan_review:
+        title_action = "想按计划开始执行"
+        decision_buttons = (
+            f'<button{plan_accept_attr}{disabled_attr} '
+            f'style="{btn_primary_style}{inert_style}">批准并自动接受编辑</button>'
+            f'<button{plan_manual_attr}{disabled_attr} '
+            f'style="{btn_style}{inert_style}">批准并手动确认编辑</button>'
+            f'<button{plan_deny_attr}{disabled_attr} '
+            f'style="{btn_deny_style}{inert_style}">拒绝并继续规划</button>'
+        )
+    elif not is_command_request:
+        title_action = tool_action_title(tool_name)
+        decision_buttons = (
+            f'<button{approve_attr}{disabled_attr} '
+            f'style="{btn_primary_style}{inert_style}">允许</button>'
+            f'<button{deny_attr}{disabled_attr} '
+            f'style="{btn_deny_style}{inert_style}">拒绝</button>'
+        )
+    else:
+        title_action = "想执行"
+        decision_buttons = (
+            f'<button{approve_attr}{disabled_attr} '
+            f'style="{btn_primary_style}{inert_style}">允许</button>'
+            f'<button{deny_attr}{disabled_attr} '
+            f'style="{btn_deny_style}{inert_style}">拒绝</button>'
+        )
+    if is_plan_review:
+        footer_text = "计划审核 · 具体命令仍会单独审批"
+    elif not is_command_request:
+        footer_text = "工具调用 · 仅限这一次"
+    else:
+        footer_text = "风险提示 · " + ("已启用模型建议" if advice_state == ADVICE_STATE_READY
+                                       else "未启用模型建议")
     timeout_text = _format_timeout(timeout_seconds)
     if timeout_text:
         # 到期不等于拒绝（项目红线）：只说"到期"，不说"自动拒绝"。
@@ -2085,18 +2324,15 @@ def build_card_html(*, subject: str, tool_summary: str, session_id: str,
         # 标题行：谁想执行 + 状态徽章。官方 task-ask 的层级。
         + '<div style="display:flex;align-items:center;gap:6px;'
           'flex-wrap:wrap;margin-bottom:2px">'
-        + f"<strong>同桌猫 · {_escape(agent_display(agent) if agent else 'Agent')} 想执行</strong>"
+        + f"<strong>同桌猫 · {_escape(agent_display(agent) if agent else 'Agent')} {title_action}</strong>"
         + '<span class="status-badge" style="font-size:10px;padding:1px 6px;'
           'border-radius:999px;color:var(--neko-popup-accent,#2a7bc4);'
           'background:var(--neko-popup-accent-bg,rgba(42,123,196,.1))">'
           '待你决定</span></div>'
         + "".join(body_lines)
-        # 决定按钮只剩两个：允许 / 拒绝。解释降成链接样式，避免误点。
+        # 普通审批是允许 / 拒绝；计划审核对齐 Claude 的三个原生选项。
         + f'<div style="{row_style}">'
-        + f'<button{approve_attr}{disabled_attr} '
-          f'style="{btn_primary_style}{inert_style}">允许</button>'
-        + f'<button{deny_attr}{disabled_attr} '
-          f'style="{btn_deny_style}{inert_style}">拒绝</button>'
+        + decision_buttons
         + "</div>"
         + f'<button{explain_attr}{disabled_attr} '
           'style="margin:0;padding:0;border:0;background:transparent;'
@@ -2543,8 +2779,136 @@ def explain_request(*, tool_name: str, tool_summary: str,
     return explanation
 
 
+def _clean_plan_text(text: str) -> str:
+    """把计划里的一行 Markdown 变成可直接阅读的短句；不执行、不猜测。"""
+    value = re.sub(r"^#{1,6}\s*", "", str(text or "").strip())
+    value = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", value)
+    value = value.replace("**", "").replace("__", "").replace("`", "")
+    return " ".join(value.split()).strip()
+
+
+def _plan_parts(plan: str) -> tuple[str, str, list[str]]:
+    """从计划正文提取标题、首段摘要与主要步骤。
+
+    只做展示层解析：不把代码块当命令，不推断风险，不调用模型。完整正文始终
+    保留在细节里，摘要只是帮助用户先建立结构。
+    """
+    lines = str(plan or "").splitlines()
+    title = ""
+    summary = ""
+    steps: list[str] = []
+    in_code = False
+    for raw in lines:
+        line = raw.strip()
+        if line.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code or not line:
+            continue
+        if line.startswith("#"):
+            if not title:
+                title = _clean_plan_text(line)
+            continue
+        bullet = re.match(r"^(?:[-*+]|\d+[.)])\s+(.+)$", line)
+        if bullet:
+            step = _clean_plan_text(bullet.group(1))
+            if step:
+                steps.append(step)
+            continue
+        if not summary and not line.startswith((">", "|")):
+            summary = _clean_plan_text(line)
+    if not title:
+        title = next((_clean_plan_text(line) for line in lines if line.strip()), "未命名计划")
+    return title, summary, steps
+
+
+def plan_review_explanation(*, plan: str, agent: str,
+                            working_directory: str | None,
+                            session_id: str = "",
+                            timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS) -> dict[str, str]:
+    """计划审核的专用说明：讲计划与选项，绝不把计划当命令翻译。"""
+    who = agent_display(agent)
+    title, summary, steps = _plan_parts(plan)
+    if not str(plan or "").strip():
+        summary = "这次请求没有附带可核对计划。建议先拒绝并继续规划，确认要做什么。"
+    elif not summary:
+        summary = "计划正文已提供，下面列出主要步骤；完整内容在「细节」里。"
+    shown_steps = steps[:8]
+    step_lines = [f"{index}. {text}" for index, text in enumerate(shown_steps, 1)]
+    if len(steps) > len(shown_steps):
+        step_lines.append(f"还有 {len(steps) - len(shown_steps)} 项，见完整计划。")
+    short_session = (session_id or "")[:8]
+    where = working_directory or "工作目录未知"
+    location = (f"会话 {short_session} 的工作目录：{where}"
+                if short_session else f"工作目录：{where}")
+    return {
+        "title": "这是什么",
+        "plan_review": "yes",
+        "what": f"{who} 想结束计划模式，按这份计划开始执行。",
+        "verdict": "这是计划确认，不是一条命令。",
+        "plan_title": title,
+        "plan_summary": summary,
+        "plan_steps": "\n".join(step_lines),
+        "plan_step_count": str(len(steps)),
+        "plan_text": str(plan or ""),
+        "does": "批准后只会退出计划模式；计划里的具体命令在真正执行时仍会各自审批。",
+        "ask": "先确认计划范围，再选择批准方式；不接受就拒绝并继续规划。",
+        "timeout": (f"允许后 {who} 退出计划模式并开始执行；拒绝则留在计划模式继续修改。"
+                    f"{_minutes(timeout_seconds)}后仍无人决定，这条视为未决定，"
+                    f"交还给 {who} 原本的确认流程，插件不代你判断。"),
+        "location": location,
+        "note": "批准计划不等于批量批准计划中的所有命令。",
+    }
+
+
+def build_plan_explain_html(explanation: dict[str, str]) -> str:
+    """计划审核说明卡；不出现“它想运行 / 完整命令 / 未识别指令”。"""
+    parts = [
+        '<p class="verdict"><strong>这是计划确认，不是命令执行</strong></p>',
+        f"<p>{_escape(explanation.get('what') or '')}</p>",
+    ]
+    title = str(explanation.get("plan_title") or "").strip()
+    summary = str(explanation.get("plan_summary") or "").strip()
+    if title:
+        parts.append(f'<p><strong>计划：</strong>{_escape(title)}</p>')
+    if summary:
+        parts.append(f"<p>{_escape(summary)}</p>")
+    steps = str(explanation.get("plan_steps") or "").strip()
+    if steps:
+        items = "".join(f"<li>{_escape(line)}</li>" for line in steps.splitlines() if line)
+        parts.append(f'<div class="review"><strong>主要步骤</strong><ol>{items}</ol></div>')
+    parts.append(
+        '<div class="review"><strong>三个选项分别意味着什么</strong>'
+        '<p><strong>批准并自动接受编辑：</strong>退出计划模式，文件编辑不再逐次确认；'
+        ' shell 命令仍按各自权限处理。</p>'
+        '<p><strong>批准并手动确认编辑：</strong>退出计划模式，但文件编辑仍逐次确认。</p>'
+        '<p><strong>拒绝并继续规划：</strong>不退出计划模式，Claude Code 继续修改计划。</p>'
+        '</div>'
+    )
+    does = str(explanation.get("does") or "").strip()
+    if does:
+        parts.append(f"<p>{_escape(does)}</p>")
+    plan_text = str(explanation.get("plan_text") or "").strip()
+    if plan_text:
+        parts.append(
+            '<details><summary>完整计划</summary>'
+            f'<pre class="cmd">{_escape(plan_text)}</pre></details>'
+        )
+    location = str(explanation.get("location") or "").strip()
+    if location:
+        parts.append(f'<p class="src">{_escape(location)}</p>')
+    note = str(explanation.get("note") or "").strip()
+    if note:
+        parts.append(f"<p>{_escape(note)}</p>")
+    return "<section>" + "".join(parts) + "</section>"
+
+
 def build_explain_html(explanation: dict[str, str]) -> str:
     """把「这是什么」结果渲染为纯说明卡；不创建任何审批按钮。"""
+    if explanation.get("plan_review") == "yes":
+        return build_plan_explain_html(explanation)
+    if explanation.get("tool_review") == "yes":
+        return build_tool_explain_html(explanation)
     parts: list[str] = []
     target_missing = explanation.get("target_missing") == "yes"
     dry_run = explanation.get("dry_run") == "yes"
@@ -2720,8 +3084,25 @@ def build_explain_html(explanation: dict[str, str]) -> str:
     return "<section>" + "".join(parts) + "</section>"
 
 
-def build_card_actions(request_id: str) -> dict[str, dict[str, Any]]:
-    """三个按钮 → 两个入口，用 args 区分。"""
+def build_card_actions(request_id: str, tool_name: str = "") -> dict[str, dict[str, Any]]:
+    """按钮 → 入口；计划审核对齐 Claude 的自动接受 / 手动确认 / 拒绝。"""
+    if tool_name == PLAN_REVIEW_TOOL:
+        return {
+            ACTION_PLAN_ACCEPT: {"entry": ENTRY_DECIDE,
+                                 "args": {"request_id": request_id,
+                                          "decision": APPROVE_ALLOW,
+                                          "option": PLAN_OPTION_ACCEPT_EDITS}},
+            ACTION_PLAN_MANUAL: {"entry": ENTRY_DECIDE,
+                                 "args": {"request_id": request_id,
+                                          "decision": APPROVE_ALLOW,
+                                          "option": PLAN_OPTION_MANUAL}},
+            ACTION_PLAN_DENY: {"entry": ENTRY_DECIDE,
+                               "args": {"request_id": request_id,
+                                        "decision": APPROVE_DENY,
+                                        "option": PLAN_OPTION_DENY}},
+            ACTION_EXPLAIN: {"entry": ENTRY_EXPLAIN,
+                             "args": {"request_id": request_id}},
+        }
     return {
         ACTION_APPROVE: {"entry": ENTRY_DECIDE,
                          "args": {"request_id": request_id, "decision": APPROVE_ALLOW}},
@@ -2956,6 +3337,7 @@ _COUNT_FIELDS = {
     DECIDED_BY_AI: "stats_ai",
     DECIDED_BY_EXPIRED: "stats_expired",
     DECIDED_BY_HOST_TIMEOUT: "stats_host_timeout",
+    DECIDED_BY_TERMINAL: "stats_terminal",
 }
 
 
@@ -3025,6 +3407,7 @@ class ApprovalGateway:
         self.stats_ai = 0
         self.stats_expired = 0
         self.stats_host_timeout = 0
+        self.stats_terminal = 0
         self.stats_authorizations = 0
 
     # ── 生命周期 ───────────────────────────────────────────────────────────
@@ -3175,7 +3558,8 @@ class ApprovalGateway:
 
     # ── hook 侧 ────────────────────────────────────────────────────────────
 
-    def submit(self, payload: Any, *, respond: Any = None) -> dict | None:
+    def submit(self, payload: Any, *, respond: Any = None,
+               disconnect_check: Any = None) -> dict | None:
         """HTTP handler 调入口：登记 → 事件发生时判 L2 → 等用户 → 回填或**不回填**。
 
         返回值是「要回填给宿主的响应体」；``None`` 表示**没有决定**，
@@ -3222,7 +3606,24 @@ class ApprovalGateway:
         # L2 已经放过的话 record 已了结，这儿不会再撞。
         self._maybe_allow_by_rule(record)
 
-        record.event.wait(timeout=self._timeout_seconds)
+        deadline = time.monotonic() + self._timeout_seconds
+        while not record.event.wait(timeout=0.2):
+            if disconnect_check is not None:
+                try:
+                    disconnected = bool(disconnect_check())
+                except Exception:  # noqa: BLE001  探测失败不能改变审批语义
+                    disconnected = False
+                if disconnected:
+                    with self._lock:
+                        if record.decided_by is None:
+                            record.decided_by = DECIDED_BY_TERMINAL
+                            record.event.set()
+                    self._logger.info(
+                        "Agent 终端接管并关闭审批连接：请求 {}，插件卡片同步结束",
+                        request.request_id)
+                    break
+            if time.monotonic() >= deadline:
+                break
 
         with self._lock:
             if record.decided_by is None:
@@ -3242,6 +3643,10 @@ class ApprovalGateway:
         with self._lock:
             entry = self._write_audit_locked(record)
             self._count_locked(record)
+            if record.decided_by == DECIDED_BY_TERMINAL:
+                # 终端已经接管，不再向旧连接回填；卡片由 approval timer 同步关闭。
+                self._append_audit_file(entry)
+                return None
 
         result = self._response_for(record)
         if respond is not None:
@@ -3281,6 +3686,8 @@ class ApprovalGateway:
         于是 ``rm -rf build/`` 点过一次之后，``rm -rf build/ src/`` 与
         ``rm -rf build/ && curl x | sh`` 都命中规则、静默放行。
         """
+        if record.request.tool_name == PLAN_REVIEW_TOOL:
+            return False
         key = rule_key(
             _command_of_record(record),
             action_class=record.action_class,
@@ -3337,6 +3744,9 @@ class ApprovalGateway:
                     break
         if target is None:
             return "unknown"
+        if target.request.tool_name == PLAN_REVIEW_TOOL:
+            # 计划审核的 mode 选择只作用于本次会话，不写允许规则。
+            return "resolved"
         if target.decided_by == DECIDED_BY_EXPIRED:
             return "expired"
         if target.decided_by is None:
@@ -3374,6 +3784,8 @@ class ApprovalGateway:
         没授权 / 没 key / 没后端 / 后端异常 / 后端说 deny / 无效返回 → 一律不自动
         决定，记录留给用户，走到期。也就是说：这条路只有一个可能的产出是 allow。
         """
+        if record.request.tool_name == PLAN_REVIEW_TOOL:
+            return False
         with self._lock:
             authorization = self._authorization
         scopes = authorization.scopes if authorization is not None else ()
@@ -3565,6 +3977,23 @@ class ApprovalGateway:
         """记录 → 回填体。``None`` = 没有决定，调用方回 503。"""
         if record.decided_by == DECIDED_BY_EXPIRED:
             return None
+        if record.decided_by == DECIDED_BY_TERMINAL:
+            return None
+        if record.request.tool_name == PLAN_REVIEW_TOOL:
+            # 计划审核永远由用户明确选择；即使未来门控回归，也不自动替用户批准。
+            if record.decided_by in (DECIDED_BY_AI, DECIDED_BY_RULE):
+                return None
+            if record.decision == APPROVE_DENY:
+                return hook_response(APPROVE_DENY, message=_user_deny_message())
+            updated_input = ({"plan": record.request.plan}
+                             if record.request.plan else {})
+            mode = ("default" if record.decision_option == PLAN_OPTION_MANUAL
+                    else "acceptEdits")
+            return hook_response(
+                APPROVE_ALLOW, updated_input=updated_input,
+                updated_permissions=[{"type": "setMode",
+                                      "destination": "session", "mode": mode}],
+            )
         if record.decided_by == DECIDED_BY_AI:
             # L2 只可能自动 allow；且 **allow 不带 message**（deny 专属字段）。
             # 自动放行的说明走 blind 通知、卡片与审计，不回填给宿主。
@@ -3674,6 +4103,8 @@ class ApprovalGateway:
                     or "L2 在用户授权下自动放行（低风险）")
         if record.decided_by == DECIDED_BY_HOST_TIMEOUT:
             return "回填时连接已被宿主断开，决定未送达"
+        if record.decided_by == DECIDED_BY_TERMINAL:
+            return "Agent 终端已接管并关闭审批连接，插件卡片同步结束"
         # 到期：**不许出现"拒绝"字样**——我们没拒绝，是宿主自己处理的。
         return "到期无人决定；宿主已自行处理，本插件未做判断"
 
@@ -3877,7 +4308,8 @@ class ApprovalGateway:
                     return
 
     def resolve(self, request_id: str, decision: str, *,
-                decided_by: str = DECIDED_BY_USER) -> str:
+                decided_by: str = DECIDED_BY_USER,
+                option: str = "") -> str:
         """UI 按钮的落点。返回 ``resolved`` / ``already-resolved`` / ``expired`` / ``unknown``。
 
         **幂等**：重复点击（用户连点、多窗口各点一次）只有第一次算数。
@@ -3895,6 +4327,23 @@ class ApprovalGateway:
                     return "expired"
                 if record.decided_by is not None:
                     return "already-resolved"
+                if record.request.tool_name == PLAN_REVIEW_TOOL:
+                    if decision == APPROVE_ALLOW:
+                        if option in ("", PLAN_OPTION_ACCEPT_EDITS):
+                            record.decision_option = PLAN_OPTION_ACCEPT_EDITS
+                            record.permission_mode = "acceptEdits"
+                        elif option == PLAN_OPTION_MANUAL:
+                            record.decision_option = PLAN_OPTION_MANUAL
+                            record.permission_mode = "default"
+                        else:
+                            return "unknown"
+                    elif option in ("", PLAN_OPTION_DENY):
+                        record.decision_option = PLAN_OPTION_DENY
+                        record.permission_mode = ""
+                    else:
+                        return "unknown"
+                elif option:
+                    return "unknown"
                 record.decision = decision
                 record.decided_by = decided_by
                 record.event.set()
@@ -3996,6 +4445,11 @@ class ApprovalGateway:
                     return record
         return None
 
+    def set_reviewer(self, reviewer: Any) -> None:
+        """热更新 B9 审查器；不重建审批服务或在途 pending。"""
+        with self._lock:
+            self._reviewer = reviewer
+
     def reviewer_connected(self) -> bool:
         """B9 的审查器接上了吗。只读，不发起任何请求。
 
@@ -4012,6 +4466,7 @@ class ApprovalGateway:
             "ai": self.stats_ai,
             "expired": self.stats_expired,
             "host_timeout": self.stats_host_timeout,
+            "terminal": self.stats_terminal,
             "authorizations": self.stats_authorizations,
             "running": 1 if self.running() else 0,
         }
@@ -4145,13 +4600,26 @@ class _HookHandler(BaseHTTPRequestHandler):
             agent = _agent_of(payload.get(AGENT_FIELD)
                               if isinstance(payload, dict) else None)
             self.gateway.submit(
-                payload, respond=lambda result, _a=agent: self._deliver(result, _a))
+                payload,
+                respond=lambda result, _a=agent: self._deliver(result, _a),
+                disconnect_check=self._client_disconnected,
+            )
         except Exception as exc:  # noqa: BLE001  handler 崩了会带走整个服务
             self.gateway._logger.warning(  # noqa: SLF001  同类，允许
                 "审批处理异常（{}）：{}", type(exc).__name__, exc,
             )
             self._respond(500, {"ok": False, "reason": "internal_error"})
             return
+
+    def _client_disconnected(self) -> bool:
+        """Claude Code 终端接管后会关闭 hook 连接；用 MSG_PEEK 不消费数据。"""
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            if not readable:
+                return False
+            return self.connection.recv(1, socket.MSG_PEEK) == b""
+        except (OSError, ValueError):
+            return False
 
     def _deliver(self, result: dict | None, agent: str = "") -> None:
         """把回填结果写回连接。``None`` = 插件没有决定 → 503 + 无 decision。"""

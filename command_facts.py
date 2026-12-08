@@ -58,6 +58,7 @@ from .shell_syntax import (
     _command_bodies,
     _command_position_tokens,
     _command_substitutions,
+    _heredoc_regions,
     _heredoc_substitutions,
     _is_whatif,
     _join_quoted_newlines,
@@ -1225,6 +1226,66 @@ _TIER_RANK = {
     TIER_RECOVERABLE: 4,
 }
 
+_HEREDOC_INTERPRETER_RE = re.compile(
+    r"(?i)(?:^|[\s/\\])(python(?:3)?|py|pypy|node|deno|bun|perl|ruby|php|lua|tclsh|rscript|julia)(?:\.exe)?\b"
+)
+
+
+def _heredoc_script_label(opener: str) -> str:
+    match = _HEREDOC_INTERPRETER_RE.search(str(opener or ""))
+    if not match:
+        return ""
+    name = match.group(1).lower()
+    if name.startswith("python") or name in {"py", "pypy"}:
+        return "Python"
+    return name
+
+
+def heredoc_script_summary(command: str) -> str:
+    """为解释器 + 标准输入 heredoc 生成零 API 的本地可读摘要。"""
+    text = str(command or "")
+    if "<<" not in text:
+        return ""
+    lines = text.split("\n")
+    regions, _closed = _heredoc_regions(text)
+    summaries: list[str] = []
+    for _spec, start, end, region_closed in regions:
+        opener = lines[start - 1] if start > 0 else ""
+        label = _heredoc_script_label(opener)
+        if not label:
+            continue
+        body = "\n".join(lines[start:end])
+        summary = f"运行 {label} 标准输入脚本：从终端读取脚本并执行。"
+        if label == "Python" and (
+                "importlib" in body or "spec_from_file_location" in body):
+            summary += "脚本会动态加载本地 Python 模块。"
+        if "pending_snapshot" in body:
+            summary += "它会查询待处理审批状态。"
+        if "audit_list" in body:
+            summary += "它会读取审批审计记录。"
+        if "print(" in body:
+            summary += "脚本会把结果打印到终端。"
+        if not region_closed:
+            summary += "结束标记未闭合，请确认脚本是否完整。"
+        summary += "是否安全取决于脚本正文，需要你自行确认。"
+        summaries.append(summary)
+    return " ".join(summaries)
+
+
+def _heredoc_action_fact(text: str) -> CommandFacts | None:
+    if "<<" not in text:
+        return None
+    label = _heredoc_script_label(text)
+    if not label:
+        return None
+    return CommandFacts(
+        action=f"运行 {label} 标准输入脚本",
+        consequence="具体影响取决于脚本正文，插件不会逐行执行或解释它",
+        known=True,
+        irreversible=False,
+    )
+
+
 def translate_segments(command: str, *,
                        working_directory: str | None = None) -> list[CommandFacts]:
     """把**每一段**分别翻译，最危险的排在前面（B3）。
@@ -1240,12 +1301,16 @@ def translate_segments(command: str, *,
     返回的 facts 不带段文本；调用方只要"最危险的那几条"时用 ``card_actions``。
     """
     pairs: list[tuple[int, str, CommandFacts]] = []
-    for index, text in enumerate(action_units(command)):
-        if not _unit_has_command(text):
-            # 空段（`VAR=x && ` 末尾）与**纯赋值段**（`VAR=x &&`）都不占位：
-            # 后者什么也不做，写一张"未识别的命令：VAR=x"上去只是噪音。
-            continue
-        pairs.append((index, text, translate(text)))
+    display_command = strip_heredocs(command, keep_closers=False)
+    for index, text in enumerate(action_units(display_command)):
+        fact = _heredoc_action_fact(text)
+        if fact is None:
+            if not _unit_has_command(text):
+                # 空段（`VAR=x && ` 末尾）与**纯赋值段**（`VAR=x &&`）都不占位：
+                # 后者什么也不做，写一张"未识别的命令：VAR=x"上去只是噪音。
+                continue
+            fact = translate(text)
+        pairs.append((index, text, fact))
 
     def sort_key(item: tuple[int, str, CommandFacts]) -> tuple[int, int, int]:
         index, text, fact = item

@@ -34,6 +34,8 @@ def build_panel_state(
     hook: dict[str, Any],
     roots: list[str],
     api_key_set: bool,
+    model_status: dict[str, Any] | None = None,
+    notifications: dict[str, Any] | None = None,
     auto_review_enabled: bool,
     broadcast_review_stats: dict[str, int] | None = None,
     authorized_scopes: list[str],
@@ -93,6 +95,26 @@ def build_panel_state(
             "detail": "高危通知的主语会显示「发起者未知」——不是插件坏了，"
                       "是它不知道该不该说「你自己开的」。在「设置」页声明"
                       "你常开会话的目录即可。",
+            "action": None,
+        })
+
+    if speak and not api_key_set:
+        attention.append({
+            "ts": now,
+            "tone": "warning",
+            "title": "猫娘复述已开启但缺模型密钥",
+            "detail": "配置还开着，但没有可用模型连接，所以只会出文字。"
+                      "在「AI 解释（可选）」里填 key，或关闭猫娘复述。",
+            "action": None,
+        })
+
+    if auto_review_enabled and not api_key_set:
+        attention.append({
+            "ts": now,
+            "tone": "warning",
+            "title": "自动审查已启用但缺模型密钥",
+            "detail": "配置还开着，但没有可用模型连接，所以不会送审。"
+                      "在「AI 解释（可选）」里填 key，或关闭自动审查。",
             "action": None,
         })
 
@@ -225,8 +247,8 @@ def build_panel_state(
             "session_total": len(full),
             "session_live": sum(1 for s in full if s.get("live")),
             "sessions": own,
-            "data_path": "" if gateway_marker or data is None else str(data),
-            "home_path": "" if home is None else str(home),
+            "data": "" if gateway_marker or data is None else str(data),
+            "home": "" if home is None else str(home),
         })
     agent_rows.sort(key=lambda r: (_BADGE_ORDER.get(r["badge"], 9), r["label"]))
 
@@ -235,7 +257,7 @@ def build_panel_state(
         approvals
         or stats.get("pending")
         or any(stats.get(key) for key in (
-            "allow", "deny", "ai", "expired", "host_timeout",
+            "allow", "deny", "ai", "expired", "host_timeout", "terminal",
         ))
     )
 
@@ -246,6 +268,8 @@ def build_panel_state(
         "hook": hook,
         "roots": list(roots),
         "api_key_set": api_key_set,
+        "model": dict(model_status or {}),
+        "notifications": dict(notifications or {}),
         "auto_review": {
             "enabled": auto_review_enabled,
             "signed": "auto_review" in authorized_scopes,
@@ -260,14 +284,10 @@ def build_panel_state(
         # 没配 key 时 respond 走不了（红线 3），控件必须置灰并说清原因，
         # 而不是"能点、点了不生效"——那正是假控件的定义。
         "speak": bool(speak),
-        "speak_available": bool(speak) or api_key_set,
-        # B11：播报审查。**``broadcast_review_available`` 单独一个字段**，
-        # 理由同 speak_available——没配 key 时送审走不了（红线 3），
-        # 控件必须置灰并说清缺什么，而不是"能点、点了不生效"。
-        # 已经开着的要一直显示成可用：用户开着的时候把 key 删了，
-        # 控件不该当场变灰，那会让人以为设置丢了。
+        "speak_available": bool(api_key_set),
+        # B11：播报审查。空 key 时必须明确不可用；已开启但缺 key 由 attention 提示。
         "broadcast_review": bool(auto_review_enabled),
-        "broadcast_review_available": bool(auto_review_enabled) or api_key_set,
+        "broadcast_review_available": bool(api_key_set),
         # 三个计数回答"这东西花了多少 key"。只增不减，重载归零——
         # 面板显示时说明是本次启动以来的量，别让它冒充历史总量。
         "broadcast_review_stats": dict(broadcast_review_stats or {}),
@@ -305,6 +325,7 @@ _DECIDED_BY_SUBJECT = {
 _DECIDED_BY_OUTCOME = {
     "expired": "到期未决定",
     "host_timeout": "回填时连接断开，没送出去",
+    "terminal": "已在 Agent 终端处理",
 }
 
 

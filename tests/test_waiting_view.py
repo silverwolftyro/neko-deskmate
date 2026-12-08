@@ -59,11 +59,11 @@ def _session(agent="claude-code", session="s1", light="running",
 def _approval(request_id="r1", agent="claude-code", session="s1",
               summary="Bash: rm -rf build/", working=r"D:\work\proj",
               state="pending", age=60.0, risk="notice", command_length=20,
-              action_class="recoverable"):
+              action_class="recoverable", tool_name="Bash", plan=""):
     return {
         "request_id": request_id, "agent": agent, "session_id": session,
         "state": state, "created_at": NOW - age,
-        "tool_name": "Bash", "tool_summary": summary,
+        "tool_name": tool_name, "tool_summary": summary, "plan": plan,
         "working_directory": working,
         # 真实快照一直带这三个（``PendingApproval.as_dict``）。老夹具漏了它们，
         # 于是"面板上看不见风险"这件事在测试里全绿。
@@ -357,6 +357,29 @@ def test_summary_wording() -> None:
 def test_title_is_stable() -> None:
     """标签页用的是标题，测试钉住它别被随手改——用户已经认得了。"""
     assert TITLE == "同桌猫 · 任务卡"
+
+
+def test_plan_review_hub_options_match_claude() -> None:
+    session = _session(light="waiting")
+    session.waiting_kind = "plan_review"
+    cards = _cards(
+        approvals=[_approval("r-plan", summary="ExitPlanMode: 计划",
+                             tool_name="ExitPlanMode", plan="计划正文")],
+        sessions=[session],
+    )
+    state = _state(cards)
+    actions = build_waiting_actions(state)
+    assert actions["plan_accept_r-plan"]["args"]["option"] == "accept_edits"
+    assert actions["plan_manual_r-plan"]["args"]["option"] == "manual"
+    assert actions["plan_deny_r-plan"]["args"]["option"] == "deny"
+
+    html_text = build_waiting_html(state)
+    assert "批准并自动接受编辑" in html_text
+    assert "批准并手动确认编辑" in html_text
+    assert "拒绝并继续规划" in html_text
+    assert "请选择计划审核选项" in html_text
+    assert "请回到 Claude Code 审阅计划" not in html_text
+
 
 
 # ── 7. B 条：一键放行面必须带风险信息（2026-11-28）────────────────────

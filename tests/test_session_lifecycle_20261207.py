@@ -140,7 +140,7 @@ def test_plan_review_waiting_clears_when_the_tool_returns() -> None:
     notices = tracker.feed(waiting)
     assert len(notices) == 1
     assert "计划已写好" in notices[0].headline
-    assert "回到 Claude Code" in notices[0].detail
+    assert "审批卡或 Hub" in notices[0].detail
     tracker.feed(_outcome(T0 + 1, action_id="plan_1", ok=True, kind=""))
     assert tracker.counts()["waiting"] == 0
     assert tracker.counts()["running"] == 1
@@ -201,6 +201,54 @@ def test_failure_voice_cooldown_is_per_session_not_per_incident() -> None:
         second.extend(tracker.feed(_outcome(T0 + 5 + step, action_id=f"b{step}")))
     assert len(second) == 1
     assert second[0].voice_allowed is False
+
+
+def test_retry_escalation_keeps_its_only_voice_through_confirmation() -> None:
+    tracker = ProgressTracker(TrackerConfig(failure_profile="heavy"))
+    notices = []
+    for step in range(3):
+        notices.extend(tracker.feed(_outcome(T0 + step, action_id=f"a{step}")))
+    assert len(notices) == 1
+    assert notices[0].fingerprint.startswith("retry|")
+    assert notices[0].voice_allowed is True
+
+    state = tracker.state_of("claude-code", "s1")
+    assert state is not None
+    spoken_at = state.failure_voice_at[("Bash", "")]
+    assert tracker.tick(T0 + 121) == []
+    assert state.failure_voice_at[("Bash", "")] == spoken_at
+
+
+def test_confirmed_failure_keeps_later_retry_escalation_text_only() -> None:
+    tracker = ProgressTracker(TrackerConfig(failure_profile="heavy"))
+    tracker.feed(_outcome(T0, action_id="a0"))
+    confirmed = tracker.tick(T0 + 121)
+    assert len(confirmed) == 1
+    assert confirmed[0].voice_allowed is True
+
+    state = tracker.state_of("claude-code", "s1")
+    assert state is not None
+    spoken_at = state.last_failure_voice_at
+    tracker.feed(_outcome(T0 + 242, action_id="a1"))
+    escalated = tracker.feed(_outcome(T0 + 243, action_id="a2"))
+    assert len(escalated) == 1
+    assert escalated[0].fingerprint.startswith("retry|")
+    assert escalated[0].voice_allowed is False
+    assert state.last_failure_voice_at == spoken_at
+
+
+def test_success_opens_a_new_voice_incident_after_cooldown() -> None:
+    tracker = ProgressTracker()
+    tracker.feed(_outcome(T0, action_id="a0"))
+    first = tracker.tick(T0 + 121)
+    assert len(first) == 1
+    assert first[0].voice_allowed is True
+
+    tracker.feed(_outcome(T0 + 122, action_id="ok", ok=True))
+    tracker.feed(_outcome(T0 + 300, action_id="a1"))
+    second = tracker.tick(T0 + 421)
+    assert len(second) == 1
+    assert second[0].voice_allowed is True
 
 
 def test_plan_waiting_card_renders_resume_without_approval_buttons() -> None:

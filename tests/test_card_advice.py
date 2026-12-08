@@ -998,3 +998,95 @@ def test_a_negative_answer_never_reaches_the_card_as_allow(reply: str) -> None:
         server.shutdown()
         server.server_close()
         gateway.stop()
+
+
+def test_plan_card_skips_command_advice_and_uses_local_explanation() -> None:
+    gateway = _gateway(ai_judgement=True, has_api_key=True)
+    try:
+        logger, ctx = ListLogger(), FakeCtx()
+        advisor = ModelAdvisor(enabled=True, api_key="k", base_url="http://x", model="m")
+
+        def exploding(**_kwargs: Any) -> Advice:
+            raise AssertionError("计划审核不应调用命令建议模型")
+
+        advisor.suggest = exploding  # type: ignore[method-assign]
+        plugin = _plugin(gateway, advisor, logger, ctx)
+        request = ApprovalRequest(
+            session_id="sess-plan", request_id="r-plan", tool_name="ExitPlanMode",
+            tool_summary="ExitPlanMode: 发布计划", plan="# 发布计划\n\n1. 跑测试\n2. 打包",
+            tool_input={"plan": "# 发布计划\n\n1. 跑测试\n2. 打包"},
+            working_directory=r"D:\demo",
+        )
+        pending = PendingApproval(request)
+        with gateway._lock:  # noqa: SLF001
+            gateway._records[pending.key] = pending  # noqa: SLF001
+
+        asyncio.run(plugin._create_approval_card(pending))  # noqa: SLF001
+        assert pending.advice["state"] == ADVICE_STATE_FALLBACK
+        assert "想按计划开始执行" in ctx.cards[0]["html"]
+        assert "具体命令仍会单独审批" in ctx.cards[0]["html"]
+
+        asyncio.run(plugin.approval_explain("r-plan", {}))  # noqa: SLF001
+        visible = _visible(ctx.cards[1]["html"])
+        assert "这是计划确认，不是命令执行" in visible
+        assert "跑测试" in visible
+        assert "它想运行" not in visible
+        assert "未识别的命令" not in visible
+    finally:
+        gateway.stop()
+
+
+def test_edit_card_skips_command_advice_and_uses_file_explanation() -> None:
+    gateway = _gateway(ai_judgement=True, has_api_key=True)
+    try:
+        logger, ctx = ListLogger(), FakeCtx()
+        advisor = ModelAdvisor(enabled=True, api_key="k", base_url="http://x", model="m")
+
+        def exploding(**_kwargs: Any) -> Advice:
+            raise AssertionError("文件编辑不应调用命令建议模型")
+
+        advisor.suggest = exploding  # type: ignore[method-assign]
+        plugin = _plugin(gateway, advisor, logger, ctx)
+        request = ApprovalRequest(
+            session_id="sess-edit", request_id="r-edit", tool_name="Edit",
+            tool_summary=r"Edit: D:\demo\agent.py",
+            tool_input={"file_path": r"D:\demo\agent.py", "old_string": "a", "new_string": "b"},
+            working_directory=r"D:\demo",
+        )
+        pending = PendingApproval(request)
+        with gateway._lock:  # noqa: SLF001
+            gateway._records[pending.key] = pending  # noqa: SLF001
+
+        asyncio.run(plugin._create_approval_card(pending))  # noqa: SLF001
+        assert pending.advice["state"] == ADVICE_STATE_FALLBACK
+        visible = _visible(ctx.cards[0]["html"])
+        assert "想修改文件" in visible
+        assert "未识别的命令" not in visible
+
+        asyncio.run(plugin.approval_explain("r-edit", {}))  # noqa: SLF001
+        visible = _visible(ctx.cards[1]["html"])
+        assert "这是工具调用，不是命令执行" in visible
+        assert "旧内容（预览）" in visible
+        assert "它想运行" not in visible
+    finally:
+        gateway.stop()
+
+
+def test_terminal_takeover_updates_the_visible_card() -> None:
+    from plugin.plugins.agent_deskmate.approval import DECIDED_BY_TERMINAL
+
+    gateway = _gateway()
+    try:
+        logger, ctx = ListLogger(), FakeCtx()
+        plugin = _plugin(gateway, None, logger, ctx)
+        pending = _pending(gateway)
+        asyncio.run(plugin._create_approval_card(pending))  # noqa: SLF001
+        pending.decided_by = DECIDED_BY_TERMINAL
+
+        asyncio.run(plugin._settle_approval_card(pending))  # noqa: SLF001
+
+        assert ctx.update_calls
+        assert "已在 Agent 终端处理" in ctx.update_calls[0]["html"]
+        assert "data-neko-action" not in ctx.update_calls[0]["html"]
+    finally:
+        gateway.stop()

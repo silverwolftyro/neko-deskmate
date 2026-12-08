@@ -40,8 +40,9 @@ from enum import Enum
 from typing import Any
 
 # ── 四个角色 ──────────────────────────────────────────────────────────────
-# 与"背后是哪家 Agent"无关。缺角是降级，不是故障：看不到 waiting 的会话
-# 永远不会变 🟡，但 🟢/🔴 照报（任务书 §1.3 原则）。
+# 与"背后是哪家 Agent"无关。缺角是降级，不是故障：没有 waiting 角色
+# 事件源时不会变 🟡，但 🟢/🔴 照报；已有 waiting / waiting_input 事件源
+# 的会话可进入等待态（任务书 §1.3 原则）。
 
 ROLE_ACTION = "action"      # 它动手了吗
 ROLE_OUTCOME = "outcome"    # 结果如何（靠 action_id 与 action 配对）

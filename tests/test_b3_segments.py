@@ -209,6 +209,18 @@ def test_empty_segments_do_not_show_up() -> None:
     assert len(translate_segments("rm -rf x &&")) == 1
 
 
+def test_heredoc_card_has_no_unknown_python_line_actions() -> None:
+    command = "python - <<'PY'\nimport json\nprint(json.dumps({'ok': True}))\nPY"
+    html = build_card_html(
+        subject="claude-code", tool_summary="Bash: python stdin script",
+        session_id="s", working_directory=WD, command=command,
+    )
+    assert "运行 Python 标准输入脚本" in html
+    assert "未识别的命令" not in html
+    assert "未识别的命令：import json" not in html
+    assert "包含多个动作" not in html
+
+
 def test_segment_order_is_stable_for_equal_danger() -> None:
     """同样危险时按命令里的先后——不许随机重排。"""
     actions = card_actions("rm -rf a && rm -rf b", working_directory=WD)

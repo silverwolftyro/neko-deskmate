@@ -60,15 +60,13 @@ def test_explain_context_switch_defaults_off_and_can_be_shown_on() -> None:
 
 
 @pytest.mark.parametrize("filename", ["panel.tsx", "panel.en.tsx"])
-def test_explain_context_on_button_is_enabled_when_switch_is_off(filename: str) -> None:
-    """关闭时“开启”必须可点；写反 disabled 条件会让开关永远打不开。"""
+def test_explain_context_switch_is_controlled_and_toggleable(filename: str) -> None:
+    """开关由后端状态控制，关闭时也必须可点。"""
     panel = Path(__file__).parents[1] / "ui" / filename
     text = panel.read_text(encoding="utf-8")
-    on_button = text.split("onClick={() => onSetExplainContext(true)}", 1)[0].rsplit("<Button", 1)[1]
-    assert "state.explain_include_context === true" in on_button
-    assert "!state.explain_include_context" not in on_button
-    off_button = text.split("onClick={() => onSetExplainContext(false)}", 1)[0].rsplit("<Button", 1)[1]
-    assert "state.explain_include_context !== true" in off_button
+    assert "checked={state.explain_include_context === true}" in text
+    assert "onChange={(value: boolean) => onSetExplainContext(value)}" in text
+    assert "disabled={!running || savingExplainContext}" in text
 
 
 # ── onboarding ──────────────────────────────────────────────────────────
@@ -78,7 +76,7 @@ def test_onboarding_received_request_defaults_to_false() -> None:
     assert _base()["onboarding"]["received_request"] is False
 
 
-@pytest.mark.parametrize("key", ["pending", "allow", "deny", "ai", "expired", "host_timeout"])
+@pytest.mark.parametrize("key", ["pending", "allow", "deny", "ai", "expired", "host_timeout", "terminal"])
 def test_onboarding_received_request_uses_real_approval_stats(key: str) -> None:
     state = _base(approval_stats={key: 1})
     assert state["onboarding"]["received_request"] is True
@@ -244,6 +242,7 @@ def test_a_user_allow_keeps_the_success_tone() -> None:
 @pytest.mark.parametrize("decided_by,expected", [
     ("expired", "到期未决定"),
     ("host_timeout", "回填时连接断开，没送出去"),
+    ("terminal", "已在 Agent 终端处理"),
 ])
 def test_a_non_decision_says_so_instead_of_you_did_not_decide(
         decided_by: str, expected: str) -> None:
@@ -277,7 +276,7 @@ def test_no_raw_internal_word_leaks_into_the_log() -> None:
     而这一栏是日志（和通知同一个出口性质），"自动审查档放行了"正是在
     陈述一件已经发生的事，不是请用户去允许。
     """
-    for decided_by in ("user", "ai", "rule", "expired", "host_timeout"):
+    for decided_by in ("user", "ai", "rule", "expired", "host_timeout", "terminal"):
         for decision in ("allow", "deny", None):
             row = {"created_at": NOW, "decision": decision,
                    "decided_by": decided_by, "tool_name": "Bash",
@@ -509,12 +508,21 @@ def test_speak_unavailable_without_key():
     assert state["speak_available"] is False
 
 
-def test_speak_stays_available_once_on():
-    """已经开着的不因为后来 key 被撤掉就变成不可用——
-    那会让控件显示成"你现在这个设置不合法"，而用户只是想改回去。"""
+def test_speak_enabled_without_key_is_unavailable_and_warned():
+    """已经开着但缺 key：设置保留，功能明确不可用，并提示用户。"""
     state = _base(api_key_set=False, speak=True)
     assert state["speak"] is True
-    assert state["speak_available"] is True
+    assert state["speak_available"] is False
+    assert any("猫娘复述已开启但缺模型密钥" == row["title"]
+               for row in state["attention"])
+
+
+def test_broadcast_review_unavailable_without_key():
+    state = _base(api_key_set=False, auto_review_enabled=True)
+    assert state["broadcast_review"] is True
+    assert state["broadcast_review_available"] is False
+    assert any("自动审查已启用但缺模型密钥" == row["title"]
+               for row in state["attention"])
 
 
 # ── B11：被压掉的播报要能在「日志」页看见 ──────────────────────────────

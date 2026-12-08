@@ -19,6 +19,7 @@ from __future__ import annotations
 import queue
 import time
 from collections import OrderedDict, deque
+from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -1208,6 +1209,24 @@ def test_a_confirmed_failure_speaks_too() -> None:
     assert host.pushed[0]["ai_behavior"] == "respond"
     assert "出事" in host.pushed[0]["parts"][0]["text"] \
         or "出事" in host.pushed[1]["parts"][0]["text"]
+
+
+def test_voice_disallowed_notice_is_pushed_blind() -> None:
+    """同一 incident 的后续升级只出文字，不预留或调用语音。"""
+    notice = replace(_notice(Light.ERROR), voice_allowed=False)
+    host = _Host(model={"api_key": "k"})
+    host._broadcaster.reserve_ai_behavior = lambda *_a, **_kw: pytest.fail(  # noqa: SLF001
+        "voice_disallowed notice must not reserve speech"
+    )
+    host._broadcaster.speak = lambda *_a, **_kw: pytest.fail(  # noqa: SLF001
+        "voice_disallowed notice must not speak"
+    )
+
+    result = plugin_module._deliver_notice(  # noqa: SLF001
+        host, notice, voice_on=True, has_key=True)
+    assert result == "sent"
+    assert len(host.pushed) == 1
+    assert host.pushed[0]["ai_behavior"] == "blind"
 
 
 def test_voice_off_silences_every_spoken_role() -> None:

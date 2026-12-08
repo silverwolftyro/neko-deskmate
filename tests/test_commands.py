@@ -12,6 +12,11 @@
 from __future__ import annotations
 
 import pytest
+from plugin.plugins.agent_deskmate.approval import classify_command
+from plugin.plugins.agent_deskmate.command_facts import (
+    heredoc_script_summary,
+    translate_segments,
+)
 from plugin.plugins.agent_deskmate.commands import (
     BANNED_INTERNAL,
     BANNED_PHRASES,
@@ -491,6 +496,14 @@ def test_strip_heredocs_drops_body_keeps_delimiters():
     assert 'cd "D:/w/agent_deskmate"' in got
 
 
+def test_strip_heredocs_can_drop_closers_for_display():
+    cmd = _heredoc_case()
+    got = strip_heredocs(cmd, keep_closers=False)
+    assert "PYEOF" in got  # opener still names the heredoc
+    assert got.count("PYEOF") == 1
+    assert "rm -rf" not in got
+
+
 def test_strip_heredocs_idempotent():
     once = strip_heredocs(_heredoc_case())
     assert strip_heredocs(once) == once
@@ -550,6 +563,58 @@ def test_target_unparseable_agrees_with_is_delete_command():
     cmd = _heredoc_case()
     assert is_delete_command(cmd) is False
     assert target_unparseable(cmd) is False
+
+
+def test_heredoc_display_is_one_script_action_not_python_lines():
+    cmd = _heredoc_case()
+    facts = translate_segments(cmd, working_directory=CWD)
+    assert len(facts) == 2  # cd + python stdin script
+    script_fact = next(fact for fact in facts if fact.action == "运行 Python 标准输入脚本")
+    assert script_fact.known is True
+    assert not any("未识别" in fact.action for fact in facts if fact.known)
+    assert not any("import" in fact.action or "cases" in fact.action for fact in facts)
+
+
+def test_heredoc_local_summary_is_readable_and_specific():
+    cmd = (
+        "python - <<'PY'\n"
+        "import importlib\n"
+        "pending = pending_snapshot(host)\n"
+        "audit = audit_list(host)\n"
+        "print(pending, audit)\n"
+        "PY"
+    )
+    summary = heredoc_script_summary(cmd)
+    assert "运行 Python 标准输入脚本" in summary
+    assert "动态加载本地 Python 模块" in summary
+    assert "待处理审批状态" in summary
+    assert "审批审计记录" in summary
+    assert "打印到终端" in summary
+    assert "需要你自行确认" in summary
+
+
+def test_heredoc_display_keeps_real_delete_after_body():
+    cmd = _heredoc_case() + "\nrm -rf ~"
+    facts = translate_segments(cmd, working_directory=CWD)
+    assert any(fact.irreversible for fact in facts)
+    assert any("删除" in fact.action for fact in facts)
+
+
+def test_heredoc_display_does_not_change_security_classification():
+    cmd = _heredoc_case()
+    before = classify_command(cmd, CWD)
+    translate_segments(cmd, working_directory=CWD)
+    after = classify_command(cmd, CWD)
+    assert (after.severity, after.rule, after.tier) == (
+        before.severity, before.rule, before.tier)
+
+
+def test_unclosed_heredoc_display_stays_single_and_conservative():
+    cmd = "python - <<'PY'\nprint('x')\nrm -rf ~"
+    facts = translate_segments(cmd, working_directory=CWD)
+    assert len(facts) == 1
+    assert facts[0].action == "运行 Python 标准输入脚本"
+    assert "结束标记未闭合" in heredoc_script_summary(cmd)
 
 
 # ── % 不是"目标被藏起来"（2026-11-26 真机，第四条误报） ────────────────

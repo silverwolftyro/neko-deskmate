@@ -1275,8 +1275,11 @@ def _heredoc_substitutions(command: str) -> list[str]:
     return found
 
 
-def strip_heredocs(command: str) -> str:
+def strip_heredocs(command: str, *, keep_closers: bool = True) -> str:
     """把 heredoc 的**正文行**丢掉，只留开头行与结束行。幂等。
+
+    ``keep_closers=False`` 供展示层使用：结束标记也不是动作，不应单独占一行。
+    安全侧继续使用默认值，保留既有解析形状。
 
     ## 为什么需要它（2026-11-26 真机，连误报三次）
 
@@ -1315,10 +1318,13 @@ def strip_heredocs(command: str) -> str:
     lines = text.split("\n")
     regions, _closed = _heredoc_regions(text)
     body_lines: set[int] = set()
-    for _spec, start, end, _region_closed in regions:
+    closer_lines: set[int] = set()
+    for _spec, start, end, region_closed in regions:
         body_lines.update(range(start, end))
+        if region_closed and not keep_closers:
+            closer_lines.add(end)
     return "\n".join(line for index, line in enumerate(lines)
-                     if index not in body_lines)
+                     if index not in body_lines and index not in closer_lines)
 
 
 def _command_bodies(command: str) -> list[list[tuple[str, str]]]:

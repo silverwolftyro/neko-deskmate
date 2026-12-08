@@ -314,11 +314,7 @@ def test_renamed_user_copy_replaces_legacy_wording(tmp_path: Path) -> None:
     for old, new in (
         ("审批 Hook 已装配", "审批连接已就绪"),
         ("复核时附带任务上下文", "解释时参考任务上下文"),
-        ("开启，附带任务上下文", "已开启，解释时参考任务上下文"),
-        ("关闭，不读转录", "关闭，不读取对话记录"),
         ("Include task context in review", "Use task context in explanations"),
-        ("Off, do not read transcripts", "Off, do not read conversation records"),
-        ("On, include task context", "On, use task context in explanations"),
     ):
         assert old not in panel_copy, f"旧面板文案仍在：{old}"
         assert new in panel_copy, f"新面板文案未出现：{new}"

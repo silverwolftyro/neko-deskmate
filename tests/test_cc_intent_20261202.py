@@ -10,6 +10,7 @@ from plugin.plugins.agent_deskmate import (
     _rule_conclusion,
     _task_evidence_supported,
 )
+from plugin.plugins.agent_deskmate.agent_intent import tool_input_digest
 from plugin.plugins.agent_deskmate.approval import ApprovalRequest, PendingApproval
 from plugin.plugins.agent_deskmate.cc_intent import read_cc_intent
 from plugin.plugins.agent_deskmate.model_advice import STATE_OK, ExplanationReview
@@ -446,10 +447,10 @@ def test_read_cc_intent_does_not_cross_tool_result_for_agent_lead(tmp_path) -> N
         _line("user", [{"type": "tool_result", "tool_use_id": "t1",
                         "content": "旧工具结果"}]),
     ])
-    assert read_cc_intent(str(path), tool_use_id="missing") == {
-        "user_task": "检查当前命令输出",
-        "agent_lead": "",
-    }
+    reasons: list[str] = []
+    assert read_cc_intent(str(path), tool_use_id="missing",
+                          reason_out=reasons) is None
+    assert reasons == ["target_not_found"]
 
 
 def test_read_cc_intent_matches_command_when_tool_id_is_unavailable(tmp_path) -> None:
@@ -468,6 +469,50 @@ def test_read_cc_intent_matches_command_when_tool_id_is_unavailable(tmp_path) ->
     result = read_cc_intent(str(path), command="current")
     assert result is not None
     assert result["agent_lead"] == "当前命令说明"
+
+
+def test_read_cc_intent_uses_input_digest_when_permission_request_has_no_id(tmp_path) -> None:
+    path = tmp_path / "transcript.jsonl"
+    current = {"command": "echo same", "description": "current"}
+    _write(path, [
+        _line("user", [{"type": "text", "text": "检查当前命令输出"}]),
+        _line("assistant", [{"type": "text", "text": "旧说明"},
+                            {"type": "tool_use", "id": "t1", "name": "Bash",
+                             "input": {"command": "echo same",
+                                       "description": "old"}}]),
+        _line("user", [{"type": "tool_result", "tool_use_id": "t1",
+                        "content": "旧工具结果"}]),
+        _line("assistant", [{"type": "text", "text": "当前命令说明"},
+                            {"type": "tool_use", "id": "t2", "name": "Bash",
+                             "input": current}]),
+    ])
+    assert read_cc_intent(
+        str(path), tool_name="Bash", command="echo same",
+        tool_input_digest=tool_input_digest(current),
+    ) == {"user_task": "检查当前命令输出", "agent_lead": "当前命令说明"}
+
+
+def test_read_cc_intent_rejects_ambiguous_identical_calls(tmp_path) -> None:
+    path = tmp_path / "transcript.jsonl"
+    call = {"type": "tool_use", "id": "t1", "name": "Bash",
+            "input": {"command": "echo same"}}
+    _write(path, [
+        _line("user", [{"type": "text", "text": "检查当前命令输出"}]),
+        _line("assistant", [{"type": "text", "text": "并行调用"}, call,
+                            {**call, "id": "t2"}]),
+    ])
+    reasons: list[str] = []
+    assert read_cc_intent(
+        str(path), tool_name="Bash", command="echo same",
+        tool_input_digest=tool_input_digest(call["input"]), reason_out=reasons,
+    ) is None
+    assert reasons == ["target_ambiguous"]
+
+
+def test_read_cc_intent_reports_missing_path_without_reading() -> None:
+    reasons: list[str] = []
+    assert read_cc_intent("", reason_out=reasons) is None
+    assert reasons == ["missing_path"]
 
 
 def test_read_cc_intent_without_real_user_message_returns_none(tmp_path) -> None:

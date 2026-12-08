@@ -8,6 +8,7 @@ from plugin.plugins.agent_deskmate import AgentDeskmatePlugin
 from plugin.plugins.agent_deskmate.approval import ApprovalRequest, PendingApproval, build_explain_html
 from plugin.plugins.agent_deskmate.commands import analyze_command
 from plugin.plugins.agent_deskmate.model_advice import (
+    STATE_BAD_RESPONSE,
     STATE_INVALID,
     STATE_OK,
     ExplanationReview,
@@ -177,6 +178,35 @@ def test_explanation_request_has_enough_output_budget(monkeypatch) -> None:
     assert captured["max_tokens"] == 1200
 
 
+def test_explanation_sse_response_does_not_retry(monkeypatch) -> None:
+    calls = 0
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return b'data: {"choices":[{"message":{"content":"x"}}]}\n\n'
+
+    def fake_open(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        return Response()
+
+    monkeypatch.setattr("plugin.plugins.agent_deskmate.model_advice.open_http", fake_open)
+    advisor = ModelAdvisor(protocol="openai", base_url="https://example.test/v1",
+                           api_key="test", model="fake", enabled=True)
+    review = advisor.explain(tool_name="Bash", command="echo ok", cwd=r"D:/repo",
+                             severity="notice", rule="", action_class="recoverable",
+                             facts="")
+    assert review.state == STATE_BAD_RESPONSE
+    assert "SSE" in review.detail
+    assert calls == 1
+
+
 def test_explanation_prompt_redacts_context_secrets() -> None:
     prompt = build_explanation_prompt(
         tool_name="Bash", command="echo ok", cwd=r"D:\repo",
@@ -213,12 +243,14 @@ def test_explanation_review_salvages_fields_from_truncated_json() -> None:
     assert "未闭合" in review.detail
 
 
-def test_explanation_review_rejects_empty_payload_and_raw_fallback() -> None:
+def test_explanation_review_rejects_empty_payload_and_accepts_specific_raw_text() -> None:
     assert parse_explanation_review("```json\n{}\n```").state == STATE_INVALID
     fallback = parse_explanation_review("模型说：这个目标不存在，建议拒绝。")
-    assert fallback.state == STATE_INVALID
+    assert fallback.state == STATE_OK
     assert fallback.summary
     assert fallback.recommendation == "unsure"
+    assert "直接中文解释" in fallback.detail
+    assert parse_explanation_review("谨慎确认").state == STATE_INVALID
 
 
 def test_explanation_prompt_redacts_secrets_and_marks_prompt_unknown() -> None:

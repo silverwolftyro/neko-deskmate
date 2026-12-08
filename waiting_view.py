@@ -221,6 +221,8 @@ class ApprovalRow:
     #: 只读预览与目标路径不确定：Hub 也要给出明确结论，不能套高风险模板。
     dry_run: bool = False
     opaque_target: bool = False
+    tool_name: str = ""
+    plan: str = ""
 
     @property
     def buttons(self) -> dict[str, dict[str, object]]:
@@ -232,6 +234,30 @@ class ApprovalRow:
         id 前缀 request_id，避免两条审批互相覆盖。
         """
         rid = self.request_id
+        if self.tool_name == "ExitPlanMode":
+            return {
+                f"plan_accept_{rid}": {
+                    "entry": "approval_decide",
+                    "args": {"request_id": rid, "decision": "allow",
+                             "option": "accept_edits"},
+                    "label": "批准并自动接受编辑", "class": "once",
+                },
+                f"plan_manual_{rid}": {
+                    "entry": "approval_decide",
+                    "args": {"request_id": rid, "decision": "allow",
+                             "option": "manual"},
+                    "label": "批准并手动确认编辑", "class": "once",
+                },
+                f"plan_deny_{rid}": {
+                    "entry": "approval_decide",
+                    "args": {"request_id": rid, "decision": "deny",
+                             "option": "deny"},
+                    "label": "拒绝并继续规划", "class": "deny",
+                },
+                f"explain_{rid}": {"entry": "approval_explain",
+                                   "args": {"request_id": rid},
+                                   "label": "这是什么", "class": "explain"},
+            }
         buttons = {
             f"once_{rid}": {
                 "entry": "approval_decide",
@@ -362,6 +388,8 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
             target_missing=bool(row.get("target_missing")),
             dry_run=bool(row.get("dry_run")),
             opaque_target=bool(row.get("opaque_target")),
+            tool_name=str(row.get("tool_name") or ""),
+            plan=str(row.get("plan") or ""),
             command_length=int(row.get("command_length") or 0),
             wait_age=max(0.0, now - created) if created else 0.0,
         ))
@@ -637,13 +665,22 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
     doing_html = (f'<p class="doing">{html.escape(card.doing)}</p>'
                   if card.doing else "")
     guidance_html = ""
-    if card.status == "waiting" and card.waiting_kind in {"plan_review", "question"}:
-        action = ("审阅计划" if card.waiting_kind == "plan_review" else "回答问题")
+    if card.status == "waiting" and card.waiting_kind == "plan_review":
+        if card.approvals:
+            guidance_html = ('<p class="doing">请选择计划审核选项；'
+                             '也可回到 Claude Code 继续规划。</p>')
+        else:
+            guidance_html = (
+                f'<p class="doing">请回到 Claude Code 审阅计划：'
+                f'<code>{html.escape(card.resume)}</code></p>'
+                if card.resume else
+                '<p class="doing">请回到 Claude Code 审阅计划</p>')
+    elif card.status == "waiting" and card.waiting_kind == "question":
         guidance_html = (
-            f'<p class="doing">请回到 Claude Code {action}：'
+            f'<p class="doing">请回到 Claude Code 回答问题：'
             f'<code>{html.escape(card.resume)}</code></p>'
             if card.resume else
-            f'<p class="doing">请回到 Claude Code {action}</p>')
+            '<p class="doing">请回到 Claude Code 回答问题</p>')
     where_html = _cwd_html(card.workspace)
     diagnostics_html = (
         '<details class="path-more"><summary>诊断信息</summary>'
@@ -694,11 +731,12 @@ def _ask_html(row: ApprovalRow) -> str:
         "once": "允许这一次", "deny": "拒绝", "explain": "这是什么",
     }
     buttons = "".join(
-        f'<button class="{kind}" data-neko-action="{action_id}">'
-        f'{labels[kind]}</button>'
-        for action_id in row.buttons
+        f'<button class="{html.escape(str(spec.get("class") or kind))}" '
+        f'data-neko-action="{html.escape(action_id)}">'
+        f'{html.escape(str(spec.get("label") or labels.get(kind, kind)))}</button>'
+        for action_id, spec in row.buttons.items()
         for kind in [action_id.split("_", 1)[0]]
-        if kind in labels
+        if kind in labels or "label" in spec
     )
     return (f'<div class="ask"><p>{line}{badge}</p>{where}'
             f'<div class="row">{buttons}</div></div>')

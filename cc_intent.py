@@ -13,12 +13,15 @@ CLAUDE_ROOT = Path.home() / ".claude"
 
 
 def read_cc_intent(transcript_path: str, max_chars: int = 500, *,
-                   tool_use_id: str = "", command: str = "",
-                   timeout: float = DEFAULT_TIMEOUT_SECONDS) -> dict[str, str] | None:
+                   tool_use_id: str = "", tool_name: str = "", command: str = "",
+                   tool_input_digest: str = "",
+                   timeout: float = DEFAULT_TIMEOUT_SECONDS,
+                   reason_out: list[str] | None = None) -> dict[str, str] | None:
     return read_agent_intent(
         "claude-code", transcript_path, max_chars,
-        tool_use_id=tool_use_id, command=command, timeout=timeout,
-        claude_root=CLAUDE_ROOT,
+        tool_use_id=tool_use_id, tool_name=tool_name, command=command,
+        tool_input_digest=tool_input_digest, timeout=timeout,
+        claude_root=CLAUDE_ROOT, reason_out=reason_out,
     )
 
 

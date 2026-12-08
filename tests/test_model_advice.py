@@ -36,7 +36,9 @@ from plugin.plugins.agent_deskmate.model_advice import (
     SUGGEST_UNSURE,
     Advice,
     ModelAdvisor,
+    _extract_text,
     _parse,
+    _response_empty_detail,
     build_prompt,
 )
 
@@ -377,6 +379,7 @@ def test_openai_request_shape() -> None:
     # 契约：temperature 0、max_tokens 小
     assert body["temperature"] == 0
     assert body["max_tokens"] == MAX_TOKENS
+    assert body["stream"] is False
     assert body["model"] == "deepseek-chat"
     # 鉴权用 Bearer，且 key 不在 body 里
     assert recorder.headers[0]["authorization"] == "Bearer secret-key"
@@ -403,6 +406,7 @@ def test_anthropic_request_shape() -> None:
     assert recorder.headers[0]["x-api-key"] == "sk-ant"
     assert recorder.headers[0]["anthropic-version"]
     assert "system" in recorder.bodies[0]
+    assert recorder.bodies[0]["stream"] is False
 
 
 def test_401_is_its_own_tier() -> None:
@@ -443,7 +447,35 @@ def test_empty_choices_is_the_invalid_tier() -> None:
         server.shutdown()
         server.server_close()
     assert advice.state == STATE_INVALID
-    assert advice.detail == "响应里没有正文"
+    assert advice.detail == "响应里没有可读正文"
+
+
+@pytest.mark.parametrize("payload,protocol,expected", [
+    ({"choices": [{"message": {"content": [
+        {"type": "text", "text": "第一段"},
+        {"type": "output_text", "text": "第二段"},
+    ]}}]}, "openai", "第一段\n第二段"),
+    ({"output_text": "顶层正文"}, "openai", "顶层正文"),
+    ({"content": "Anthropic 字符串正文"}, "anthropic", "Anthropic 字符串正文"),
+    ({"content": [{"type": "text", "text": "Anthropic 文本块"}]},
+     "anthropic", "Anthropic 文本块"),
+])
+def test_extract_text_supports_common_response_shapes(payload, protocol, expected) -> None:
+    assert _extract_text(payload, protocol) == expected
+
+
+def test_reasoning_content_is_never_used_as_final_text() -> None:
+    payload = {"choices": [{
+        "finish_reason": "stop",
+        "message": {"content": None, "reasoning_content": "隐藏推理"},
+    }]}
+    assert _extract_text(payload, "openai") == ""
+    assert _response_empty_detail(payload, "openai") == "模型只返回了推理内容，没有最终正文"
+
+
+def test_length_finish_reason_has_specific_diagnostic() -> None:
+    payload = {"choices": [{"finish_reason": "length", "message": {"content": ""}}]}
+    assert _response_empty_detail(payload, "openai") == "模型输出被长度上限截断，未返回最终正文"
 
 
 def test_non_http_base_url_is_rejected_before_any_request() -> None:

@@ -491,21 +491,6 @@
                 "critical"
               ]
             },
-            "api_key": {
-              "type": "string",
-              "title": "API key",
-              "description": "Key used to call the model. Empty means no model is connected. It is never shown in logs, cards or any echo.",
-              "x-title-i18n": {
-                "en": "API key",
-                "zh-CN": "接口密钥"
-              },
-              "x-description-i18n": {
-                "en": "Key used to call the model. Empty means no model is connected. It is never shown in logs, cards or any echo.",
-                "zh-CN": "调用模型用的密钥。留空表示不接入模型。不会显示在日志、卡片或任何回显里。"
-              },
-              "default": "",
-              "writeOnly": true
-            },
             "explain_verbosity": {
               "type": "string",
               "title": "Detail level for explanations",
@@ -638,14 +623,14 @@
             "api_key": {
               "type": "string",
               "title": "API key",
-              "description": "The same key as in the approval section; this one takes precedence. It is never shown in logs, cards or any echo.",
+              "description": "The only model key you need to configure. It is shared by advice, explanations and review. Never shown in logs, cards or any echo.",
               "x-title-i18n": {
                 "en": "API key",
                 "zh-CN": "接口密钥"
               },
               "x-description-i18n": {
-                "en": "The same key as in the approval section; this one takes precedence. It is never shown in logs, cards or any echo.",
-                "zh-CN": "与审批那一栏填的是同一个东西，这里优先。不会显示在日志、卡片或任何回显里。"
+                "en": "The only model key you need to configure. It is shared by advice, explanations and review. Never shown in logs, cards or any echo.",
+                "zh-CN": "唯一需要填写的模型密钥，建议、解释与审查共用。不会显示在日志、卡片或任何回显里。"
               },
               "default": "",
               "writeOnly": true
@@ -692,64 +677,6 @@
                 "zh-CN": "默认关。光改成 true 还不够，还要单独确认授权。"
               },
               "default": false
-            },
-            "protocol": {
-              "type": "string",
-              "title": "Protocol",
-              "description": "openai or anthropic. Leave empty to reuse the model section.",
-              "x-title-i18n": {
-                "en": "Protocol",
-                "zh-CN": "协议"
-              },
-              "x-description-i18n": {
-                "en": "openai or anthropic. Leave empty to reuse the model section.",
-                "zh-CN": "openai 或 anthropic。留空则复用模型那一节的设置。"
-              },
-              "enum": [
-                "openai",
-                "anthropic"
-              ],
-              "default": "openai"
-            },
-            "base_url": {
-              "type": "string",
-              "title": "Base URL",
-              "description": "Leave empty to reuse the model section.",
-              "x-title-i18n": {
-                "en": "Base URL",
-                "zh-CN": "接口地址"
-              },
-              "x-description-i18n": {
-                "en": "Leave empty to reuse the model section.",
-                "zh-CN": "留空则复用模型那一节的设置。"
-              }
-            },
-            "api_key": {
-              "type": "string",
-              "title": "API key",
-              "description": "Leave empty to reuse the model section. Never echoed back.",
-              "x-title-i18n": {
-                "en": "API key",
-                "zh-CN": "接口密钥"
-              },
-              "x-description-i18n": {
-                "en": "Leave empty to reuse the model section. Never echoed back.",
-                "zh-CN": "留空则复用模型那一节的设置。永不回显。"
-              },
-              "writeOnly": true
-            },
-            "model": {
-              "type": "string",
-              "title": "Model",
-              "description": "Leave empty to reuse the model section.",
-              "x-title-i18n": {
-                "en": "Model",
-                "zh-CN": "模型"
-              },
-              "x-description-i18n": {
-                "en": "Leave empty to reuse the model section.",
-                "zh-CN": "留空则复用模型那一节的设置。"
-              }
             }
           }
         },

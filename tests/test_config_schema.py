@@ -233,22 +233,19 @@ def test_timeout_default_stays_below_the_hook_timeout(schema: dict) -> None:
 
 # ── 4. 密钥永不回显 ───────────────────────────────────────────────────────
 
-def test_api_keys_are_write_only(schema: dict) -> None:
-    """两处密钥都必须是 writeOnly——否则回显一次就把 key 泄在屏幕上。"""
-    for path in ("agent_deskmate.approval.api_key", "agent_deskmate.model.api_key"):
-        node = _dig_schema(schema, path)
-        assert node["type"] == "string", f"{path} 不该是 {node['type']}"
-        assert node.get("writeOnly") is True, f"{path} 没有标 writeOnly"
-        assert node.get("default") == "", f"{path} 的默认值该是空串"
+def test_only_model_api_key_is_write_only(schema: dict) -> None:
+    """模型密钥必须是 writeOnly，且全 schema 只保留这一处。"""
+    path = "agent_deskmate.model.api_key"
+    node = _dig_schema(schema, path)
+    assert node["type"] == "string"
+    assert node.get("writeOnly") is True
+    assert node.get("default") == ""
 
 
 def test_no_other_field_is_write_only(schema: dict) -> None:
-    """只有密钥该被藏起来。多藏一个，用户就少看见一个该看见的值。"""
     hidden = [path for path, node in _leaf_nodes(schema)
               if node.get("writeOnly")]
-    assert sorted(hidden) == ["agent_deskmate.approval.api_key",
-                              "agent_deskmate.auto_review.api_key",
-                              "agent_deskmate.model.api_key"], hidden
+    assert hidden == ["agent_deskmate.model.api_key"], hidden
 
 
 # ── 5. 给用户看的文字不许泄内部名词 ──────────────────────────────────────

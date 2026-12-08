@@ -84,7 +84,8 @@ completion_quiet_seconds = 30
 # 完成状态播报要不要说。**默认开**（2026-11-26 起）。
 # 契约层原本默认关，理由是"每一轮结束都响，正是训练用户忽略插件的那个"——
 # 但跑完时 Yui 说一声是这个插件的正事，所以产品默认反过来了。
-# 说的时候会带上这一轮用了什么（只报类别：bash 7 次、edit 4 次）。
+# 说的时候只报项目短名、Agent、确定状态与可选耗时。
+# 工具名、次数、路径、轮次、会话 ID 不属于完成播报。
 # 填了 key 就让她开口说；没填 key 只出文字（红线 3：零 key 只跑 L0）。
 boundary_notify = true
 # 失败提醒档位：light（默认）/ medium / heavy。
@@ -95,7 +96,7 @@ boundary_notify = true
 failure_profile = "light"
 # Yui 语音的总开关。**默认开**。
 # 开着的时候，有三类事情她会开口念（念不念都照样写进聊天，语音只是附赠）：
-#   1. 一轮跑完了（带这一轮用了什么，只报类别）
+#   1. 一轮跑完了（只念确定状态，不念工具类别或次数）
 #   2. 出事而且它没自己好（重试升级默认关闭，不再仅凭失败次数说它在兜圈子）
 #   3. 它停下来等你了
 # 每一步工具调用**不念**——那是滴答式播报，念了就没人听第二句。
@@ -202,10 +203,6 @@ warning_emphasis = "first_n"
 # first_n 档下，整行红字显示几次（同一类操作计）。
 warning_first_n = 3
 
-# 模型用的 key。只用来判断"有没有 key"，**不写日志、不进卡片、不给模型看**。
-# 5b 起真正被使用；见下面 [agent_deskmate.model]。
-api_key = ""
-
 # ── 模型建议（5b 最小版） ─────────────────────────────────────────────────
 # 四个字段，**不写死供应商**：protocol 只有 openai / anthropic 两种请求形状，
 # base_url 指向哪里是用户的事。默认值是 DeepSeek 官方，只因为本机现成有 key。
@@ -221,7 +218,7 @@ api_key = ""
 protocol = "openai"
 # 接口根地址，末尾不带 /v1 或 /chat/completions
 base_url = "https://api.deepseek.com"
-# 与上面 approval.api_key 等价；这里优先，为空时回退到那一处
+# 唯一模型密钥：建议、解释与审查共用。只写配置，不写日志、不进卡片、不回显。
 api_key = ""
 # 模型名
 model = "deepseek-chat"
@@ -236,11 +233,7 @@ model = "deepseek-chat"
 # 以及工作区外的标记目录删除都直接交人工确认。
 [agent_deskmate.auto_review]
 enabled = false
-# 下面四项留空表示复用 [agent_deskmate.model] 里的同一套连接信息。
-protocol = "openai"
-base_url = ""
-api_key = ""
-model = ""
+# 连接信息统一复用 [agent_deskmate.model]，不再重复配置。
 
 # ── 同一个开关还管「播报压制」（B11，2026-11-26）────────────────────────
 # **明说：填了 API key 会有明显更好的体验。** 开着之后，【警告】与【提示】

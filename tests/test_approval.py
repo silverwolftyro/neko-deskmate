@@ -26,6 +26,7 @@ import urllib.request
 from pathlib import Path
 
 import pytest
+from plugin.plugins.agent_deskmate.agent_intent import tool_input_digest
 from plugin.plugins.agent_deskmate.approval import (
     ACTION_APPROVE,
     ACTION_AUTH_CANCEL,
@@ -34,6 +35,9 @@ from plugin.plugins.agent_deskmate.approval import (
     ACTION_CLASS_RECOVERABLE,
     ACTION_DENY,
     ACTION_EXPLAIN,
+    ACTION_PLAN_ACCEPT,
+    ACTION_PLAN_DENY,
+    ACTION_PLAN_MANUAL,
     ADVICE_STATE_FALLBACK,
     ADVICE_STATE_READY,
     ADVICE_TEXT,
@@ -59,6 +63,10 @@ from plugin.plugins.agent_deskmate.approval import (
     ENTRY_DECIDE,
     ENTRY_EXPLAIN,
     HOOK_PATH,
+    PLAN_OPTION_ACCEPT_EDITS,
+    PLAN_OPTION_DENY,
+    PLAN_OPTION_MANUAL,
+    PLAN_REVIEW_TOOL,
     SESSION_END_PATH,
     TIER_EXTREME,
     TIER_UNKNOWN,
@@ -296,6 +304,18 @@ def test_build_request_tolerates_missing_fields() -> None:
     assert request.session_id == ""
     assert request.tool_summary == "未知工具"
     assert (request.session_id, request.request_id)[0] == ""
+
+
+def test_build_request_keeps_plan_and_input_digest_without_tool_use_id() -> None:
+    plan = "1. 修复审批卡\n2. 跑测试"
+    request = build_request({
+        "session_id": "s1", "tool_name": PLAN_REVIEW_TOOL,
+        "tool_input": {"plan": plan},
+    })
+    assert request.tool_use_id == ""
+    assert request.plan == plan
+    assert request.tool_summary.startswith("ExitPlanMode: 1. 修复审批卡")
+    assert request.tool_input_digest == tool_input_digest({"plan": plan})
 
 
 def test_build_request_tolerates_non_dict() -> None:
@@ -1841,6 +1861,32 @@ def test_card_actions_map_three_buttons() -> None:
     assert actions[ACTION_DENY]["args"] == {"request_id": "req-1", "decision": "deny"}
 
 
+def test_plan_card_shows_native_options_and_escaped_plan() -> None:
+    html = build_card_html(
+        subject="claude-code", tool_summary="ExitPlanMode: 计划",
+        session_id="s", working_directory=None, tool_name=PLAN_REVIEW_TOOL,
+        plan="1. 检查 <script>alert(1)</script>\n2. 跑测试",
+    )
+    assert "想按计划开始执行" in html
+    assert "批准并自动接受编辑" in html
+    assert "批准并手动确认编辑" in html
+    assert "拒绝并继续规划" in html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
+    assert "<script>alert(1)</script>" not in html
+    for action in (ACTION_PLAN_ACCEPT, ACTION_PLAN_MANUAL, ACTION_PLAN_DENY):
+        assert f'data-neko-action="{action}"' in html
+
+
+def test_plan_card_actions_match_native_options() -> None:
+    actions = build_card_actions("r-plan", PLAN_REVIEW_TOOL)
+    assert set(actions) == {
+        ACTION_PLAN_ACCEPT, ACTION_PLAN_MANUAL, ACTION_PLAN_DENY, ACTION_EXPLAIN,
+    }
+    assert actions[ACTION_PLAN_ACCEPT]["args"]["option"] == PLAN_OPTION_ACCEPT_EDITS
+    assert actions[ACTION_PLAN_MANUAL]["args"]["option"] == PLAN_OPTION_MANUAL
+    assert actions[ACTION_PLAN_DENY]["args"]["option"] == PLAN_OPTION_DENY
+
+
 def test_card_escapes_agent_supplied_text() -> None:
     """工具参数是 Agent 产的：拼进 HTML 前必须转义，否则是注入面。
 
@@ -2339,6 +2385,63 @@ def test_hook_response_shape() -> None:
     }
 
 
+@pytest.mark.parametrize("option,mode", [
+    (PLAN_OPTION_ACCEPT_EDITS, "acceptEdits"),
+    (PLAN_OPTION_MANUAL, "default"),
+    ("", "acceptEdits"),
+])
+def test_plan_allow_returns_original_input_and_selected_mode(option, mode) -> None:
+    plan = "1. 修复审批卡\n2. 跑测试"
+    request = ApprovalRequest(session_id="s", request_id="r-plan",
+                              tool_name=PLAN_REVIEW_TOOL, plan=plan)
+    record = PendingApproval(request)
+    gateway = ApprovalGateway(ListLogger(), port=_free_port())
+    gateway._records[("s", "r-plan")] = record
+
+    assert gateway.resolve("r-plan", APPROVE_ALLOW, option=option) == "resolved"
+    decision = gateway._response_for(record)["hookSpecificOutput"]["decision"]
+    assert decision["behavior"] == "allow"
+    assert decision["updatedInput"] == {"plan": plan}
+    assert decision["updatedPermissions"] == [
+        {"type": "setMode", "destination": "session", "mode": mode},
+    ]
+
+
+def test_plan_deny_keeps_claude_in_plan_mode() -> None:
+    request = ApprovalRequest(session_id="s", request_id="r-plan",
+                              tool_name=PLAN_REVIEW_TOOL, plan="计划")
+    record = PendingApproval(request)
+    gateway = ApprovalGateway(ListLogger(), port=_free_port())
+    gateway._records[("s", "r-plan")] = record
+
+    assert gateway.resolve("r-plan", APPROVE_DENY,
+                           option=PLAN_OPTION_DENY) == "resolved"
+    decision = gateway._response_for(record)["hookSpecificOutput"]["decision"]
+    assert decision["behavior"] == "deny"
+    assert decision["updatedPermissions"] == []
+    assert decision["interrupt"] is False
+
+
+def test_plan_unknown_option_does_not_resolve() -> None:
+    request = ApprovalRequest(session_id="s", request_id="r-plan",
+                              tool_name=PLAN_REVIEW_TOOL, plan="计划")
+    record = PendingApproval(request)
+    gateway = ApprovalGateway(ListLogger(), port=_free_port())
+    gateway._records[("s", "r-plan")] = record
+
+    assert gateway.resolve("r-plan", APPROVE_ALLOW, option="bypass") == "unknown"
+    assert record.decided_by is None
+
+
+def test_plan_review_never_auto_allows() -> None:
+    request = ApprovalRequest(session_id="s", request_id="r-plan",
+                              tool_name=PLAN_REVIEW_TOOL, plan="计划")
+    record = PendingApproval(request)
+    gateway = ApprovalGateway(ListLogger(), port=_free_port())
+    assert gateway._maybe_auto_allow(record) is False
+    assert gateway._maybe_allow_by_rule(record) is False
+
+
 def test_allow_carries_no_rewrite_fields() -> None:
     """规格 P5.2：allow 时不带 updatedInput / updatedPermissions。
 
@@ -2398,7 +2501,7 @@ def test_no_decision_response_has_no_internal_jargon() -> None:
 def test_stats_shape() -> None:
     gateway = ApprovalGateway(ListLogger(), port=_free_port())
     assert gateway.stats() == {"pending": 0, "allow": 0, "deny": 0, "ai": 0,
-                               "expired": 0, "host_timeout": 0,
+                               "expired": 0, "host_timeout": 0, "terminal": 0,
                                "authorizations": 0, "running": 0}
 
 

@@ -35,6 +35,7 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
+from urllib.parse import urlsplit, urlunsplit
 
 from plugin.sdk.plugin import (
     CardSubmissionError,
@@ -86,8 +87,10 @@ from .approval import (
     AUTO_OFF,
     CARD_CSS,
     DECIDED_BY_AI,
+    DECIDED_BY_TERMINAL,
     DECIDED_BY_USER,
     DEFAULT_WARNING_FIRST_N,
+    PLAN_REVIEW_TOOL,
     RULE_DISCARD,
     VERBOSITIES,
     VERBOSITY_STANDARD,
@@ -105,7 +108,11 @@ from .approval import (
     explain_request,
     is_known_advice_state,
     local_facts_for,
+    plan_review_explanation,
+    request_has_command,
     safe_conclusion,
+    tool_action_explanation,
+    tool_action_summary,
     warning_key,
     warning_mode_for_tier,
 )
@@ -136,6 +143,7 @@ from .codex_hooksetup import (
 from .codex_hooksetup import (
     status as codex_hook_status_of,
 )
+from .command_facts import heredoc_script_summary
 from .commands import (
     COMMAND_DISPLAY_MAX,
     CONCLUSION_UNSURE,
@@ -173,6 +181,7 @@ from .hooksetup import (
 from .hooksetup import (
     selfcheck as relay_selfcheck,
 )
+from .http_transport import validate_http_url
 from .model_advice import (
     STATE_AUTH_FAILED,
     STATE_BAD_RESPONSE,
@@ -461,6 +470,25 @@ class ExplainContextUpdate(BaseModel):
     enabled: bool = Field(default=False, strict=True)
 
 
+class ModelConnectionUpdate(BaseModel):
+    """统一模型连接输入；密钥只在本次 action 内存中流转。"""
+
+    protocol: str = Field(default="openai", max_length=16)
+    base_url: str = Field(default="https://api.deepseek.com", max_length=2048)
+    model: str = Field(default="deepseek-chat", max_length=256)
+    api_key: str = Field(default="", max_length=4096, repr=False,
+                         json_schema_extra={"writeOnly": True})
+    clear_api_key: bool = Field(default=False, strict=True)
+
+
+class NotificationSettingsUpdate(BaseModel):
+    """首屏通知设置；未提供的字段保持不变。"""
+
+    boundary_notify: bool | None = Field(default=None, strict=True)
+    failure_profile: str | None = Field(default=None, max_length=16)
+    voice: bool | None = Field(default=None, strict=True)
+
+
 class StatusReply(BaseModel):
     """status 入口的输出契约。返回模型实例，不要返回 dict。"""
 
@@ -702,13 +730,10 @@ def _should_speak(notice: Notice) -> bool:
       问卷两条核心痛点「不知道进度」「出错发现晚」的直接兑现。
     - **要你动手**——它停下来等你了（waiting）。
 
-    ⚠️ **waiting 今天没有任何事件源**：``progress._ROLE_FOR_EVENT`` 只映射
-    tool_use / turn_end / error / tool_result，没有一条进 waiting。所以
-    ``tracker._on_waiting`` 目前只能被测试直接喂 Signal 触发，真机上
-    「在等你」一条都产不出来。它留在 ``SPOKEN_ROLES`` 里是对的——
-    状态机支持这个角色，等哪天接上源（审批挂起时 Claude 正被卡住，
-    那是天经地义的一个源），语音侧不用再改一遍。但**别在文档里把它
-    写成已有功能**。
+    waiting 已有事件源：``progress._ROLE_FOR_EVENT`` 映射
+    ``waiting_input`` / ``waiting``，并区分 input、plan_review、question
+    等等待原因。因此它留在 ``SPOKEN_ROLES`` 里是当前功能，不是预留；
+    语音侧只负责判断值不值得念，不负责生成等待事件。
 
     ``action`` **刻意不在里面**：每一步工具调用都念一句就是滴答式播报，
       问卷补充槽原话「被 review / CI 反复唤醒烧钱」。语音比卡片侵入性高
@@ -764,6 +789,8 @@ def _command_of(request: Any) -> str:
     full = str(getattr(request, "full_command", "") or "")
     if full.strip():
         return full
+    if not request_has_command(request):
+        return ""
     summary = str(getattr(request, "tool_summary", "") or "")
     name = str(getattr(request, "tool_name", "") or "")
     if name and summary.startswith(f"{name}:"):
@@ -811,21 +838,42 @@ def _task_evidence_supported(evidence: str, intent: dict[str, str]) -> bool:
     )
 
 
-def _advisor_from_config(config: dict[str, Any]) -> ModelAdvisor:
-    """按配置造一个模型建议客户端。
+def resolve_model_config(config: dict[str, Any], purpose: str = "advice") -> dict[str, str]:
+    """模型连接的唯一解析入口。
 
-    ``api_key`` 的读取顺序：``[agent_deskmate.model] api_key`` 优先，
-    回退到旧的 ``[agent_deskmate.approval] api_key``（5a 时的位置）。
-    不兼容会让老配置静默失效——那种"配了却不生效"最难查。
+    规范源是 ``[agent_deskmate.model]``；旧 ``approval.api_key`` 与
+    ``auto_review`` 的非空覆盖值只作兼容回退。UI、advisor、reviewer、
+    语音与审查开关都必须走这里，避免同一份配置多个答案。
     """
     section = _model_section(config)
     approval = _approval_section(config)
-    api_key = str(section.get("api_key") or approval.get("api_key") or "").strip()
+    review = config.get("auto_review")
+    review = review if isinstance(review, dict) else {}
+    override = review if purpose == "review" else {}
+    protocol = str(override.get("protocol") or section.get("protocol")
+                   or "openai").strip().lower()
+    if protocol not in {"openai", "anthropic"}:
+        protocol = "openai"
+    return {
+        "protocol": protocol,
+        "base_url": str(override.get("base_url") or section.get("base_url")
+                        or "https://api.deepseek.com").strip(),
+        "api_key": str(override.get("api_key") or section.get("api_key")
+                       or approval.get("api_key") or "").strip(),
+        "model": str(override.get("model") or section.get("model")
+                     or "deepseek-chat").strip(),
+    }
+
+
+def _advisor_from_config(config: dict[str, Any]) -> ModelAdvisor:
+    """按统一连接配置造一个模型建议客户端。"""
+    connection = resolve_model_config(config)
+    approval = _approval_section(config)
     return ModelAdvisor(
-        protocol=str(section.get("protocol") or "openai").strip().lower(),
-        base_url=str(section.get("base_url") or "").strip(),
-        api_key=api_key,
-        model=str(section.get("model") or "").strip(),
+        protocol=connection["protocol"],
+        base_url=connection["base_url"],
+        api_key=connection["api_key"],
+        model=connection["model"],
         # 开关仍在 approval 节：ai_judgement 是"要不要建议"，
         # model 节只描述"连哪个模型"。拆开是为了不让一处配置管两件事。
         enabled=_to_bool(approval.get("ai_judgement"), False),
@@ -835,15 +883,9 @@ def _advisor_from_config(config: dict[str, Any]) -> ModelAdvisor:
 def _has_model_key(config: dict[str, Any]) -> bool:
     """配了模型 key 吗。**``respond``（让她开口）的唯一门槛**（红线 3）。
 
-    读取顺序与 ``_advisor_from_config`` **逐字相同**：``[model] api_key``
-    优先，回退 ``[approval] api_key``。不一致的后果是"审查那边用得上、
-    语音这边说没 key"——同一份事实两个答案，而用户只会看到其中一个。
-
-    面板的「API key」指示灯也是这一份，所以三处必须同源。
+    与 advisor / reviewer / 面板共用 ``resolve_model_config``，不再各读一套。
     """
-    section = _model_section(config)
-    approval = _approval_section(config)
-    return bool(str(section.get("api_key") or approval.get("api_key") or "").strip())
+    return bool(resolve_model_config(config)["api_key"])
 
 
 def _reviewer_from_config(config: dict[str, Any]) -> AutoReviewer | None:
@@ -857,18 +899,16 @@ def _reviewer_from_config(config: dict[str, Any]) -> AutoReviewer | None:
     但**开关独立**：``[agent_deskmate.auto_review] enabled``。
     模型建议开着不代表要开自动审查——前者只说话，后者真的会放行。
     """
-    section = _model_section(config)
     review = config.get("auto_review")
     review = review if isinstance(review, dict) else {}
     if not _to_bool(review.get("enabled"), False):
         return None
-    api_key = str(review.get("api_key") or section.get("api_key") or "").strip()
+    connection = resolve_model_config(config, purpose="review")
     reviewer = AutoReviewer(
-        protocol=str(review.get("protocol") or section.get("protocol")
-                     or "openai").strip().lower(),
-        base_url=str(review.get("base_url") or section.get("base_url") or "").strip(),
-        api_key=api_key,
-        model=str(review.get("model") or section.get("model") or "").strip(),
+        protocol=connection["protocol"],
+        base_url=connection["base_url"],
+        api_key=connection["api_key"],
+        model=connection["model"],
         enabled=True,
     )
     gap = reviewer.missing()
@@ -1480,7 +1520,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
             # **建议层的可用性单独传**（规格 Q4）：它跟 L2 的判断后端是两件事。
             # 曾经这里传的是"judge 在不在"，而 judge 恒为 None，于是模型建议
             # 明明在工作，启动行一直显示「生效=建议否」。
-            advice_backend_ready=bool(self._advisor.enabled),
+            advice_backend_ready=self._advisor.configured(),
             # B9 自动审查档。默认 None（没配 / 没签字都不接）。
             reviewer=_reviewer_from_config(config),
         )
@@ -2761,14 +2801,24 @@ class AgentDeskmatePlugin(NekoPluginBase):
             requester_evidence="", requester=None,
         )
         body = request.tool_summary or request.tool_name or "未知工具"
-        advice = await self._advice_for_card(pending)
+        if not request_has_command(request):
+            # 计划正文、文件路径与文件内容都不是 shell 命令：不要让命令建议
+            # 模型把它们当命令猜，也不让后续规则层解析文件路径。
+            advice = {"state": ADVICE_STATE_FALLBACK,
+                      "conclusion": CONCLUSION_UNSURE,
+                      "reason": "", "basis": ""}
+        else:
+            advice = await self._advice_for_card(pending)
         # 整份建议留在记录上：解释卡要显示模型的理由与依据（规格 P3）。
         pending.advice = advice
         # 红字递减（规格 Q3）：先记一次命中，再按"第几次"决定警示长成
         # 红字还是徽标。**只影响外观**——门控那边一个字节都没改。
         warning = await asyncio.to_thread(self._warning_policy, pending)
         # 卡片与模型用**同一份完整命令**（A 批 A1）：不再从截断的摘要反推。
-        command = _command_of(request)
+        command = _command_of(request) if request_has_command(request) else ""
+        tool_action = (tool_action_summary(request.tool_name, request.tool_input)
+                       if not request_has_command(request) and request.tool_name != PLAN_REVIEW_TOOL
+                       else "")
         # 2026-11-24 真机验收 §5.4：模型的结论不再进主卡，只进「这是什么」
         # （见 approval.explain_request 的 conclusion 参数）。这里仍然算 advice
         # 是为了审计与自动放行判断，卡片上不显示它。
@@ -2780,6 +2830,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
             risk=pending.severity, action_class=pending.action_class,
             rule=pending.rule,
             command=command,
+            command_request=request_has_command(request),
+            tool_action=tool_action,
+            tool_name=request.tool_name,
+            plan=request.plan,
             upstream=request.upstream, warning=warning,
             logger=self.logger,
             agent=request.agent,
@@ -2792,8 +2846,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
             card = await self.ctx.create_card(
                 html=html,
                 css=CARD_CSS,
-                actions=build_card_actions(request.request_id),
-                summary=f"审批：{subject} 请求执行 {body}"[:80],
+                actions=build_card_actions(request.request_id, request.tool_name),
+                summary=(f"审批：{subject} 请求审核计划"[:80]
+                         if request.tool_name == "ExitPlanMode"
+                         else f"审批：{subject} 请求执行 {body}"[:80]),
             )
         except CardSubmissionError as exc:
             # 卡片发不出去≠审批不存在：hook 还在等，到期后会按 expired 收尾。
@@ -2824,7 +2880,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         if advisor is None or not advisor.enabled:
             return self._degraded_advice(self._approval.advice_state())
         # 没签字 → 不给建议。授权是 L1 的前提，不是可选项。
-        if not self._approval.authorized_scopes():
+        if "ai_judgement" not in self._approval.authorized_scopes():
             return self._degraded_advice(ADVICE_STATE_FALLBACK,
                                          reason_override="unauthorized")
         gap = advisor.missing()
@@ -2917,6 +2973,17 @@ class AgentDeskmatePlugin(NekoPluginBase):
         return {"state": chosen, "conclusion": CONCLUSION_UNSURE,
                 "reason": "", "basis": ""}
 
+    @staticmethod
+    def _context_unavailable_note(reason: str) -> str:
+        """把不含内容的原因码翻译成用户能理解、且不泄露内部字段的说明。"""
+        if reason == "missing_path":
+            return "任务上下文已开启，但本次请求没有提供转录路径；先显示命令和文件信息。"
+        if reason in {"target_not_found", "target_ambiguous"}:
+            return "任务上下文已开启，但无法唯一定位当前调用；先显示命令和文件信息。"
+        if reason == "no_user_task":
+            return "任务上下文已开启，但找不到对应的真实用户任务；先显示命令和文件信息。"
+        return "任务上下文已开启，但暂时找不到对应任务；先显示命令和文件信息。"
+
     async def _explanation_review(self, pending: Any) -> dict[str, str]:
         """「这是什么」的按需模型复核；只解释，绝不参与审批回填。
 
@@ -2925,21 +2992,39 @@ class AgentDeskmatePlugin(NekoPluginBase):
         """
         context_enabled = _explain_context_enabled(
             getattr(self, "_last_config", {}) or {})
+        local_script_summary = heredoc_script_summary(_command_of(pending.request))
+        if local_script_summary:
+            self.logger.info("说明复核请求 {}：本地脚本摘要，未调用模型",
+                             pending.request.request_id)
+            return {
+                "state": STATE_OK,
+                "summary": local_script_summary,
+                "recommendation": "unsure",
+                "origin": "本地脚本摘要（未调用模型）",
+                "detail": "本地脚本摘要（未调用模型）",
+                "context_used": "no",
+                "context_reason": "local_heredoc",
+            }
         intent = None
+        context_reason = "not_attempted"
         advisor = self._advisor
         if advisor is None or not advisor.enabled:
+            context_reason = "advisor_disabled"
             result = {"state": STATE_DISABLED,
                       "note": "未开启模型建议，只能展示规则层能讲准的事实。"}
-        elif not self._approval.authorized_scopes():
+        elif "ai_judgement" not in self._approval.authorized_scopes():
+            context_reason = "unauthorized"
             result = {"state": STATE_UNAUTHORIZED,
                       "note": "尚未授权模型建议，只能展示规则层事实。"}
         else:
             gap = advisor.missing()
             if gap:
+                context_reason = "no_key"
                 result = {"state": STATE_NO_KEY,
                           "note": "未配 key，无法做语义复核；仍可查看规则事实。"}
             else:
                 if context_enabled:
+                    context_reasons: list[str] = []
                     intent = await asyncio.to_thread(
                         read_agent_intent,
                         pending.request.agent,
@@ -2947,13 +3032,20 @@ class AgentDeskmatePlugin(NekoPluginBase):
                         tool_use_id=pending.request.tool_use_id,
                         tool_name=pending.request.tool_name,
                         command=_command_of(pending.request),
+                        tool_input_digest=getattr(pending.request,
+                                                  "tool_input_digest", ""),
                         turn_id=getattr(pending.request, "turn_id", ""),
+                        reason_out=context_reasons,
                     )
+                    context_reason = (context_reasons[0] if context_reasons
+                                      else ("ok" if intent else "unavailable"))
                     if intent is None:
                         result = {
                             "state": "no_context",
-                            "note": "任务上下文已开启，但暂时找不到对应任务；先显示命令和文件信息。",
+                            "note": self._context_unavailable_note(context_reason),
                         }
+                else:
+                    context_reason = "disabled"
                 if not context_enabled or intent is not None:
                     loop = asyncio.get_running_loop()
                     explain_kwargs = dict(
@@ -2999,9 +3091,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
                         result = {"state": STATE_ERROR,
                                   "note": "模型复核失败，只展示规则层事实。"}
         result["context_used"] = "yes" if intent else "no"
-        self.logger.info("解释复核请求 {}：state={} model={} context={}",
+        result["context_reason"] = context_reason
+        self.logger.info("解释复核请求 {}：state={} model={} context={} reason={}",
                          pending.request.request_id, result.get("state", ""),
-                         result.get("model", ""), result["context_used"])
+                         result.get("model", ""), result["context_used"],
+                         context_reason)
         return result
 
     async def _settle_approval_card(self, pending: Any) -> None:
@@ -3009,9 +3103,17 @@ class AgentDeskmatePlugin(NekoPluginBase):
         request = pending.request
         if not pending.card_id:
             return
-        if pending.decided_by == DECIDED_BY_USER:
-            note = ("已允许，Claude Code 继续执行。" if pending.decision == APPROVE_ALLOW
-                    else "已拒绝，这次调用被中止。")
+        if pending.decided_by == DECIDED_BY_TERMINAL:
+            note = "已在 Agent 终端处理，这张插件审批卡已同步结束。"
+        elif pending.decided_by == DECIDED_BY_USER:
+            if request.tool_name == PLAN_REVIEW_TOOL:
+                note = ("已批准计划，Claude Code 已退出计划模式。"
+                        if pending.decision == APPROVE_ALLOW
+                        else "已拒绝，继续留在计划模式修改计划。")
+            else:
+                note = ("已允许，Claude Code 继续执行。"
+                        if pending.decision == APPROVE_ALLOW
+                        else "已拒绝，这次调用被中止。")
         elif pending.decided_by == DECIDED_BY_AI:
             # L2 只可能自动 allow。文案必须点明"凭你的授权"，不能写成插件自己的决定。
             # **两处都不写内部词**：不写"L2"（层级名），也不用审计那一版
@@ -3313,7 +3415,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         ),
     )
     async def approval_decide(self, request_id: str, decision: str, _ctx: dict,
-                              *, scope: str = "once"):
+                              *, scope: str = "once", option: str = ""):
         """卡片按钮的落点。幂等：重复点击只有第一次算数。
 
         ``scope`` 是 AgentHUD 任务卡那四个按钮带来的（0.6.26）：
@@ -3333,7 +3435,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
             return Err(SdkError("审批服务未运行"))
         if not isinstance(_ctx, dict) or not str(_ctx.get("card_id") or "").strip():
             return Err(SdkError("审批决定必须来自卡片（缺少 card_id），已拒绝执行"))
-        outcome = self._approval.resolve(request_id, decision, decided_by=DECIDED_BY_USER)
+        outcome = self._approval.resolve(request_id, decision, decided_by=DECIDED_BY_USER,
+                                         option=option)
         if outcome == "resolved" and decision == APPROVE_ALLOW:
             # 只在真的解决了之后记。``grant_rule`` 自己还会再判一次类别，
             # 不够格的它会原样返回 resolved——那正是"放行但不记"。
@@ -3381,6 +3484,31 @@ class AgentDeskmatePlugin(NekoPluginBase):
         pending = self._approval.find(request_id)
         if pending is None:
             return Err(SdkError("找不到这个审批请求（可能已过期并被清理）"))
+        if pending.request.tool_name == PLAN_REVIEW_TOOL:
+            # 计划审核有自己的语义：正文就是上下文，不需要转录定位，也不能
+            # 回退成“未识别命令”。本地摘要零 API，避免模型把 Markdown 当 shell。
+            explanation = plan_review_explanation(
+                plan=pending.request.plan,
+                agent=pending.request.agent,
+                working_directory=pending.request.working_directory,
+                session_id=pending.request.session_id,
+                timeout_seconds=self._approval.timeout_seconds,
+            )
+            await self._show_explain_card(pending, explanation)
+            return Ok(explanation)
+        if not request_has_command(pending.request):
+            # 文件路径、文件内容、搜索关键词都不是 shell 命令；用工具自身的
+            # 语义解释，不再回退到“未识别命令”。
+            explanation = tool_action_explanation(
+                tool_name=pending.request.tool_name,
+                tool_input=pending.request.tool_input,
+                agent=pending.request.agent,
+                working_directory=pending.request.working_directory,
+                session_id=pending.request.session_id,
+                timeout_seconds=self._approval.timeout_seconds,
+            )
+            await self._show_explain_card(pending, explanation)
+            return Ok(explanation)
         advice = getattr(pending, "advice", None) or {}
         explanation = await asyncio.to_thread(
             explain_request,
@@ -3669,12 +3797,13 @@ class AgentDeskmatePlugin(NekoPluginBase):
         config = await self._plugin_config()
         approval_cfg = (config.get("approval")
                         if isinstance(config.get("approval"), dict) else {})
-        model_cfg = config.get("model") if isinstance(config.get("model"), dict) else {}
         review_cfg = (config.get("auto_review")
                       if isinstance(config.get("auto_review"), dict) else {})
+        progress_cfg = (config.get("progress")
+                        if isinstance(config.get("progress"), dict) else {})
 
         roots = _mine_roots(config)
-        api_key = str(model_cfg.get("api_key") or config.get("api_key") or "")
+        api_key_set = _has_model_key(config)
         scopes = (list(self._approval.authorized_scopes())
                   if self._approval is not None else [])
 
@@ -3732,8 +3861,14 @@ class AgentDeskmatePlugin(NekoPluginBase):
             running=self._approval is not None and self._approval.running(),
             hook=hook_health,
             roots=roots,
-            api_key_set=bool(api_key.strip()),
-            auto_review_enabled=bool(review_cfg.get("enabled")),
+            api_key_set=api_key_set,
+            model_status=self._model_status(),
+            notifications={
+                "boundary_notify": _to_bool(progress_cfg.get("boundary_notify"), True),
+                "failure_profile": str(progress_cfg.get("failure_profile") or "light"),
+                "voice": _to_bool(progress_cfg.get("voice"), True),
+            },
+            auto_review_enabled=_to_bool(review_cfg.get("enabled"), False),
             broadcast_review_stats={
                 "submitted": self._review_submitted,
                 "suppressed": self._review_suppressed,
@@ -3755,6 +3890,78 @@ class AgentDeskmatePlugin(NekoPluginBase):
             agents=agents,
             agent_sessions=agent_sessions,
         )
+
+    @ui.action(id="settings_set_model_connection",
+               label=tr("entry.settings_set_model_connection.name", default="保存 AI 连接"))
+    @plugin_entry(
+        id="settings_set_model_connection",
+        name=tr("entry.settings_set_model_connection.name", default="保存 AI 连接"),
+        description=tr(
+            "entry.settings_set_model_connection.description",
+            default="只配置一次模型地址、模型名与接口密钥；建议、解释和审查共用。",
+        ),
+        params=ModelConnectionUpdate,
+    )
+    async def settings_set_model_connection(
+            self, params: ModelConnectionUpdate, _ctx: dict | None = None):
+        """保存唯一模型连接；密钥不回显、不记日志。"""
+        protocol = str(params.protocol or "openai").strip().lower()
+        if protocol not in {"openai", "anthropic"}:
+            return Err(SdkError("接口类型只能是 openai 或 anthropic"))
+        try:
+            base_url = validate_http_url(str(params.base_url or "").strip())
+        except ValueError as exc:
+            return Err(SdkError(str(exc)))
+        model = str(params.model or "").strip() or "deepseek-chat"
+        key = str(params.api_key or "").strip()
+        if params.clear_api_key and key:
+            return Err(SdkError("不能同时填写新密钥和清除密钥"))
+        if len(key) > 4096:
+            return Err(SdkError("接口密钥过长"))
+
+        try:
+            await self.config.set("agent_deskmate.model.protocol", protocol, timeout=5.0)
+            await self.config.set("agent_deskmate.model.base_url", base_url, timeout=5.0)
+            await self.config.set("agent_deskmate.model.model", model, timeout=5.0)
+            if params.clear_api_key:
+                for path in (
+                    "agent_deskmate.model.api_key",
+                    "agent_deskmate.approval.api_key",
+                    "agent_deskmate.auto_review.api_key",
+                ):
+                    await self.config.set(path, "", timeout=5.0)
+            elif key:
+                await self.config.set("agent_deskmate.model.api_key", key, timeout=5.0)
+        except Exception as exc:
+            self.logger.error("写模型连接失败：{}", type(exc).__name__)
+            return Err(SdkError("保存失败：{}".format(type(exc).__name__)))
+
+        config = getattr(self, "_last_config", {}) or {}
+        model_cfg = config.get("model")
+        if not isinstance(model_cfg, dict):
+            model_cfg = {}
+            config["model"] = model_cfg
+        model_cfg.update({"protocol": protocol, "base_url": base_url, "model": model})
+        if params.clear_api_key:
+            model_cfg["api_key"] = ""
+            for section_name in ("approval", "auto_review"):
+                section = config.get(section_name)
+                if isinstance(section, dict):
+                    section["api_key"] = ""
+        elif key:
+            model_cfg["api_key"] = key
+        self._last_config = config
+        self._advisor = _advisor_from_config(config)
+        if self._approval is not None:
+            self._approval.set_reviewer(_reviewer_from_config(config))
+        configured = self._advisor.configured()
+        self.logger.info("模型连接已保存：configured={} model={}",
+                         configured, self._advisor.model)
+        return Ok({
+            "configured": configured,
+            "message": ("已保存。建议、解释与审查共用这一份连接。"
+                        if configured else "已保存地址与模型名；填写接口密钥后即可使用 AI 功能。"),
+        })
 
     @ui.action(id="settings_set_roots",
                label=tr("entry.settings_set_roots.name", default="保存目录声明"))
@@ -3839,13 +4046,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
         want = bool(speak)
         if want:
             config = await self._plugin_config()
-            model_cfg = config.get("model") if isinstance(
-                config.get("model"), dict) else {}
-            key = str(model_cfg.get("api_key") or config.get("api_key") or "")
-            if not key.strip():
+            if not _has_model_key(config):
                 return Err(SdkError(
                     "没配 API key，不能让猫娘复述——那需要主模型接一轮。"
-                    "先在插件管理器的「配置」页填 key，再来开这个。"))
+                    "先在「AI 解释（可选）」里填 key，再来开这个。"))
         try:
             await self.config.set("agent_deskmate.approval.broadcast_speak",
                                   want, timeout=5.0)
@@ -3906,13 +4110,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
         want = bool(voice)
         if want:
             config = await self._plugin_config()
-            model_cfg = config.get("model") if isinstance(
-                config.get("model"), dict) else {}
-            key = str(model_cfg.get("api_key") or config.get("api_key") or "")
-            if not key.strip():
+            if not _has_model_key(config):
                 return Err(SdkError(
                     "没配 API key，不能让猫娘念——那需要主模型接一轮。"
-                    "先在插件管理器的「配置」页填 key，再来开这个。"))
+                    "先在「AI 解释（可选）」里填 key，再来开这个。"))
         try:
             await self.config.set("agent_deskmate.progress.voice",
                                   want, timeout=5.0)
@@ -3933,6 +4134,56 @@ class AgentDeskmatePlugin(NekoPluginBase):
                            if want else "这三类只出文字，角色不开口。"
                                         "（普通播报的复述另有一个开关。）")),
         })
+
+    @ui.action(id="settings_set_notifications",
+               label=tr("entry.settings_set_notifications.name", default="保存通知设置"))
+    @plugin_entry(
+        id="settings_set_notifications",
+        name=tr("entry.settings_set_notifications.name", default="保存通知设置"),
+        description=tr(
+            "entry.settings_set_notifications.description",
+            default="完成播报、失败档位与语音提醒。",
+        ),
+        params=NotificationSettingsUpdate,
+    )
+    async def settings_set_notifications(
+            self, params: NotificationSettingsUpdate, _ctx: dict | None = None):
+        """一次保存首屏通知设置；未提供的字段保持不变。"""
+        if params.failure_profile is not None:
+            profile = str(params.failure_profile).strip().lower()
+            if profile not in {"light", "medium", "heavy"}:
+                return Err(SdkError("失败档位只能是 light / medium / heavy"))
+        if params.voice is True:
+            config = await self._plugin_config()
+            if not _has_model_key(config):
+                return Err(SdkError("没配 API key，不能让猫娘念——那需要主模型接一轮。"
+                                    "先在「AI 解释（可选）」里填 key。"))
+        updates = {
+            "boundary_notify": params.boundary_notify,
+            "failure_profile": (str(params.failure_profile).strip().lower()
+                                if params.failure_profile is not None else None),
+            "voice": params.voice,
+        }
+        try:
+            for name, value in updates.items():
+                if value is not None:
+                    await self.config.set(f"agent_deskmate.progress.{name}",
+                                          value, timeout=5.0)
+        except Exception as exc:
+            self.logger.error("写通知设置失败：{}", type(exc).__name__)
+            return Err(SdkError("保存失败：{}".format(type(exc).__name__)))
+        config = getattr(self, "_last_config", {}) or {}
+        progress = config.get("progress")
+        if not isinstance(progress, dict):
+            progress = {}
+            config["progress"] = progress
+        for name, value in updates.items():
+            if value is not None:
+                progress[name] = value
+        self._last_config = config
+        self._sync_tracker_config(config)
+        self.logger.info("通知设置已保存")
+        return Ok({"message": "已保存，下一次播报生效。"})
 
     @ui.action(id="settings_set_explain_context",
                label=tr("entry.settings_set_explain_context.name",
@@ -4014,16 +4265,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
         want = bool(enabled)
         if want:
             config = await self._plugin_config()
-            model_cfg = config.get("model") if isinstance(
-                config.get("model"), dict) else {}
-            review_cfg = config.get("auto_review") if isinstance(
-                config.get("auto_review"), dict) else {}
-            key = str(review_cfg.get("api_key") or model_cfg.get("api_key")
-                      or config.get("api_key") or "")
-            if not key.strip():
+            if not _has_model_key(config):
                 return Err(SdkError(
                     "没配 API key，送审需要模型接一轮——那是花 key 的。"
-                    "先在插件管理器的「配置」页填 key，再来开这个。"))
+                    "先在「AI 解释（可选）」里填 key，再来开这个。"))
         try:
             await self.config.set("agent_deskmate.auto_review.enabled",
                                   want, timeout=5.0)
@@ -4077,13 +4322,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 "这不是保守，是实测出来的。".format(len(body), SPEAK_TEST_MAX)))
 
         config = await self._plugin_config()
-        model_cfg = config.get("model") if isinstance(
-            config.get("model"), dict) else {}
-        key = str(model_cfg.get("api_key") or config.get("api_key") or "")
-        if not key.strip():
+        if not _has_model_key(config):
             return Err(SdkError(
                 "没配 API key——让她念需要主模型接一轮。"
-                "先在插件管理器的「配置」页填 key。"))
+                "先在「AI 解释（可选）」里填 key。"))
 
         # 只解析一次，念和留底都用这个结果：拆成两次调用会让第二次
         # 看到的是第一次刚刷新的时间戳，凭空多出一段冷却。
@@ -4375,6 +4617,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
 
     # ── 5b：模型建议 + 测试连接 ────────────────────────────────────────────
 
+    @ui.action(id="model_test", label=tr("entry.model_test.name", default="测试模型连接"))
     @plugin_entry(
         id="model_test",
         name=tr("entry.model_test.name", default="测试模型连接"),
@@ -4587,16 +4830,22 @@ class AgentDeskmatePlugin(NekoPluginBase):
 
     def _model_status(self) -> dict[str, Any]:
         """模型建议的状态。**刻意不含 api_key**——它不该出现在任何回显里。"""
-        advisor = self._advisor
+        advisor = getattr(self, "_advisor", None)
         if advisor is None:
             return {"enabled": False, "configured": False, "model": "",
                     "protocol": "", "missing": "未初始化"}
+        try:
+            parts = urlsplit(advisor.base_url)
+            safe_base_url = urlunsplit((parts.scheme, parts.netloc.rsplit("@", 1)[-1],
+                                        parts.path, parts.query, parts.fragment))
+        except ValueError:
+            safe_base_url = ""
         return {
             "enabled": advisor.enabled,
             "configured": advisor.configured(),
             "model": advisor.model,
             "protocol": advisor.protocol,
-            "base_url": advisor.base_url,
+            "base_url": safe_base_url,
             "missing": advisor.missing(),
         }
 

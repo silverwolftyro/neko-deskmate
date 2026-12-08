@@ -1,12 +1,9 @@
 // English locale variant of panel.tsx.
-//
-// Translation is data-driven: every string goes through t() with a key that
-// exists in i18n/en.json, so this file is byte-identical to panel.tsx on
-// purpose. If you change one, change both -- they must stay in sync.
-//
-// (The host requires at least a <stem>.en.<ext> next to the unsuffixed
-// zh-CN file; without it the surface falls back unpredictably.)
+// Translation is data-driven through t(); keep the functional code in sync
+// with panel.tsx. The host requires this .en.tsx sibling.
+
 import {
+  Accordion,
   ActionButton,
   Alert,
   Button,
@@ -14,11 +11,15 @@ import {
   EmptyState,
   Field,
   Grid,
+  Input,
   Inline,
   Page,
+  PasswordInput,
+  Select,
   Stack,
   StatCard,
   StatusBadge,
+  Switch,
   Tabs,
   Text,
   Textarea,
@@ -48,10 +49,12 @@ type AttentionItem = {
 
 type LogItem = { ts?: number; tone?: string; text?: string }
 
-/** What the ``codex_hook_status`` entry returns. Fields follow the entry
- *  contract. ``state`` has exactly seven values — branch on the **name**,
- *  never on a number: a new backend value must get copy here on purpose
- *  instead of silently falling into "unknown". */
+/** ``codex_hook_status`` 的返回。字段与入口契约对齐。
+ *  ``state`` 只有七个取值，**按名字分支，不按数字**——
+ *  后端加新取值时要显式补文案，别让它落进"未知"里假装没事。
+ *
+ *  ``trust`` 是授信状态（`trusted` / `untrusted` / `unknown`），
+ *  由 ``codex_hooksetup.trust_state`` 读 config.toml 探出来。 */
 type CodexHookStatus = {
   state?: string
   config_file?: string
@@ -60,9 +63,11 @@ type CodexHookStatus = {
   trust?: "trusted" | "untrusted" | "unknown"
 }
 
-/** What ``codex_hook_install`` returns. ``trust`` is the exact probed state;
- *  ``requires_restart`` means a running Codex holds the previous config snapshot
- *  and loads the grant on its next start. */
+/**
+ * ``codex_hook_install`` 的返回。``trust`` 是精确探测的授信状态；
+ * ``requires_restart`` 为真表示运行中的 Codex 持有旧配置快照，
+ * 下次启动才加载这条授信。
+ */
 type CodexInstallResult = {
   installed?: boolean
   config_file?: string
@@ -76,8 +81,7 @@ type CodexInstallResult = {
   message?: string
 }
 
-/** The seven states → tone. One entry per value returned by
- *  ``codex_hooksetup.status``. */
+/** 七个 state → 色调。与 ``codex_hooksetup.status`` 的返回值一一对应。 */
 const CODEX_TONE: Record<string, Tone> = {
   ready: "success",
   not_configured: "warning",
@@ -106,10 +110,8 @@ type AgentRow = {
   session_total?: number
   session_live?: number
   sessions?: SessionGlance[]
-  // Where this agent's local data lives (``data_markers`` in the discovery
-  // registry). **When the backend does not forward them these are empty and
-  // the panel renders nothing** — never pass "visible via the gateway" off
-  // as a local path.
+  // 本地数据落在哪（发现层登记表里的 ``data_markers``）。**后端没转发时
+  // 这两个字段是空的，面板就什么都不显示**——不拿"经网关可见"冒充本机路径。
   home?: string
   data?: string
 }
@@ -167,13 +169,27 @@ type DeskmateState = {
   // 前端不该自己去推这个结论（推错了就是"能点、点了不生效"）。
   speak?: boolean
   speak_available?: boolean
-  // B11: broadcast review. broadcast_review_available follows the same
-  // reasoning as speak_available — the backend decides, the frontend does
-  // not infer. Once enabled it stays available: deleting the key while it
-  // is on must not grey the control out and suggest the setting was lost.
+  // B11：播报审查。``broadcast_review_available`` 同 speak_available 的理由——
+  // 后端算好，前端不自己推。已经开着的一直显示可用（用户开着时把 key 删了，
+  // 控件不该当场变灰，那会让人以为设置丢了）。
   broadcast_review?: boolean
   broadcast_review_available?: boolean
   broadcast_review_stats?: Record<string, number>
+  // 模型连接。只存配置状态与连接信息，绝不返回 key。
+  model?: {
+    enabled?: boolean
+    configured?: boolean
+    model?: string
+    protocol?: string
+    base_url?: string
+    missing?: string
+  }
+  // 通知设置。
+  notifications?: {
+    boundary_notify?: boolean
+    failure_profile?: string
+    voice?: boolean
+  }
   session_count?: number
   last_broadcast_at?: number
   sessions?: SessionRow[]
@@ -252,25 +268,32 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   // Tabs 的 activeId 是受控的：状态页的「去声明」要能把它切到设置页。
   // （原来用 querySelector 猜 data-neko-tab，Tabs 没这个属性，点了没反应。）
   const [tab, setTab] = useLocalState("tabs:deskmate", "status")
+  // 模型连接表单。
+  const [savingModel, setSavingModel] = useLocalState("saving_model", false)
+  const [testingModel, setTestingModel] = useLocalState("testing_model", false)
+  const [apiKeyDraft, setApiKeyDraft] = useState("")
+  const [modelProtocol, setModelProtocol] = useState("")
+  const [modelBaseUrl, setModelBaseUrl] = useState("")
+  const [modelName, setModelName] = useState("")
+  const [editingModel, setEditingModel] = useState(false)
+  // 通知设置。
+  const [savingNotifications, setSavingNotifications] = useLocalState("saving_notifications", false)
+  const [savingVoice, setSavingVoice] = useLocalState("saving_voice", false)
 
   const hasAction = (id: string): boolean =>
     (props.actions || []).some(
       (a: any) => a.id === id || a.entry_id === id,
     )
 
-  // ── Codex approval hook ────────────────────────────────────────────────
-  // Why the panel asks for this itself instead of waiting for panel_state:
-  // the checkup is read-only, and folding it into state would make every
-  // refresh touch two files; what the user wants is "the change shows up
-  // the moment I click install". No guessing: when the answer does not
-  // arrive (plugin stopped / entry not exposed) treat it as "not known
-  // yet", grey the button by the same rule as the Claude Code one, and
-  // never paint a fake "installed" on the screen.
+  // ── Codex 审批 hook ────────────────────────────────────────────────────
+  // 为什么面板自己问一次而不等 panel_state：体检是**只读**的，塞进 state
+  // 会让每次刷新都顺带盘两个文件；而用户要的是"点完装配立刻看得出变化"。
+  // 状态不猜：问不到（插件没跑 / 入口没暴露）就当"还不知道"，
+  // 按钮按 CC 那条的规矩置灰，不摆一个假的"已装配"在脸上。
   const [codexStatus, setCodexStatus] = useState<CodexHookStatus | null>(null)
-  // The trust step has to stay on screen across panel remounts: installing
-  // the hook only writes files, the trust grant happens inside the Codex
-  // TUI, and the plugin cannot click it. It **can** probe for it now
-  // (see loadCodexStatus), which is what sets this on load.
+  // 授信那一步跨面板重开也要留着说：装完 hook 只是写完文件，
+  // 授信那一步的提示开关。**初值不重要，装载时由探测结果写**——
+  // 见 loadCodexStatus 里那句。
   const [codexTrustPending, setCodexTrustPending] = useLocalState(
     "codex_trust_pending",
     false,
@@ -287,10 +310,9 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       const res = await props.api.call("codex_hook_status", {}, {})
       if (res && typeof res === "object") {
         setCodexStatus(res as CodexHookStatus)
-        // **Set the nag switch from the probe on load**: it used to only
-        // turn true after clicking "Install", so anyone who installed and
-        // then closed the panel never saw the "press t" step again —
-        // and that is the step they had probably not done yet.
+        // **装载时就把提示开关置成真实状态**：以前这个开关只在点过
+        // 「装配」之后才为真，于是「装配完关掉面板再打开」的人
+        // 再也看不到授信状态。现在每次装载都从探测结果刷新。
         setCodexTrustPending(
           (res as CodexHookStatus).trust === "untrusted",
         )
@@ -300,9 +322,8 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     }
   }
 
-  // ``running`` is in the deps: the panel is usually mounted before the
-  // plugin starts, so that first ask fails; ask again once it is up,
-  // otherwise this card waits for a manual refresh to show up.
+  // ``running`` 进 deps：面板常在插件启动前就挂上了，那一次问不到；
+  // 插件起来了要再问一遍，否则这张卡要等手动刷新才出现。
   useEffect(() => {
     loadCodexStatus()
   }, [running])
@@ -324,12 +345,12 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
 
   const onInstallHook = async () => {
     const ok = await confirm({
-      title: "Connect Claude Code",
+      title: "连接 Claude Code",
       message:
         "会写入 Claude Code 的 ~/.claude/settings.json（写之前先备份），" +
         "连接审批请求与会话关闭状态。重启 Claude Code 后生效；" +
         "插件没启动时会交还给 Claude Code 原生权限弹窗，不会卡住你。",
-      confirmLabel: "Connect",
+      confirmLabel: "连接",
     })
     if (!ok) return
     try {
@@ -342,25 +363,23 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       const msg =
         res && typeof res === "object" && "message" in res
           ? String((res as any).message)
-          : "Connected. Restart Claude Code to apply."
+          : "已连接。重启 Claude Code 后生效。"
       toast.success(msg)
     } catch (err: any) {
       toast.error(installErrorText(err, running))
     }
   }
 
-  // Codex gets its own button next to the Claude Code one: two agents, two
-  // files, two separate trust gates. Splitting them means the user never has
-  // to guess which one "install" refers to.
+  // Codex 那条与 CC 那条是两套文件、两套授信门，按钮并排放：
+  // 用户要同时开着两个 agent 时，不该猜"装配"到底装的是哪个。
   const onInstallCodex = async () => {
     const ok = await confirm({
-      title: "Install and trust Codex hook",
+      title: "装配并授信 Codex hook",
       message:
-        "Merges into Codex's ~/.codex/hooks.json (keeping other hooks, with a backup first), " +
-        "syncs the relay scripts, and writes this hook's trust record into " +
-        "~/.codex/config.toml. Confirming is your explicit trust grant here; " +
-        "you do not need to press t inside Codex.",
-      confirmLabel: "Install and trust",
+        "会合并进 Codex 的 ~/.codex/hooks.json（保留其他 hook，写之前先备份）、" +
+        "同步中继脚本，并把这条 hook 写入 ~/.codex/config.toml 的授信记录。" +
+        "点确认就等于在插件里明确授信，不需要再去 Codex 里按 t。",
+      confirmLabel: "装配并授信",
     })
     if (!ok) return
     setInstallingCodex(true)
@@ -378,7 +397,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       const msg =
         res && typeof res === "object" && "message" in res
           ? String(res.message)
-          : "Installed and trusted. Codex approval requests will come to you first."
+          : "已装配并授信。Codex 需要审批的动作会先来问你。"
       toast.success(msg)
     } catch (err: any) {
       toast.error(installErrorText(err, running))
@@ -390,15 +409,14 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   const onUninstallCodex = async () => {
     const ok = await confirm({
       title: t("panel.codex.uninstall_title", {
-        defaultValue: "Uninstall Codex approval hook",
+        defaultValue: "卸载 Codex 审批 hook",
       }),
       message: t("panel.codex.uninstall_confirm", {
         defaultValue:
-          "Only Deskmate's hook and its matching trust record will be removed. "
-          + "Other hooks and settings stay unchanged. Backups are made before "
-          + "changes, and you must restart Codex.",
+          "只会移除同桌猫的 hook 和与之匹配的授信记录；其他 hook 和设置都会保留。"
+          + "修改前会备份，重启 Codex 后生效。",
       }),
-      confirmLabel: t("panel.codex.uninstall", { defaultValue: "Uninstall" }),
+      confirmLabel: t("panel.codex.uninstall", { defaultValue: "卸载" }),
     })
     if (!ok) return
     setUninstallingCodex(true)
@@ -414,8 +432,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
         res && typeof res === "object" && "message" in res
           ? String(res.message)
           : t("panel.codex.uninstalled", {
-              defaultValue:
-                "Deskmate's Codex approval hook was uninstalled. Restart Codex.",
+              defaultValue: "已卸载同桌猫的 Codex 审批 hook，请重启 Codex。",
             })
       toast.success(msg)
     } catch (err: any) {
@@ -455,7 +472,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
         { userInitiated: true },
       )
       await props.api.refresh()
-      toast.success(t("panel.settings.saved", { defaultValue: "Saved" }))
+      toast.success(t("panel.settings.saved", { defaultValue: "已保存" }))
     } catch (err: any) {
       toast.error(String(err && err.message ? err.message : err))
     } finally {
@@ -472,7 +489,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
         { userInitiated: true },
       )
       await props.api.refresh()
-      toast.success(t("panel.settings.saved", { defaultValue: "Saved" }))
+      toast.success(t("panel.settings.saved", { defaultValue: "已保存" }))
     } catch (err: any) {
       toast.error(String(err && err.message ? err.message : err))
     } finally {
@@ -480,8 +497,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     }
   }
 
-  const onSetSpeak = async (want: boolean) => {
-    setSavingSpeak(true)
+  const onSetSpeak = async (want: boolean) => {    setSavingSpeak(true)
     try {
       await props.api.call(
         "settings_set_speak",
@@ -524,9 +540,9 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     }
   }
 
-  // AgentHUD view probe. Why the button exists: the host has no generic
-  // "run an entry" list, and the probe only means anything when fired
-  // repeatedly (test #2 is precisely "create again while a view exists").
+  // AgentHUD 视图探针。**按钮存在的理由**：宿主没有通用的「跑入口」列表，
+  // 而探针要反复触发才有意义（#2 要的就是"已有视图时再 create 一次"）。
+  // 放在自己面板里，那条实测才做得成。
   const onViewProbe = async () => {
     setProbing(true)
     try {
@@ -538,13 +554,125 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       const msg =
         res && typeof res === "object" && "message" in res
           ? String((res as any).message)
-          : t("panel.settings.view_probe_done", { defaultValue: "Popped." })
+          : t("panel.settings.view_probe_done", { defaultValue: "弹了。" })
       toast.success(msg)
     } catch (err: any) {
       toast.error(String(err && err.message ? err.message : err))
     } finally {
       setProbing(false)
     }
+  }
+
+  const onSetNotifications = async (params: Record<string, any>) => {
+    setSavingNotifications(true)
+    try {
+      await props.api.call(
+        "settings_set_notifications",
+        params,
+        { userInitiated: true },
+      )
+      await props.api.refresh()
+      toast.success(t("panel.settings.saved", { defaultValue: "已保存" }))
+    } catch (err: any) {
+      toast.error(String(err && err.message ? err.message : err))
+    } finally {
+      setSavingNotifications(false)
+    }
+  }
+
+  const onSetVoice = async (want: boolean) => {
+    setSavingVoice(true)
+    try {
+      await props.api.call(
+        "settings_set_voice",
+        { voice: want },
+        { userInitiated: true },
+      )
+      await props.api.refresh()
+      toast.success(t("panel.settings.saved", { defaultValue: "已保存" }))
+    } catch (err: any) {
+      toast.error(String(err && err.message ? err.message : err))
+    } finally {
+      setSavingVoice(false)
+    }
+  }
+
+  const onSaveModelConnection = async () => {
+    setSavingModel(true)
+    try {
+      const params: Record<string, any> = {
+        protocol: modelProtocol,
+        base_url: modelBaseUrl,
+        model: modelName,
+      }
+      if (apiKeyDraft) {
+        params.api_key = apiKeyDraft
+      }
+      const res: any = await props.api.call(
+        "settings_set_model_connection",
+        params,
+        { userInitiated: true },
+      )
+      setApiKeyDraft("")
+      await props.api.refresh()
+      setEditingModel(false)
+      toast.success(res?.message || t("panel.settings.saved", { defaultValue: "已保存" }))
+    } catch (err: any) {
+      toast.error(String(err && err.message ? err.message : err))
+    } finally {
+      setSavingModel(false)
+    }
+  }
+
+  const onClearModelApiKey = async () => {
+    const ok = await confirm({
+      title: "清除模型密钥？",
+      message: "清除后，AI 解释、猫娘复述与自动审查会停止；审批和文字播报不受影响。",
+      confirmLabel: "清除",
+    })
+    if (!ok) return
+    setSavingModel(true)
+    try {
+      await props.api.call(
+        "settings_set_model_connection",
+        { clear_api_key: true },
+        { userInitiated: true },
+      )
+      await props.api.refresh()
+      toast.success(t("panel.settings.saved", { defaultValue: "已保存" }))
+    } catch (err: any) {
+      toast.error(String(err && err.message ? err.message : err))
+    } finally {
+      setSavingModel(false)
+    }
+  }
+
+  const onTestModel = async () => {
+    setTestingModel(true)
+    try {
+      const res: any = await props.api.call(
+        "model_test",
+        {},
+        { userInitiated: true },
+      )
+      const msg =
+        res && typeof res === "object" && "message" in res
+          ? String((res as any).message)
+          : t("panel.settings.model_test_done", { defaultValue: "连接正常。" })
+      toast.success(msg)
+    } catch (err: any) {
+      toast.error(String(err && err.message ? err.message : err))
+    } finally {
+      setTestingModel(false)
+    }
+  }
+
+  const onReconfigureModel = () => {
+    setModelProtocol(state.model?.protocol || "openai")
+    setModelBaseUrl(state.model?.base_url || "")
+    setModelName(state.model?.model || "")
+    setApiKeyDraft("")
+    setEditingModel(true)
   }
 
   // ── 状态页 ─────────────────────────────────────────────────────────────
@@ -563,9 +691,8 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   )
 
   const hookTone: Tone = hook.state === "ok" ? "success" : toneOf(hook.tone)
-  // The Codex checkup arrives asynchronously; with no answer yet this card is
-  // not rendered at all — parking a "needs install" badge there would be
-  // passing a guess off as a fact (same reasoning as red line 3).
+  // Codex 的体检是异步问来的，没问到就不渲染这张卡——
+  // 摆一个"需要装配"在那儿，等于拿猜测当事实（红线 3 的同一条理由）。
   const codexState = codexStatus ? codexStatus.state || "" : ""
   const codexTone: Tone = codexStatus
     ? CODEX_TONE[codexState] || "default"
@@ -579,15 +706,14 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
             tone={hookTone}
             label={
               hook.state === "ok"
-                ? t("panel.hook.ok", { defaultValue: "Connected" })
+                ? t("panel.hook.ok", { defaultValue: "已连接" })
                 : t("panel.hook.broken", { defaultValue: "需要装配" })
             }
           />
         }
       />
-      {/* The card above is Claude Code's. Each agent has its own approval
-          path; putting them side by side stops anyone from reading that one
-          tile as covering both. */}
+      {/* 上面那张是 Claude Code 的。两个 agent 各有一条审批路，
+          并排放才不会让人以为"审批功能"那一格把两个都代表了。 */}
       {hasAction("codex_hook_status") && codexStatus ? (
         <StatCard
           label={t("panel.codex.card", { defaultValue: "Codex 审批" })}
@@ -629,14 +755,13 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     <Inline gap="sm">
       {hasAction("hook_install") && hook.state !== "ok" ? (
         <Button tone="primary" onClick={onInstallHook} disabled={!running}>
-          Connect Claude Code
+          连接 Claude Code
         </Button>
       ) : null}
-      {/* The Codex one sits next to it: each agent writes its own file and
-          has its own trust gate, so two buttons mean the user never has to
-          guess which one "install" means. When the checkup has not answered
-          yet (status empty) the button still shows — what greys it out is
-          the plugin being stopped, the same rule as the Claude Code one. */}
+      {/* Codex 那条并排：两个 agent 各写一个文件、各有一道授信门，
+          分成两个按钮，用户才不用猜"装配"装的是哪一个。
+          体检还没问到（状态为空）时照样显示——置灰的理由是插件没在跑，
+          与 CC 那条同一条规矩。 */}
       {hasAction("codex_hook_install") &&
       (codexState !== "ready" || codexStatus.trust !== "trusted") ? (
         <Button
@@ -646,7 +771,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
         >
           {installingCodex
             ? t("panel.codex.installing", { defaultValue: "装配中…" })
-            : t("panel.codex.install", { defaultValue: "Install and trust" })}
+            : t("panel.codex.install", { defaultValue: "装配并授信" })}
         </Button>
       ) : null}
       {roots.length === 0 ? (
@@ -665,50 +790,56 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     </Inline>
   )
 
-  // One line per state. **Every line has to be actionable**: say where to
-  // click and what clicking does, instead of "state abnormal", which only
-  // leaves the user staring at it.
+  // 七个 state 的一句话。**每条都要能执行**：说清"点哪里、点了会发生什么"，
+  // 而不是"状态异常"这种只能让人干瞪着的话。
   const codexHint = (): string => {
     switch (codexState) {
       case "ready":
         return t("panel.codex.hint.ready", {
           defaultValue:
-            "Installed: Codex approval requests now come to you first, and you click allow or deny.",
+            "装好了：Codex 的审批请求会先送到你面前，由你点允许或拒绝。",
         })
       case "not_configured":
         return t("panel.codex.hint.not_configured", {
           defaultValue:
-            "Codex approvals currently only use its own dialog — the plugin can neither see nor block them. Click \"Install Codex hook\" above and we write the file; you do not have to create anything yourself.",
+            "Codex 的审批现在只用它自己的弹窗，插件看不见也拦不住。"
+            + "点上面的「装配并授信」，文件我们写，你不用自己建。",
         })
       case "unreadable":
         return t("panel.codex.hint.unreadable", {
           defaultValue:
-            "The config file is not valid JSON. The plugin backed it up and refused to overwrite it. Repair or move the broken file, then click \"Install Codex hook\"; other hooks will not be deleted.",
+            "配置文件不是合法 JSON，插件已备份并拒绝覆盖。先修复或移走这份"
+            + "损坏配置，再点「装配并授信」；其他 hook 不会被删。",
         })
       case "missing_script":
         return t("panel.codex.hint.missing_script", {
           defaultValue:
-            "The relay script the config points at is gone (a cleanup tool may have removed it). Click \"Install Codex hook\" to update only our hook — nothing to do by hand.",
+            "配置文件指着的中继脚本不在了（可能是清理工具删的）。"
+            + "点「装配并授信」更新我们这条 hook，不用自己动手。",
         })
       case "missing_source":
         return t("panel.codex.hint.missing_source", {
           defaultValue:
-            "The plugin directory has no relay source, so this install is incomplete. Reinstall or update the plugin, then click \"Install Codex hook\".",
+            "插件目录里没有中继源码，这次装得不完整。重装或更新插件，"
+            + "然后再点「装配并授信」。",
         })
       case "outdated":
         return t("panel.codex.hint.outdated", {
           defaultValue:
-            "The config points at an older relay, so the next approval would speak the old protocol. Click \"Install Codex hook\" to update it to the current one.",
+            "配置文件指着的中继还是旧版，下一次审批会拿旧协议说话。"
+            + "点「装配并授信」更新成现在这份。",
         })
       case "selfcheck_failed":
         return t("panel.codex.hint.selfcheck_failed", {
           defaultValue:
-            "The relay is there but does not pass its own self-check. Check the Log tab for which line failed; if that does not settle it, click \"Install Codex hook\" to update only our hook.",
+            "中继在，但它自己跑不过自检。先翻「日志」页看是哪一句；"
+            + "不行就点「装配并授信」更新我们这条 hook。",
         })
       default:
         return t("panel.codex.hint.unknown", {
           defaultValue:
-            "The Codex approval status is not known yet. Take another look once the plugin is running; if it stays unknown, check the Log tab.",
+            "还没查到 Codex 审批的状态。插件启动之后再看一眼；"
+            + "一直查不到就翻「日志」页。",
         })
     }
   }
@@ -729,14 +860,15 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
           <Text>
             {t("panel.codex.badge_caveat", {
               defaultValue:
-                "Until this is installed, the \"fully observed\" badge on the Codex row above only covers its session records — approvals reach you once the hook is in place.",
+                "没装好之前，上面「本机 Agent」里 Codex 那一行的「完整观测」"
+                + "只到会话记录为止——审批要等 hook 装好才会送到你面前。",
             })}
           </Text>
         ) : null}
         {codexStatus.config_file ? (
           <Text>
             {t("panel.codex.config_file", {
-              defaultValue: "Config file: {path}",
+              defaultValue: "配置文件：{path}",
               path: String(codexStatus.config_file),
             })}
           </Text>
@@ -747,29 +879,29 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
             disabled={!running || uninstallingCodex || installingCodex}
           >
             {uninstallingCodex
-              ? t("panel.codex.uninstalling", { defaultValue: "Uninstalling…" })
-              : t("panel.codex.uninstall", { defaultValue: "Uninstall" })}
+              ? t("panel.codex.uninstalling", { defaultValue: "卸载中…" })
+              : t("panel.codex.uninstall", { defaultValue: "卸载" })}
           </Button>
         ) : null}
-        {/* Untrusted must stay on screen rather than live one second inside
-            the success toast. The condition is the exact probed `trust`:
-            a present key with a different hash is still untrusted.
-            `unknown` stays silent — no evidence is not evidence of no trust. */}
+        {/* 未授信必须留在屏幕上，不能只在装配成功的那枚 toast 里亮一秒。
+            **判据是精确探测出来的 `trust`**：key 存在但 hash 不同也算未授信。
+            `unknown`（读不到 config.toml）不提示：没有证据就说人家没授信，
+            那是拿猜当事实。 */}
         {codexTrustPending && codexStatus.trust === "untrusted" ? (
           <Alert
             tone="info"
             message={t("panel.codex.needs_trust", {
               defaultValue:
-                "This hook is not trusted yet. Click Install and trust above; "
-                + "you do not need to press t inside Codex. A running Codex "
-                + "loads the grant on its next start.",
+                "这条 hook 还没授信。点上面的「装配并授信」即可，"
+                + "不需要去 Codex 里按 t。运行中的 Codex 下次启动加载。",
             })}
           />
         ) : null}
         <Text>
           {t("panel.codex.no_retro", {
             defaultValue:
-              "Sessions already running when you install will not get approvals backfilled — the hook only catches requests that happen afterwards. That is deliberate, not broken.",
+              "装配之前就已经开着的会话不会补送审批——hook 只拦之后发生的"
+              + "请求。这是故意的，不是坏了。",
           })}
         </Text>
       </Stack>
@@ -778,65 +910,65 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
 
   const hookReady = hook.state === "ok" || codexStatus?.state === "ready"
   const onboardingCard = (
-    <Card title={t("panel.onboarding.title", { defaultValue: "Get started in three steps" })}>
+    <Card title={t("panel.onboarding.title", { defaultValue: "三步开始使用" })}>
       <Stack gap="sm">
         <Text>
           {t("panel.onboarding.hint", {
-            defaultValue: "Confirm the plugin is running and the approval connection is ready, then let your Agent trigger one real approval.",
+            defaultValue: "先确认插件在运行、审批连接已就绪，再让 Agent 触发一次真实审批。",
           })}
         </Text>
         <Inline gap="sm">
           <StatusBadge
             tone={running ? "success" : "warning"}
             label={running
-              ? t("panel.onboarding.done", { defaultValue: "Done" })
-              : t("panel.onboarding.todo", { defaultValue: "To do" })}
+              ? t("panel.onboarding.done", { defaultValue: "已完成" })
+              : t("panel.onboarding.todo", { defaultValue: "待完成" })}
           />
-          <Text>{t("panel.onboarding.step_running", { defaultValue: "Plugin started" })}</Text>
+          <Text>{t("panel.onboarding.step_running", { defaultValue: "插件已启动" })}</Text>
         </Inline>
         <Text>
           {t("panel.onboarding.step_running_hint", {
-            defaultValue: "If it is not running, start Deskmate from the plugin manager first.",
+            defaultValue: "没在运行时，先去插件管理器启动同桌猫。",
           })}
         </Text>
         <Inline gap="sm">
           <StatusBadge
             tone={hookReady ? "success" : "warning"}
             label={hookReady
-              ? t("panel.onboarding.done", { defaultValue: "Done" })
-              : t("panel.onboarding.todo", { defaultValue: "To do" })}
+              ? t("panel.onboarding.done", { defaultValue: "已完成" })
+              : t("panel.onboarding.todo", { defaultValue: "待完成" })}
           />
-          <Text>{t("panel.onboarding.step_hook", { defaultValue: "Approval connection ready" })}</Text>
+          <Text>{t("panel.onboarding.step_hook", { defaultValue: "审批连接已就绪" })}</Text>
         </Inline>
         <Text>
           {t("panel.onboarding.step_hook_hint", {
-            defaultValue: "Use the connect button above. Codex needs its own authorization step and restart.",
+            defaultValue: "点上面的连接按钮；Codex 需要另外授权并重启。",
           })}
         </Text>
         <Inline gap="sm">
           <StatusBadge
             tone={receivedRequest ? "success" : "warning"}
             label={receivedRequest
-              ? t("panel.onboarding.done", { defaultValue: "Done" })
-              : t("panel.onboarding.todo", { defaultValue: "To do" })}
+              ? t("panel.onboarding.done", { defaultValue: "已完成" })
+              : t("panel.onboarding.todo", { defaultValue: "待完成" })}
           />
-          <Text>{t("panel.onboarding.step_request", { defaultValue: "One real approval received" })}</Text>
+          <Text>{t("panel.onboarding.step_request", { defaultValue: "已收到一次真实审批" })}</Text>
         </Inline>
         <Text>
           {t("panel.onboarding.step_request_hint", {
-            defaultValue: "Let your Agent trigger a normal permission request. A test card does not count.",
+            defaultValue: "让 Agent 触发一次普通权限请求；测试卡不算真实审批。",
           })}
         </Text>
         {hasAction("onboarding_test_card") ? (
           <Button onClick={onSendTestCard} disabled={!running || sendingTestCard}>
             {sendingTestCard
-              ? t("panel.onboarding.sending", { defaultValue: "Sending…" })
-              : t("panel.onboarding.send_test", { defaultValue: "Show a test card" })}
+              ? t("panel.onboarding.sending", { defaultValue: "发送中…" })
+              : t("panel.onboarding.send_test", { defaultValue: "弹一张测试卡" })}
           </Button>
         ) : null}
         <Text>
           {t("panel.onboarding.test_note", {
-            defaultValue: "The test card only verifies chat-card display; it does not prove the Agent approval path works. Reloading the plugin resets the real-approval count.",
+            defaultValue: "测试卡只验证聊天卡能否弹出，不代表 Agent 审批链路已经打通；重载插件后，真实审批计数会重置。",
           })}
         </Text>
       </Stack>
@@ -871,16 +1003,15 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
                 blind: String(summary.blind || 0),
               })}
             </Text>
-            {/* The summary line describes badges, and a badge describes "what
-                can be read". Codex's "fully observed" only connects to
-                approvals once the hook is installed — without it that badge
-                does not mean the same thing as everyone else's. This line is
-                what keeps the summary from overclaiming. */}
+            {/* 汇总说的是徽标，徽标说的是"读得到什么"。
+                Codex 的「完整观测」要靠 hook 才连得上审批，没装的时候
+                它跟别家的 full 不是一回事——这句话就是防那句汇总说瞎话。 */}
             {summary.full > 0 && hasAction("codex_hook_status") ? (
               <Text>
                 {t("panel.agents.summary_caveat", {
                   defaultValue:
-                    "\"Fully observed\" only means this agent's records are readable and structured enough for approval cards; for Codex, approvals also need the hook installed — see \"Codex approval hook\" above.",
+                    "「完整观测」只说明这个 agent 的记录读得到、结构也够出审批卡；"
+                    + "其中 Codex 的审批还要 hook 装好才连得上，见上面「Codex 审批 hook」。",
                 })}
               </Text>
             ) : null}
@@ -896,11 +1027,9 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
                   <Text>{a.label || "agent"}</Text>
                 </Inline>
                 {a.detail ? <Text>{a.detail}</Text> : null}
-                {/* Where the data lives. Discovery already found it on its own
-                    (the user should not have to know paths like
-                    ~/.codex/sessions); when the backend does not forward
-                    these, neither line renders — never pass "visible via the
-                    gateway" off as a local path. */}
+                {/* 数据落在哪。发现层已经自己找过了（用户不必知道
+                    ~/.codex/sessions 这种路径），后端没转发时这两行
+                    整个不渲染——不拿"经网关可见"冒充本机路径。 */}
                 {a.data ? (
                   <Text>
                     {t("panel.agents.data_at", {
@@ -1007,430 +1136,275 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   // ── 设置页 ─────────────────────────────────────────────────────────────
   const settingsTab = (
     <Stack gap="md">
-      <Card title={t("panel.settings.roots", { defaultValue: "你自己的目录" })}>
+      <Card title={t("panel.settings.notifications", { defaultValue: "通知与播报" })}>
         <Stack gap="sm">
-          <Field
-            label={t("panel.settings.roots", { defaultValue: "你自己的目录" })}
-            help={t("panel.settings.roots_help", {
-              defaultValue:
-                "落在这些目录里的会话，播报会说「你自己开的」。留空则高危通知显示「发起者未知」。一行一个。",
-            })}
-          >
-            <Textarea
-              value={rootsDraft}
-              placeholder={t("panel.settings.roots_placeholder", {
-                defaultValue: "D:\\demo",
-              })}
-              onChange={(v: string) => setRootsDraft(v)}
-            />
-          </Field>
-          {hasAction("settings_set_roots") ? (
-            <Button
-              tone="primary"
-              disabled={!running || savingRoots}
-              onClick={onSaveRoots}
-            >
-              {t("panel.settings.save", { defaultValue: "保存" })}
-            </Button>
-          ) : null}
-        </Stack>
-      </Card>
-
-      <Card title={t("panel.settings.speak", { defaultValue: "播报方式" })}>
-        <Stack gap="sm">
-          {/* 两个按钮而不是下拉：只有两个值，而且当前值要一眼看得出来。
-              下拉默认显示当前值，用户分不清"这是设置"还是"这是状态"。 */}
           <Inline gap="sm">
             {hasAction("settings_set_speak") ? (
               <>
-            <Button
-              tone={state.speak ? "default" : "primary"}
-              disabled={!running || savingSpeak || state.speak === true}
-              onClick={() => {
-                onSetSpeak(false)
-              }}
-            >
-              {t("panel.settings.speak.off", { defaultValue: "只出文字" })}
-            </Button>
-            <Button
-              tone={state.speak ? "primary" : "default"}
-              disabled={!running || savingSpeak || !state.speak_available}
-              onClick={() => {
-                onSetSpeak(true)
-              }}
-            >
-              {t("panel.settings.speak.on", { defaultValue: "让猫娘说一说" })}
-            </Button>
+                <Button
+                  tone={state.speak ? "default" : "primary"}
+                  disabled={!running || savingSpeak || state.speak === true}
+                  onClick={() => onSetSpeak(false)}
+                >
+                  {t("panel.settings.speak.off", { defaultValue: "只出文字" })}
+                </Button>
+                <Button
+                  tone={state.speak ? "primary" : "default"}
+                  disabled={!running || savingSpeak || !state.speak_available}
+                  onClick={() => onSetSpeak(true)}
+                >
+                  {t("panel.settings.speak.on", { defaultValue: "让猫娘说一说" })}
+                </Button>
               </>
             ) : null}
           </Inline>
-          <StatusBadge
-            tone={state.speak ? "success" : "default"}
-            label={state.speak
-              ? t("panel.settings.speak.on", { defaultValue: "让猫娘说一说" })
-              : t("panel.settings.speak.off", { defaultValue: "只出文字" })}
-          />
           <Text>
             {t("panel.settings.speak_help", {
-              defaultValue:
-                "「让猫娘说一说」= 每条播报让主模型接一轮，用她自己的话复述。"
-                + "原文照旧上屏，所以语音漏了你也看得见。",
+              defaultValue: "「让猫娘说一说」会让主模型复述一遍；原文始终上屏。没配 key 时只能只出文字。",
             })}
           </Text>
-          {/* 没配 key 时必须说清为什么点不了——红线 3。 */}
-          {!state.speak_available ? (
+          {state.speak && !state.speak_available ? (
             <Alert
               tone="warning"
-              message={t("panel.settings.speak_need_key", {
-                defaultValue:
-                  "没配 API key，只能用「只出文字」——让猫娘复述需要主模型接一轮。"
-                  + "去上面填 key。",
+              message={t("panel.settings.speak_enabled_without_key", {
+                defaultValue: "猫娘复述还开着，但模型密钥不可用，所以目前只会出文字。",
               })}
             />
           ) : null}
-          <Text>
-            {t("panel.settings.speak_voice_note", {
-              defaultValue:
-                "它不保证语音：那一轮话会不会被念出来，取决于你在 N.E.K.O 里"
-                + "有没有开角色语音。插件只能让她开口，不能让她出声。",
-            })}
-          </Text>
-          {/* 30 秒限制必须写在明面上。2026-11-26 真机：用户连着点三次，
-              后两次被静默挡下，聊天框里只剩文字没有声音，看着像"该说的没说"。
-              用户的裁决是限制保留、但不许静默——所以它是常驻文案，不是注释。 */}
-          <Alert
-            tone="info"
-            message={t("panel.settings.speak_cooldown", {
-              defaultValue:
-                "有 30 秒的时间限制：30 秒内不会重复让她说，只把文字留在聊天窗。"
-                + "这是为了绕开宿主前端一个连发声响会弄坏音频的问题。",
-            })}
-          />
+          {hasAction("settings_set_notifications") ? (
+            <Stack gap="sm">
+              <Switch
+                checked={state.notifications?.boundary_notify ?? true}
+                label={t("panel.settings.boundary_notify", { defaultValue: "完成播报" })}
+                disabled={!running || savingNotifications}
+                onChange={(value: boolean) => onSetNotifications({ boundary_notify: value })}
+              />
+              <Field
+                label={t("panel.settings.failure_profile", { defaultValue: "失败提醒档位" })}
+                help={t("panel.settings.failure_profile_help", {
+                  defaultValue: "轻度默认不打断正常试错；中度提醒兜圈子；重度更早标红。",
+                })}
+              >
+                <Select
+                  value={state.notifications?.failure_profile || "light"}
+                  disabled={!running || savingNotifications}
+                  options={[
+                    { label: t("panel.settings.failure_profile.light", { defaultValue: "轻度（推荐）" }), value: "light" },
+                    { label: t("panel.settings.failure_profile.medium", { defaultValue: "中度" }), value: "medium" },
+                    { label: t("panel.settings.failure_profile.heavy", { defaultValue: "重度" }), value: "heavy" },
+                  ]}
+                  onChange={(value: string) => onSetNotifications({ failure_profile: value })}
+                />
+              </Field>
+              <Switch
+                checked={state.notifications?.voice ?? true}
+                label={t("panel.settings.voice", { defaultValue: "语音提醒" })}
+                disabled={!running || savingNotifications || !state.api_key_set}
+                onChange={(value: boolean) => onSetNotifications({ voice: value })}
+              />
+            </Stack>
+          ) : null}
         </Stack>
       </Card>
 
-      {hasAction("settings_set_explain_context") ? (
-        <Card
-          title={t("panel.settings.explain_context", {
-            defaultValue: "Use task context in explanations",
-          })}
-        >
-          <Stack gap="sm">
-            <Inline gap="sm">
-              <Button
-                tone={state.explain_include_context ? "default" : "primary"}
-                disabled={!running || savingExplainContext || state.explain_include_context !== true}
-                onClick={() => onSetExplainContext(false)}
-              >
-                {t("panel.settings.explain_context.off", {
-                  defaultValue: "Off, do not read conversation records",
-                })}
-              </Button>
-              <Button
-                tone={state.explain_include_context ? "primary" : "default"}
-                disabled={!running || savingExplainContext || state.explain_include_context === true}
-                onClick={() => onSetExplainContext(true)}
-              >
-                {t("panel.settings.explain_context.on", {
-                  defaultValue: "On, use task context in explanations",
-                })}
-              </Button>
-            </Inline>
-            <StatusBadge
-              tone={state.explain_include_context ? "success" : "default"}
-              label={
-                state.explain_include_context
-                  ? t("panel.settings.explain_context.on", {
-                      defaultValue: "On, use task context in explanations",
-                    })
-                  : t("panel.settings.explain_context.off", {
-                      defaultValue: "Off, do not read conversation records",
-                    })
-              }
-            />
-            <Text>
-              {t("panel.settings.explain_context_help", {
-                defaultValue:
-                  "Claude Code and Codex. When on, explanations can use your latest message and the agent's preceding explanation (up to 500 characters each). Nothing is saved or cached. When off, conversation records are not read.",
-              })}
-            </Text>
-          </Stack>
-        </Card>
-      ) : null}
+      <Card title={t("panel.settings.ai", { defaultValue: "AI 解释（可选）" })}>
+        <Stack gap="sm">
+          <Text>
+            {t("panel.settings.ai_help", {
+              defaultValue: "不配 key 也能用：审批、状态与文字播报不受影响。只有 AI 解释、猫娘复述和自动审查需要模型。",
+            })}
+          </Text>
+          <StatusBadge
+            tone={state.api_key_set ? "success" : "warning"}
+            label={state.api_key_set
+              ? t("panel.settings.model_configured", { defaultValue: "已配置，AI 功能可用" })
+              : t("panel.settings.model_unconfigured", { defaultValue: "未配置，AI 功能不可用" })}
+          />
+          {state.model?.missing && !state.api_key_set ? (
+            <Text>{String(state.model.missing)}</Text>
+          ) : null}
 
-      {/* B11: let the model take one pass, and drop what is not worth
-          mentioning. Design basis (measured 2026-11-26 over 120 delete
-          hits): L0 called 69 of them warn, and 59 of those target
-          relative paths inside the workspace — the agent cleaning up its
-          own project. Each of those costs the user a look, and enough of
-          them trains "see red, click confirm". Iron rule: only an
-          explicit low+allow suppresses; any failure broadcasts; critical
-          never goes to review. */}
-      {hasAction("settings_set_broadcast_review") ? (
-        <Card
-          title={t("panel.settings.broadcast_review", {
-            defaultValue: "Review before broadcasting",
-          })}
-        >
-          <Stack gap="sm">
+          {!state.api_key_set || editingModel ? (
+            hasAction("settings_set_model_connection") ? (
+              <Stack gap="sm">
+                <Field label={t("panel.settings.model_protocol", { defaultValue: "接口类型" })}>
+                  <Select
+                    value={modelProtocol || "openai"}
+                    disabled={!running || savingModel}
+                    options={[
+                      { label: "OpenAI 兼容", value: "openai" },
+                      { label: "Anthropic", value: "anthropic" },
+                    ]}
+                    onChange={(value: string) => setModelProtocol(value)}
+                  />
+                </Field>
+                <Field
+                  label={t("panel.settings.model_base_url", { defaultValue: "接口地址" })}
+                  help={t("panel.settings.model_base_url_help", {
+                    defaultValue: "只填服务根地址，末尾不要带 /v1 或 /chat/completions。",
+                  })}
+                >
+                  <Input
+                    value={modelBaseUrl}
+                    placeholder="https://api.deepseek.com"
+                    disabled={!running || savingModel}
+                    onChange={(value: string) => setModelBaseUrl(value)}
+                  />
+                </Field>
+                <Field label={t("panel.settings.model_name", { defaultValue: "模型名称" })}>
+                  <Input
+                    value={modelName}
+                    placeholder="deepseek-chat"
+                    disabled={!running || savingModel}
+                    onChange={(value: string) => setModelName(value)}
+                  />
+                </Field>
+                <Field
+                  label={t("panel.settings.model_key", { defaultValue: "接口密钥" })}
+                  help={t("panel.settings.model_key_help", {
+                    defaultValue: "只填一次，建议、解释与审查共用。保存后不回显。",
+                  })}
+                >
+                  <PasswordInput
+                    value={apiKeyDraft}
+                    placeholder={state.api_key_set ? "留空保持不变" : "填写接口密钥"}
+                    disabled={!running || savingModel}
+                    onChange={(value: string) => setApiKeyDraft(value)}
+                  />
+                </Field>
+                <Inline gap="sm">
+                  <Button tone="primary" disabled={!running || savingModel} onClick={onSaveModelConnection}>
+                    {savingModel ? t("panel.settings.saving", { defaultValue: "保存中…" }) : t("panel.settings.save", { defaultValue: "保存" })}
+                  </Button>
+                  {editingModel ? (
+                    <Button disabled={savingModel} onClick={() => { setEditingModel(false); setApiKeyDraft("") }}>
+                      {t("panel.settings.cancel", { defaultValue: "取消" })}
+                    </Button>
+                  ) : null}
+                </Inline>
+              </Stack>
+            ) : null
+          ) : (
             <Inline gap="sm">
-              <Button
-                tone={state.broadcast_review ? "default" : "primary"}
-                disabled={
-                  !running ||
-                  savingReview ||
-                  state.broadcast_review === false
-                }
-                onClick={() => {
-                  onSetBroadcastReview(false)
-                }}
-              >
-                {t("panel.settings.broadcast_review.off", {
-                  defaultValue: "Broadcast everything",
-                })}
+              <Button disabled={!running} onClick={onReconfigureModel}>
+                {t("panel.settings.model_edit", { defaultValue: "修改连接" })}
               </Button>
-              <Button
-                tone={state.broadcast_review ? "primary" : "default"}
-                disabled={
-                  !running ||
-                  savingReview ||
-                  !state.broadcast_review_available
-                }
-                onClick={() => {
-                  onSetBroadcastReview(true)
-                }}
-              >
-                {t("panel.settings.broadcast_review.on", {
-                  defaultValue: "Let the model review first",
-                })}
-              </Button>
+              {hasAction("model_test") ? (
+                <Button disabled={!running || testingModel} onClick={onTestModel}>
+                  {testingModel ? t("panel.settings.model_testing", { defaultValue: "测试中…" }) : t("panel.settings.model_test", { defaultValue: "测试连接" })}
+                </Button>
+              ) : null}
+              {hasAction("settings_set_model_connection") ? (
+                <Button disabled={!running || savingModel} onClick={onClearModelApiKey}>
+                  {t("panel.settings.model_clear", { defaultValue: "清除密钥" })}
+                </Button>
+              ) : null}
             </Inline>
-            <StatusBadge
-              tone={state.broadcast_review ? "success" : "default"}
-              label={
-                state.broadcast_review
-                  ? t("panel.settings.broadcast_review.on", {
-                      defaultValue: "Let the model review first",
-                    })
-                  : t("panel.settings.broadcast_review.off", {
-                      defaultValue: "Broadcast everything",
-                    })
-              }
-            />
-            <Text>
-              {t("panel.settings.broadcast_review_help", {
-                defaultValue:
-                  "When on, warn and notice items are sent to the model with"
-                  + " one question: is this worth mentioning? The ones it"
-                  + " calls not worth it are dropped; everything else is"
-                  + " broadcast as before. Critical never goes to review.",
-              })}
-            </Text>
-            {/* Three things that must be spelled out — miss one and this
-                is a fake control. */}
-            <Alert
-              tone="info"
-              message={t("panel.settings.broadcast_review_scope", {
-                defaultValue:
-                  "Only warn and notice can be suppressed. Critical is"
-                  + " untouched — home directory, outside the workspace,"
-                  + " unparseable targets all still get full red text.",
-              })}
-            />
-            {/* State the only gate plainly: a key and connectivity. Cost is
-                a fact, not a warning — whether it is worth it is the user's
-                own trade-off, not something the plugin should fret about. */}
-            <Alert
-              tone="info"
-              message={t("panel.settings.broadcast_review_cost", {
-                defaultValue:
-                  "Needs an API key: review goes through your own model"
-                  + " endpoint, up to 5 items per batch and one request each."
-                  + " With a key, most of the not-worth-mentioning broadcasts"
-                  + " — the agent cleaning up inside its own project — get"
-                  + " dropped instead of landing on you one by one. Without a"
-                  + " key this path does not exist at all and everything is"
-                  + " broadcast as before.",
-              })}
-            />
-            <Alert
-              tone="info"
-              message={t("panel.settings.broadcast_review_failopen", {
-                defaultValue:
-                  "Any hiccup broadcasts as usual: no key, cannot reach the"
-                  + " model, malformed answer, or a \"medium\"/\"high\""
-                  + " verdict — all treated as \"no review happened\". A"
-                  + " malformed answer is asked again as-is, up to 3 tries;"
-                  + " if all 3 fail the items broadcast as usual. Only an"
-                  + " explicit \"low risk + need not say\" suppresses. So"
-                  + " turning it on never turns something that should be said"
-                  + " into silence.",
-              })}
-            />
-            {state.broadcast_review ? (
-              <Text>
-                {t("panel.settings.broadcast_review_stats", {
-                  defaultValue:
-                    "Since this start: {submitted} sent,"
-                    + " {suppressed} dropped, {failed} not reviewed,"
-                    + " {attempts} model calls in total.",
-                  submitted: String(
-                    (state.broadcast_review_stats || {}).submitted || 0,
-                  ),
-                  suppressed: String(
-                    (state.broadcast_review_stats || {}).suppressed || 0,
-                  ),
-                  failed: String(
-                    (state.broadcast_review_stats || {}).failed || 0,
-                  ),
-                  attempts: String(
-                    (state.broadcast_review_stats || {}).attempts || 0,
-                  ),
-                })}
-              </Text>
-            ) : null}
-            {!state.broadcast_review_available ? (
-              <Alert
-                tone="warning"
-                message={t("panel.settings.broadcast_review_need_key", {
-                  defaultValue:
-                    "No API key yet — review goes through your own model"
-                    + " endpoint. Fill one in below and most of the"
-                    + " not-worth-mentioning broadcasts stop landing on you.",
-                })}
-              />
-            ) : null}
-          </Stack>
-        </Card>
-      ) : null}
+          )}
 
-      {/* 语音链调试入口。存在的理由：插件能自主触发的播报只有规则命中，
-          那条路的文本永远是「事件报告：<命令>」形状，指示会被包在里面，
-          她合理地当成命令文本——所以「让她按脚本说话」必须有一个能推
-          任意文本的口子，这就是那个口子。 */}
-      {hasAction("speak_test") ? (
-        <Card
-          title={t("panel.settings.speak_test", {
-            defaultValue: "让她念一句（调试）",
-          })}
-        >
+          {hasAction("settings_set_explain_context") ? (
+            <Switch
+              checked={state.explain_include_context === true}
+              label={t("panel.settings.explain_context", { defaultValue: "解释时参考任务上下文" })}
+              disabled={!running || savingExplainContext}
+              onChange={(value: boolean) => onSetExplainContext(value)}
+            />
+          ) : null}
+        </Stack>
+      </Card>
+
+      <Accordion title={t("panel.settings.advanced", { defaultValue: "高级设置" })} open={false}>
+        <Stack gap="md">
           <Stack gap="sm">
-            <Text>
-              {t("panel.settings.speak_test_help", {
-                defaultValue:
-                  "验证语音链用的。她会把这句话原样念出来，同时精确文字也留一份在聊天窗。"
-                  + "有 30 秒的时间限制，30 秒内不会重复让她说。",
-              })}
-            </Text>
+            <Text><strong>{t("panel.settings.roots", { defaultValue: "你自己的目录" })}</strong></Text>
             <Field
-              label={t("panel.settings.speak_test_label", {
-                defaultValue: "要她念的话",
+              label={t("panel.settings.roots", { defaultValue: "你自己的目录" })}
+              help={t("panel.settings.roots_help", {
+                defaultValue: "落在这些目录里的会话，播报会说「你自己开的」。一行一个。",
               })}
             >
               <Textarea
-                value={speakDraft}
-                placeholder={t("panel.settings.speak_test_placeholder", {
-                  defaultValue: "例如：已自动放行，这条命令只是打印一句话，风险很低。",
-                })}
-                onChange={(v: string) => setSpeakDraft(v)}
+                value={rootsDraft}
+                placeholder={t("panel.settings.roots_placeholder", { defaultValue: "D:\\demo" })}
+                onChange={(v: string) => setRootsDraft(v)}
               />
             </Field>
-            <Button
-              tone="primary"
-              disabled={!running || !state.api_key_set || speaking}
-              onClick={onSpeakTest}
-            >
-              {speaking
-                ? t("panel.settings.speak_test_running", {
-                    defaultValue: "在等她说完…",
-                  })
-                : t("panel.settings.speak_test_go", {
-                    defaultValue: "让她念",
-                  })}
-            </Button>
-            {!state.api_key_set ? (
-              <Alert
-                tone="warning"
-                message={t("panel.settings.speak_need_key", {
-                  defaultValue:
-                    "没配 API key，只能用「只出文字」——让猫娘复述需要主模型接一轮。"
-                    + "去上面填 key。",
-                })}
-              />
+            {hasAction("settings_set_roots") ? (
+              <Button tone="primary" disabled={!running || savingRoots} onClick={onSaveRoots}>
+                {t("panel.settings.save", { defaultValue: "保存" })}
+              </Button>
             ) : null}
           </Stack>
-        </Card>
-      ) : null}
 
-      {/* AgentHUD view debug entry (2026-11-27, first use of ctx.create_view).
-          Why it exists: the host has no generic "run an entry" list, and this
-          probe only means anything when fired repeatedly — one of the things
-          being verified is "what happens when you create again while a view
-          already exists". Only by living in our own panel can that be tested.
-          It is a different path from approval cards: those go to chat, a view
-          goes to the AgentHUD plugin-content tab. */}
-      {hasAction("view_probe") ? (
-        <Card
-          title={t("panel.settings.view_probe", {
-            defaultValue: "AgentHUD view probe (debug)",
-          })}
-        >
+          {hasAction("settings_set_broadcast_review") ? (
+            <Stack gap="sm">
+              <Switch
+                checked={state.broadcast_review === true}
+                label={t("panel.settings.broadcast_review", { defaultValue: "先审一遍再播" })}
+                disabled={!running || savingReview || !state.broadcast_review_available}
+                onChange={(value: boolean) => onSetBroadcastReview(value)}
+              />
+              <Text>
+                {t("panel.settings.broadcast_review_help", {
+                  defaultValue: "【警告】和【提示】先送模型问一句值不值得说；【严重】永远不送审，任何失败照旧播。",
+                })}
+              </Text>
+              {!state.broadcast_review_available ? (
+                <Alert
+                  tone="warning"
+                  message={t("panel.settings.broadcast_review_need_key", {
+                    defaultValue: "未配置模型密钥，自动审查不可用。",
+                  })}
+                />
+              ) : null}
+            </Stack>
+          ) : null}
+
           <Stack gap="sm">
             <Text>
-              {t("panel.settings.view_probe_help", {
-                defaultValue:
-                  "Pops a fake approval card (allow / deny / close) in the "
-                  + "Meow Task panel, to verify ctx.create_view: whether the "
-                  + "view appears and whether the button callback receives args "
-                  + "and can update the card. It maps to no real request; "
-                  + "nothing you click affects Claude Code.",
+              {t("panel.settings.advanced_current", {
+                defaultValue: "当前解释详细程度：{verbosity}；高风险警示：{warning}。",
+                verbosity: String(state.explain_verbosity || "standard"),
+                warning: String(state.warning_emphasis || "first_n"),
               })}
             </Text>
-            <Button onClick={onViewProbe} disabled={probing}>
-              {probing
-                ? t("panel.settings.view_probe_running", {
-                    defaultValue: "Popping…",
-                  })
-                : t("panel.settings.view_probe_go", {
-                    defaultValue: "Pop a probe view",
-                  })}
-            </Button>
+            <Text>
+              {t("panel.settings.advanced_hint", {
+                defaultValue: "更细的阈值与说明选项仍在插件管理器配置页；日常使用不需要动。",
+              })}
+            </Text>
           </Stack>
-        </Card>
-      ) : null}
-
-      <Card title={t("panel.settings.api_key", { defaultValue: "API key" })}>
-        <Stack gap="sm">
-          <StatusBadge
-            tone={state.api_key_set ? "success" : "warning"}
-            label={
-              state.api_key_set
-                ? t("panel.settings.api_key_set", { defaultValue: "已设置" })
-                : t("panel.settings.api_key_empty", { defaultValue: "未设置" })
-            }
-          />
-          <Text>
-            {t("panel.settings.api_key_help", {
-              defaultValue:
-                "只用于模型建议与自动审查。不写日志、不进卡片、不给模型看。要改请在插件管理器的「配置」页。",
-            })}
-          </Text>
         </Stack>
-      </Card>
+      </Accordion>
 
-      <Card
-        title={t("panel.settings.elsewhere", {
-          defaultValue: "其他设置",
-        })}
-      >
-        <Text>
-          {t("panel.settings.elsewhere_help", {
-            defaultValue:
-              "讲解程度、警示强度、自动审查等都在插件管理器的「配置」页。"
-              + "这里只放会直接影响「它看起来是否在工作」的那几项。",
-          })}
-        </Text>
-      </Card>
+      <Accordion title={t("panel.settings.debug", { defaultValue: "调试工具" })} open={false}>
+        <Stack gap="md">
+          {hasAction("speak_test") ? (
+            <Stack gap="sm">
+              <Text><strong>{t("panel.settings.speak_test", { defaultValue: "让她念一句（调试）" })}</strong></Text>
+              <Field label={t("panel.settings.speak_test_label", { defaultValue: "要她念的话" })}>
+                <Textarea
+                  value={speakDraft}
+                  placeholder={t("panel.settings.speak_test_placeholder", { defaultValue: "例如：已自动放行，这条命令只是打印一句话，风险很低。" })}
+                  onChange={(v: string) => setSpeakDraft(v)}
+                />
+              </Field>
+              <Button tone="primary" disabled={!running || !state.api_key_set || speaking} onClick={onSpeakTest}>
+                {speaking ? t("panel.settings.speak_test_running", { defaultValue: "在等她说完…" }) : t("panel.settings.speak_test_go", { defaultValue: "让她念" })}
+              </Button>
+            </Stack>
+          ) : null}
+          {hasAction("view_probe") ? (
+            <Stack gap="sm">
+              <Text><strong>{t("panel.settings.view_probe", { defaultValue: "AgentHUD 视图探针（调试）" })}</strong></Text>
+              <Text>{t("panel.settings.view_probe_help", { defaultValue: "弹一张假审批卡验证视图与按钮，不影响真实请求。" })}</Text>
+              <Button onClick={onViewProbe} disabled={probing}>
+                {probing ? t("panel.settings.view_probe_running", { defaultValue: "弹…" }) : t("panel.settings.view_probe_go", { defaultValue: "弹一个探针视图" })}
+              </Button>
+            </Stack>
+          ) : null}
+        </Stack>
+      </Accordion>
     </Stack>
   )
 
@@ -1472,24 +1446,23 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
           </Stack>
         )}
       </Card>
-      {/* B11's ledger also lives on this tab. The counters used to sit only on
-          Settings, so "what got swallowed" was invisible here — 2026-11-26
-          real run: the user opened this tab, saw "No records yet.", while the
-          plugin had just silently dropped two delete broadcasts.
-          Hidden when the switch is off and nothing was ever suppressed. */}
+      {/* B11 的账也放一份在日志页。计数器原本只在「设置」页，于是"压掉了什么"
+          在这一页完全看不见——2026-11-26 真机：用户打开日志页看到
+          「还没有记录。」，而插件刚刚静默吞了两条删除播报。
+          开关关着、又什么都没压过时不渲染，别拿一排 0 占地方。 */}
       {state.broadcast_review === true ||
       ((state.broadcast_review_stats || {}).suppressed || 0) > 0 ? (
         <Card
           title={t("panel.log.review_stats", {
-            defaultValue: "Review before broadcasting (this run)",
+            defaultValue: "先审一遍再播（本次启动以来）",
           })}
         >
           <Stack gap="sm">
             <Text>
               {t("panel.log.review_stats.line", {
                 defaultValue:
-                  "Submitted {submitted}, suppressed {suppressed}, "
-                  + "failed {failed}, asked the model {attempts} times.",
+                  "送审 {submitted} 条，压掉 {suppressed} 条，"
+                  + "没审成 {failed} 条，一共问了模型 {attempts} 遍。",
                 submitted: String(
                   (state.broadcast_review_stats || {}).submitted || 0,
                 ),
@@ -1507,11 +1480,10 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
             <Text>
               {t("panel.log.review_hint", {
                 defaultValue:
-                  "Entries marked \"not broadcast\" above are the ones it "
-                  + "swallowed — nothing went wrong; the model judged them "
-                  + "low-risk and not worth your attention. Up to 20 are kept "
-                  + "here, older ones fall off (the plugin log still has all "
-                  + "of them). The switch is on the Settings tab.",
+                  "上面写着「没播」的条目，就是被它压下来的播报——"
+                  + "不是出了事，是模型判了低风险、觉得不值一提。"
+                  + "最多在这里留 20 条，更早的被挤掉（插件日志里仍有全量）。"
+                  + "开关在「设置」页。",
               })}
             </Text>
           </Stack>

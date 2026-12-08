@@ -637,7 +637,7 @@ def test_git_clean_dry_run_fact_reaches_broadcast_and_model() -> None:
         facts="", dry_run=hit.dry_run,
     )
     assert '"dry_run": true' in prompt
-    assert "dry_run 是本地解析出的布尔事实" in EXPLAIN_SYSTEM_PROMPT
+    assert "dry_run=true 表示整条命令仅为无副作用的 Git clean 预览" in EXPLAIN_SYSTEM_PROMPT
 
 
 def test_compound_git_clean_does_not_gain_whole_command_dry_run_fact() -> None:

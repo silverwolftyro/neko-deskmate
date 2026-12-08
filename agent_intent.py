@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import queue
@@ -117,6 +118,18 @@ def _tool_use_command(block: dict[str, Any]) -> str:
     return str(tool_input.get("command") or "").strip()
 
 
+def tool_input_digest(tool_input: Any) -> str:
+    """工具输入的稳定指纹；只用于内存定位，不记录原文。"""
+    if not isinstance(tool_input, dict):
+        return ""
+    try:
+        raw = json.dumps(tool_input, ensure_ascii=False, sort_keys=True,
+                         separators=(",", ":"))
+    except (TypeError, ValueError):
+        return ""
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def _pre_tool_text(line: dict[str, Any], tool_index: int) -> str:
     """只取同一条 assistant 消息中、目标 tool_use 之前的文本。"""
     parts: list[str] = []
@@ -140,7 +153,8 @@ def _latest_user_task(lines: list[dict[str, Any]]) -> str:
 
 
 def _read_claude(path: Path, max_chars: int, *, tool_use_id: str,
-                 command: str) -> dict[str, str] | None:
+                 tool_name: str, command: str,
+                 input_digest: str) -> tuple[dict[str, str] | None, str]:
     lines = [
         line for line in _tail_lines(path)
         if not line.get("isMeta") and not line.get("isSidechain")
@@ -153,26 +167,34 @@ def _read_claude(path: Path, max_chars: int, *, tool_use_id: str,
                         for block in _content_blocks(message.get("content")))):
             boundary = index + 1
     candidates = lines[boundary:]
+    matches: list[tuple[int, int]] = []
+    for line_index, line in enumerate(candidates):
+        for block_index, block in enumerate(_assistant_blocks(line)):
+            if block.get("type") != "tool_use":
+                continue
+            if tool_use_id:
+                if str(block.get("id") or "") != tool_use_id:
+                    continue
+            else:
+                if tool_name and str(block.get("name") or "") != tool_name:
+                    continue
+                if input_digest:
+                    if tool_input_digest(block.get("input")) != input_digest:
+                        continue
+                elif command and _tool_use_command(block) != command.strip():
+                    continue
+            matches.append((boundary + line_index, block_index))
+
     target: tuple[int, int] | None = None
-    if tool_use_id:
-        for line_index in range(len(candidates) - 1, -1, -1):
-            for block_index, block in enumerate(_assistant_blocks(candidates[line_index])):
-                if (block.get("type") == "tool_use"
-                        and str(block.get("id") or "") == tool_use_id):
-                    target = (boundary + line_index, block_index)
-                    break
-            if target:
-                break
-    elif command:
-        for line_index in range(len(candidates) - 1, -1, -1):
-            for block_index, block in enumerate(_assistant_blocks(candidates[line_index])):
-                if (block.get("type") == "tool_use"
-                        and _tool_use_command(block) == command.strip()):
-                    target = (boundary + line_index, block_index)
-                    break
-            if target:
-                break
+    if tool_use_id or input_digest or command or tool_name:
+        if len(matches) == 1:
+            target = matches[0]
+        elif len(matches) > 1:
+            return None, "target_ambiguous"
+        else:
+            return None, "target_not_found"
     else:
+        # 兼容旧调用方：没有定位信息时仍取最后一个有调用前说明的 tool_use。
         for line_index in range(len(candidates) - 1, -1, -1):
             blocks = _assistant_blocks(candidates[line_index])
             tool_indices = [index for index, block in enumerate(blocks)
@@ -182,14 +204,15 @@ def _read_claude(path: Path, max_chars: int, *, tool_use_id: str,
                 if _pre_tool_text(candidates[line_index], block_index):
                     target = (boundary + line_index, block_index)
                     break
+
     user_task = _latest_user_task(lines[:target[0]] if target else lines)
-    agent_lead = _pre_tool_text(lines[target[0]], target[1]) if target else ""
     if not user_task:
-        return None
+        return None, "no_user_task"
+    agent_lead = _pre_tool_text(lines[target[0]], target[1]) if target else ""
     return {
         "user_task": _clip(user_task, max_chars),
         "agent_lead": _clip(agent_lead, max_chars),
-    }
+    }, "ok"
 
 
 def _payload(line: dict[str, Any]) -> dict[str, Any]:
@@ -379,43 +402,63 @@ def _read_codex(path: Path, max_chars: int, *, tool_use_id: str,
 
 def read_agent_intent(agent: str, transcript_path: str, max_chars: int = 500, *,
                       tool_use_id: str = "", tool_name: str = "", command: str = "",
-                      turn_id: str = "", timeout: float = DEFAULT_TIMEOUT_SECONDS,
+                      tool_input_digest: str = "", turn_id: str = "",
+                      timeout: float = DEFAULT_TIMEOUT_SECONDS,
                       claude_root: Path | None = None,
-                      codex_root: Path | None = None) -> dict[str, str] | None:
-    """返回 ``{"user_task": …, "agent_lead": …}``；任何失败返回 ``None``。"""
-    if not transcript_path or max_chars < 1:
+                      codex_root: Path | None = None,
+                      reason_out: list[str] | None = None) -> dict[str, str] | None:
+    """返回任务上下文；任何失败返回 ``None``，并可写出不含内容的原因码。"""
+    def fail(reason: str) -> None:
+        if reason_out is not None:
+            reason_out.append(reason)
+
+    if not transcript_path:
+        fail("missing_path")
+        return None
+    if max_chars < 1:
+        fail("invalid_max_chars")
         return None
     if agent == AGENT_CLAUDE_CODE:
         root = claude_root or DEFAULT_ROOT / ".claude"
     elif agent == AGENT_CODEX:
         root = codex_root or DEFAULT_ROOT / ".codex"
     else:
+        fail("unsupported_agent")
         return None
     path = _validated_path(transcript_path, root)
     if path is None:
+        fail("invalid_path")
         return None
-    result: queue.Queue[dict[str, str] | None] = queue.Queue(maxsize=1)
+    result: queue.Queue[tuple[dict[str, str] | None, str]] = queue.Queue(maxsize=1)
 
     def worker() -> None:
         try:
             if agent == AGENT_CLAUDE_CODE:
-                value = _read_claude(path, max_chars,
-                                     tool_use_id=tool_use_id, command=command)
+                value, reason = _read_claude(
+                    path, max_chars, tool_use_id=tool_use_id,
+                    tool_name=tool_name, command=command,
+                    input_digest=tool_input_digest)
             else:
-                value = _read_codex(path, max_chars, tool_use_id=tool_use_id,
-                                    tool_name=tool_name, command=command, turn_id=turn_id)
-            result.put(value)
+                intent = _read_codex(path, max_chars, tool_use_id=tool_use_id,
+                                     tool_name=tool_name, command=command,
+                                     turn_id=turn_id)
+                value, reason = intent, ("ok" if intent else "no_context")
+            result.put((value, reason))
         except Exception as exc:  # noqa: BLE001  读取失败绝不能影响审批
             LOG.debug("read_agent_intent failed (%s)", type(exc).__name__)
-            result.put(None)
+            result.put((None, "read_error"))
 
     thread = threading.Thread(target=worker, name="agent-intent-read", daemon=True)
     thread.start()
     thread.join(max(0.0, float(timeout)))
     if thread.is_alive():
         LOG.debug("read_agent_intent timeout")
+        fail("timeout")
         return None
     try:
-        return result.get_nowait()
+        value, reason = result.get_nowait()
     except queue.Empty:
+        fail("read_error")
         return None
+    fail(reason)
+    return value

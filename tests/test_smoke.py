@@ -96,6 +96,7 @@ def test_events_registered() -> None:
         # 跑完/出事/在等的语音开关（2026-11-28）。它以前只在 toml 里，
         # 用户够不着——而它管的正是最侵入的那种输出。
         "settings_set_voice",
+        "settings_set_notifications", "settings_set_model_connection",
         "view_probe", "view_probe_decide", "view_probe_close",
     }, sorted(registered)
     assert registered["startup"].event_type == "lifecycle"
@@ -124,6 +125,15 @@ def test_events_registered() -> None:
     # 审批卡片也走 timer：create_card 是 async SDK 调用，hook handler 在纯线程里
     # 没有事件循环可 await，只能由 timer 代劳。
     assert registered["approval"].event_type == "timer"
+
+
+def test_settings_actions_are_exposed_to_hosted_ui() -> None:
+    """设置页按钮必须同时是 UI action；只有 plugin_entry 会变成「点了没反应」。"""
+    module = __import__("plugin.plugins.agent_deskmate", fromlist=["*"])
+    cls = module.AgentDeskmatePlugin
+    for entry in ("model_test", "settings_set_model_connection", "settings_set_notifications"):
+        meta = getattr(getattr(cls, entry), "__neko_ui_action__", None)
+        assert meta and meta.get("id") == entry, f"{entry} 未注册为 UI action"
 
 
 def test_observation_lives_in_the_timer_not_in_an_entry() -> None:

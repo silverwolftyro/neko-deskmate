@@ -184,6 +184,49 @@ def test_context_enabled_but_unavailable_skips_model(tmp_path, monkeypatch) -> N
     assert result["context_used"] == "no"
 
 
+def test_context_reason_distinguishes_missing_path(tmp_path) -> None:
+    pending = _pending(transcript_path="")
+
+    class Advisor:
+        enabled = True
+
+        def missing(self):
+            return ""
+
+        def explain(self, **_kwargs):
+            raise AssertionError("missing path must skip model")
+
+    result = asyncio.run(_host(pending, Advisor(), context=True)._explanation_review(pending))
+    assert result["state"] == "no_context"
+    assert result["context_reason"] == "missing_path"
+    assert "没有提供转录路径" in result["note"]
+
+
+def test_heredoc_explanation_uses_local_summary_without_model(tmp_path) -> None:
+    command = "python - <<'PY'\nimport importlib\nprint(pending_snapshot(host))\nPY"
+    pending = PendingApproval(ApprovalRequest(
+        request_id="r-heredoc", session_id="s1", tool_name="Bash",
+        tool_summary="Bash: python stdin script", full_command=command,
+        working_directory=str(tmp_path),
+    ))
+
+    class Advisor:
+        enabled = True
+
+        def missing(self):
+            return ""
+
+        def explain(self, **_kwargs):
+            raise AssertionError("heredoc summary must not call model")
+
+    result = asyncio.run(_host(pending, Advisor(), context=True)._explanation_review(pending))
+    assert result["state"] == STATE_OK
+    assert result["context_reason"] == "local_heredoc"
+    assert "运行 Python 标准输入脚本" in result["summary"]
+    assert "动态加载本地 Python 模块" in result["summary"]
+    assert "未调用模型" in result["detail"]
+
+
 def test_codex_review_dispatches_agent_and_turn(monkeypatch) -> None:
     pending = _pending(agent="codex", transcript_path=r"C:\fake\rollout.jsonl")
     seen = {}
