@@ -99,6 +99,6 @@ def test_roots_entry_accepts_absolute_paths_and_normalizes(tmp_path) -> None:
     result = asyncio.run(host.settings_set_roots([
         str(tmp_path / "demo") + "/", str(tmp_path / "demo"), "",
     ]))
-    expected = str(tmp_path / "demo")
+    expected = _normalize_root(str(tmp_path / "demo"))
     assert host.config.values["agent_deskmate.mine.roots"] == [expected]
     assert "已保存" in str(result)
