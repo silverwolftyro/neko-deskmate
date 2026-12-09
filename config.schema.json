@@ -256,14 +256,14 @@
             "completion_quiet_seconds": {
               "type": "integer",
               "title": "Quiet confirmation before completion notice (seconds)",
-              "description": "After Claude explicitly ends a turn, wait this long without new activity before announcing completion once.",
+              "description": "After an Agent explicitly ends a turn, wait this long without new activity before announcing completion once.",
               "x-title-i18n": {
                 "en": "Quiet confirmation before completion notice (seconds)",
                 "zh-CN": "完成播报前的安静确认（秒）"
               },
               "x-description-i18n": {
-                "en": "After Claude explicitly ends a turn, wait this long without new activity before announcing completion once.",
-                "zh-CN": "Claude 明确结束一个回合后，安静这么久才播报一次完成；期间有新活动就取消。"
+                "en": "After an Agent explicitly ends a turn, wait this long without new activity before announcing completion once.",
+                "zh-CN": "Agent 明确结束一个回合后，安静这么久才播报一次完成；期间有新活动就取消。"
               },
               "default": 30,
               "minimum": 0,

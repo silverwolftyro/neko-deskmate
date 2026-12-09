@@ -236,7 +236,69 @@ def test_speak_test_push_failure_does_not_consume_cooldown():
 
     host.push_message = flaky
     first = _run(host.speak_test(text="第一句"))
-    assert first.is_ok() is True
+    assert first.is_ok() is False
+    assert "语音提交失败（exception）" in str(first.err())
     second = _run(host.speak_test(text="第二句"))
     assert second.is_ok() is True
     assert calls[2]["ai_behavior"] == "respond"
+
+
+def test_speak_test_reports_voice_receipt_failure():
+    host = SpeakTestHost()
+    calls = 0
+
+    def rejected(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"submitted": False, "reason": "transport_error"}
+        return {"submitted": True}
+
+    host.push_message = rejected
+    res = _run(host.speak_test(text="第一句"))
+    assert res.is_ok() is False
+    assert "语音提交失败（transport_error）" in str(res.err())
+
+
+def test_speak_test_reports_precise_receipt_failure_after_voice_submitted():
+    host = SpeakTestHost()
+    calls = 0
+
+    def rejected(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            return {"submitted": False, "reason": "backpressure"}
+        return {"submitted": True}
+
+    host.push_message = rejected
+    res = _run(host.speak_test(text="第一句"))
+    assert res.is_ok() is False
+    assert "精确文字留底失败（backpressure）" in str(res.err())
+    assert "语音已提交" in str(res.err())
+
+
+def test_speak_test_reports_precise_failure_when_voice_is_off():
+    host = SpeakTestHost()
+    host._broadcaster.speak = False
+    host.push_message = lambda **kwargs: {
+        "submitted": False, "reason": "transport_unavailable"}
+    res = _run(host.speak_test(text="只留文字"))
+    assert res.is_ok() is False
+    assert "精确文字留底失败（transport_unavailable）" in str(res.err())
+
+
+def test_speak_test_reports_precise_failure_during_cooldown():
+    import plugin.plugins.agent_deskmate.broadcast as bc
+    host = SpeakTestHost()
+    host._broadcaster.resolve_ai_behavior(now=1000.0)
+    real_time = bc.time.time
+    bc.time.time = lambda: 1001.0
+    try:
+        host.push_message = lambda **kwargs: {
+            "submitted": False, "reason": "payload_too_large"}
+        res = _run(host.speak_test(text="第二句"))
+    finally:
+        bc.time.time = real_time
+    assert res.is_ok() is False
+    assert "精确文字留底失败（payload_too_large）" in str(res.err())

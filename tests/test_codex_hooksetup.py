@@ -333,6 +333,31 @@ def test_a_missing_file_is_not_an_error(tmp_path: Path) -> None:
     assert read_config(tmp_path / "nope.json") == {}
 
 
+def test_bom_prefixed_json_is_read_without_losing_our_hook(tmp_path: Path) -> None:
+    path = tmp_path / "hooks.json"
+    payload = json.dumps(build_config(script=SCRIPT, port=PORT), ensure_ascii=False)
+    path.write_bytes(b"\xef\xbb\xbf" + payload.encode("utf-8"))
+
+    assert read_config(path)["hooks"][CODEX_HOOK_EVENT]
+    assert codex_relay_script(path) == SCRIPT
+
+
+def test_write_accepts_bom_json_and_backs_up_original_bytes(tmp_path: Path) -> None:
+    path = tmp_path / "hooks.json"
+    original = {"hooks": {"SessionStart": [{"hooks": []}]}}
+    payload = json.dumps(original, ensure_ascii=False).encode("utf-8")
+    path.write_bytes(b"\xef\xbb\xbf" + payload)
+    backups = tmp_path / "hook-backups"
+
+    result = write_config(path, build_config(script=SCRIPT, port=PORT),
+                          backup_dir=backups)
+
+    assert result["ok"] is True
+    assert Path(result["backup"]).read_bytes().startswith(b"\xef\xbb\xbf")
+    written = json.loads(path.read_text(encoding="utf-8"))
+    assert "SessionStart" in written["hooks"]
+
+
 # ── 3. status 的四个状态 ───────────────────────────────────────────────
 
 def test_status_not_configured_when_there_is_no_file(tmp_path: Path) -> None:

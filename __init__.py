@@ -781,10 +781,10 @@ def _should_speak(notice: Notice) -> bool:
       问卷两条核心痛点「不知道进度」「出错发现晚」的直接兑现。
     - **要你动手**——它停下来等你了（waiting）。
 
-    waiting 已有事件源：``progress._ROLE_FOR_EVENT`` 映射
-    ``waiting_input`` / ``waiting``，并区分 input、plan_review、question
-    等等待原因。因此它留在 ``SPOKEN_ROLES`` 里是当前功能，不是预留；
-    语音侧只负责判断值不值得念，不负责生成等待事件。
+    非审批等待已有事件源：``progress._ROLE_FOR_EVENT`` 映射
+    ``waiting_input`` / ``waiting``，并区分 input 与 question 等等待原因。
+    审批 / 计划审核由 tracker 在源头抑制 Notice，只保留卡片 / Hub / HUD
+    状态；这里保留 WAITING 角色不会把审批等待带进聊天或语音。
 
     ``action`` **刻意不在里面**：每一步工具调用都念一句就是滴答式播报，
       问卷补充槽原话「被 review / CI 反复唤醒烧钱」。语音比卡片侵入性高
@@ -4272,7 +4272,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         description=tr(
             "entry.settings_set_roots.description",
             default="把「这些目录里的会话是我自己开的」写进配置。"
-                    "声明后，高危通知的主语会显示「你自己开的 claude-code」，"
+                    "声明后，高危通知的主语会显示「你自己开的 Agent 会话」，"
                     "而不是「发起者未知」。空列表等于撤销声明。",
         ),
     )
@@ -4715,12 +4715,18 @@ class AgentDeskmatePlugin(NekoPluginBase):
                     refund(reservation, previous)
         if not speak_on:
             spoken = "skipped"
-            message = "精确文字已留底；总开关关闭，这一轮没让她念。"
+            message = "精确文字已提交；总开关关闭，这一轮没让她念。"
         elif behavior != "respond":
-            message = ("精确文字已留底，但这一轮没让她念——"
+            message = ("精确文字已提交，但这一轮没让她念——"
                        "30 秒内不重复发，上一条还没过冷却。再等一会儿。")
         else:
-            message = "发了。她应该会念出来，同时精确文字也留底了。"
+            message = "语音与精确文字均已提交。"
+        if precise != "sent":
+            return Err(SdkError(
+                "精确文字留底失败（{}）；{}".format(
+                    precise, "语音已提交" if spoken == "sent" else "语音未提交")))
+        if behavior == "respond" and spoken != "sent":
+            return Err(SdkError("语音提交失败（{}）；精确文字已提交。".format(spoken)))
         return Ok({
             "spoken": spoken,
             "precise": precise,
@@ -4751,7 +4757,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         权限请求都看一次报错，比不装更糟。
         """
         if self._approval is None:
-            return Err(SdkError("审批服务没启动，先启动同桌猫再连接 Claude Code。"))
+            return Err(SdkError("审批服务没启动，先启动同桌猫再连接 Codex。"))
         port = self._approval.port
         result = await asyncio.to_thread(
             install_hook, self.plugin_dir, port,
@@ -4840,7 +4846,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         就是把 Codex 那次 `t` 的同意搬到产品里做一次。
         """
         if self._approval is None:
-            return Err(SdkError("审批服务没启动，先启动同桌猫再连接 Claude Code。"))
+            return Err(SdkError("审批服务没启动，先启动同桌猫再连接 Codex。"))
         port = self._approval.port
         # **两份都要同步**：`codex_hook_relay.py` 是个壳，它
         # `import hook_relay` 拿探活/转发/形状校验/纯 ASCII 输出那一套。

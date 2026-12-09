@@ -580,7 +580,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       const msg =
         res && typeof res === "object" && "message" in res
           ? String((res as any).message)
-          : t("panel.settings.speak_test_done", { defaultValue: "发了。" })
+          : t("panel.settings.speak_test_done", { defaultValue: "已提交。" })
       toast.success(msg)
     } catch (err: any) {
       toast.error(String(err && err.message ? err.message : err))

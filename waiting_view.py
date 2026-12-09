@@ -357,6 +357,20 @@ class ApprovalRow:
         return buttons
 
 
+def _is_real_action(row: ApprovalRow) -> bool:
+    return not row.dry_run and not row.target_missing
+
+
+def _is_irreversible(row: ApprovalRow) -> bool:
+    return _is_real_action(row) and (
+        row.action_class in IRREVERSIBLE_CLASSES or row.rule == "discard")
+
+
+def _is_high_risk(row: ApprovalRow) -> bool:
+    return _is_real_action(row) and (
+        row.risk in ("critical", "high") or _is_irreversible(row))
+
+
 @dataclass(frozen=True)
 class SessionCard:
     """一个会话的一格。"""
@@ -409,6 +423,14 @@ class SessionCard:
     def manageable(self) -> bool:
         """待决审批与错误必须保持可见；其余卡片允许用户隐藏。"""
         return not self.waiting and self.status != "error"
+
+
+def _has_irreversible(card: SessionCard) -> bool:
+    return any(_is_irreversible(row) for row in card.approvals)
+
+
+def _has_high_risk(card: SessionCard) -> bool:
+    return any(_is_high_risk(row) for row in card.approvals)
 
 
 @dataclass(frozen=True)
@@ -655,10 +677,7 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
     def card_risk(card: SessionCard) -> tuple[int, int]:
         if not card.approvals:
             return (1, 99)
-        irreversible = any(not row.dry_run and not row.target_missing
-                           and (row.action_class in IRREVERSIBLE_CLASSES
-                                or row.rule == "discard")
-                           for row in card.approvals)
+        irreversible = _has_irreversible(card)
         return (0 if irreversible else 1,
                 min(4 if row.dry_run else
                     3 if row.target_missing else risk_rank.get(row.risk, 98)
@@ -849,11 +868,7 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
         # 折叠行：会话 + 状态 + 待审批数 + 一句概括。没有假“点开”按钮——
         # SDK 视图没有 JS 运行时，展开哪张由后端按风险决定。
         pending = f" · {len(card.approvals)} 个待审批" if card.approvals else ""
-        real_high_risk = any(
-            not row.dry_run and not row.target_missing
-            and (row.action_class in IRREVERSIBLE_CLASSES or row.rule == "discard")
-            for row in card.approvals
-        )
+        real_high_risk = _has_irreversible(card)
         all_dry = bool(card.approvals) and all(row.dry_run for row in card.approvals)
         all_missing = bool(card.approvals) and all(row.target_missing for row in card.approvals)
         if real_high_risk:
@@ -941,13 +956,7 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
         f'<p>会话 {html.escape(card.session)}</p></details>'
         if card.session else "")
     asks = "".join(_ask_html(row) for row in card.approvals)
-    real_high_risk = any(
-        not row.dry_run and not row.target_missing
-        and (row.risk in ("critical", "high")
-             or row.rule == "discard"
-             or row.action_class in IRREVERSIBLE_CLASSES)
-        for row in card.approvals
-    )
+    real_high_risk = _has_high_risk(card)
     all_dry = bool(card.approvals) and all(row.dry_run for row in card.approvals)
     all_missing = bool(card.approvals) and all(row.target_missing for row in card.approvals)
     if real_high_risk:

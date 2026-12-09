@@ -171,7 +171,7 @@ def test_retry_streak_speaks_the_count() -> None:
 def test_waiting_speaks_but_not_the_reason() -> None:
     """在等你——念，但**不念原因**。
 
-    原因是自由文本（审批那条路会带 judge_reason），长度内容都不可控；
+    原因是自由文本（原生问答可能带用户问题），长度内容都不可控；
     而念出来的东西必须短。要原因去看聊天里的 detail。
     """
     reason = "D:\\demo\\某个很长的路径\\还有更多"
@@ -228,7 +228,9 @@ def _wait(at: float = T0, reason: str = ""):
     # ``reason`` 空着就整个不带：Signal 的字段校验拒收空串
     # （progress.py 的 ``_require_text``），而"没有原因"和"原因是空的"
     # 在语义上不是一回事。
-    extra = {"reason": reason} if reason else {}
+    extra = {"waiting_kind": "question"}
+    if reason:
+        extra["reason"] = reason
     return Signal(role=Role.WAITING, agent="claude-code", session="s1",
                   workspace="D:\\demo\\proj", at=at, **extra)
 

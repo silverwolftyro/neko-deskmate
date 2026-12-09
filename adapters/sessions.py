@@ -41,7 +41,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import quote
+
+from ._sqlite import connect_readonly, sqlite_uri
 
 #: 多嫩算「最近有活动」。取 300 秒与插件既有的「未回包 = 300s」阈值对齐——
 #: 同一个数字在两处出现，比"各定一个"更容易说清。
@@ -52,12 +53,8 @@ GATEWAY_LOOKBACK = 24 * 3600.0
 
 
 def _read_only_uri(path: Path) -> str:
-    """构造只读 SQLite URI；路径里的 ``?`` / ``#`` 必须 percent-encode。"""
-    uri_path = quote(path.as_posix(), safe="/:")
-    if uri_path.startswith("//"):
-        # SQLite 把 file://server 当 authority；Windows UNC 需要空 authority。
-        uri_path = "//" + uri_path
-    return f"file:{uri_path}?mode=ro"
+    """构造只读 SQLite URI；保留给既有调用与测试。"""
+    return sqlite_uri(path, "mode=ro")
 
 
 @dataclass(frozen=True)
@@ -197,7 +194,7 @@ def gateway_app_types(db_path: Any) -> dict[str, int]:
     path = Path(db_path)
     if not path.is_file():
         return {}
-    connection = sqlite3.connect(_read_only_uri(path), uri=True)
+    connection = connect_readonly(path)
     try:
         cursor = connection.execute(
             "SELECT app_type, COUNT(*) FROM proxy_request_logs "
@@ -239,7 +236,7 @@ def glance_gateway_sessions(
         return []
 
     since = stamp - float(lookback)
-    connection = sqlite3.connect(_read_only_uri(path), uri=True)
+    connection = connect_readonly(path)
     try:
         connection.row_factory = sqlite3.Row
         cursor = connection.execute(

@@ -40,6 +40,10 @@ from .progress import (
     notify_enabled,
 )
 
+# 审批等待只由审批卡 / Hub / HUD 呈现；状态仍进入 tracker，但不生成
+# Notice。必须在事件源与升级两处拦截，否则任一路都会泄漏到聊天或语音。
+CARD_ONLY_WAITING_KINDS = frozenset({"approval", "plan_review"})
+
 # ── 阈值 ────────────────────────────────────────────────────────────────
 # 全部可调。默认值的依据写在注释里，不许拍脑袋。
 
@@ -48,7 +52,7 @@ class TrackerConfig:
     """状态机的全部可调参数。冻结，便于测试注入。"""
 
     # 🟡 开始等你之后多久升级一次（「还在等你，已经 X 分钟」）。
-    # 注意：**首次「在等你」立即播，不等这个阈值**——Agent 完全停摆、
+    # 注意：非审批等待的首次「在等你」立即播，不等这个阈值——Agent 完全停摆、
     # 用户完全缺席，晚 3 分钟说没有任何好处。这个阈值只管升级那一次。
     wait_escalate_seconds: float = 180.0
     # 有 action 一直没配对 outcome 多久算「未回包」。
@@ -733,19 +737,20 @@ class ProgressTracker:
                 and not state.waiting_escalated
                 and now - state.waiting_episode >= cfg.wait_escalate_seconds):
             state.waiting_escalated = True
-            notice = self._emit(
-                state, now,
-                role=Role.WAITING, light=Light.WAITING,
-                fingerprint=(f"wait_esc|{state.agent}|{state.session}"
-                             f"|{state.waiting_episode:g}"),
-                headline=f"{self._who(state)} 还在等你",
-                detail=f"已经 {_elapsed(now - state.waiting_episode)}，它完全停着",
-                spoken=self._says(
-                    state,
-                    f"还在等你，已经 {_elapsed(now - state.waiting_episode)}。"),
-            )
-            if notice is not None:
-                notices.append(notice)
+            if state.waiting_kind not in CARD_ONLY_WAITING_KINDS:
+                notice = self._emit(
+                    state, now,
+                    role=Role.WAITING, light=Light.WAITING,
+                    fingerprint=(f"wait_esc|{state.agent}|{state.session}"
+                                 f"|{state.waiting_episode:g}"),
+                    headline=f"{self._who(state)} 还在等你",
+                    detail=f"已经 {_elapsed(now - state.waiting_episode)}，它完全停着",
+                    spoken=self._says(
+                        state,
+                        f"还在等你，已经 {_elapsed(now - state.waiting_episode)}。"),
+                )
+                if notice is not None:
+                    notices.append(notice)
 
         # 待确认的失败：过了确认窗口还没恢复的，这才开口。
         notices.extend(self._confirm_failures(state, now))
@@ -1112,11 +1117,9 @@ class ProgressTracker:
         state.waiting_action_id = signal.waiting_action_id
         state.completion_due_at = None
         state.light = Light.WAITING
-        if kind == "plan_review":
-            headline = f"{self._who(state)} 计划已写好"
-            detail = "请在审批卡或 Hub 中审核计划，确认后再继续"
-            spoken = self._says(state, "计划写好了，请在审批卡或 Hub 中审核吧。")
-        elif kind == "question":
+        if kind in CARD_ONLY_WAITING_KINDS:
+            return []
+        if kind == "question":
             headline = f"{self._who(state)} 有问题等你回答"
             detail = "请回到 Claude Code 回答它的问题"
             spoken = self._says(state, "有问题等你回答，回到 Claude Code 吧。")

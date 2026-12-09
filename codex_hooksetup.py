@@ -206,7 +206,7 @@ def codex_relay_script(config_path: Any) -> Path | None:
     if not path.is_file():
         return None
     try:
-        config = _strict_json_loads(path.read_text(encoding="utf-8"))
+        config = _strict_json_loads(path.read_text(encoding="utf-8-sig"))
     except ValueError as exc:
         raise ValueError(f"不是合法 JSON：{exc}") from exc
     found = _iter_our_commands(config)
@@ -221,7 +221,7 @@ def read_config(config_path: Any) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        config = _strict_json_loads(path.read_text(encoding="utf-8"))
+        config = _strict_json_loads(path.read_text(encoding="utf-8-sig"))
     except (ValueError, OSError):
         return {}
     return config if isinstance(config, dict) else {}
@@ -344,7 +344,7 @@ def write_config(config_path: Any, config: dict[str, Any],
     if path.is_file():
         try:
             original_bytes = path.read_bytes()
-            loaded = _strict_json_loads(original_bytes.decode("utf-8"))
+            loaded = _strict_json_loads(original_bytes.decode("utf-8-sig"))
         except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
             backup = (_backup(path, Path(backup_dir), original_bytes)
                       if original_bytes is not None and backup_dir is not None
@@ -379,8 +379,7 @@ def write_config(config_path: Any, config: dict[str, Any],
 
 
 def _backup(path: Path, backup_dir: Path, content: bytes) -> str | None:
-    """备份实际读到的旧配置字节。备份失败**不阻止写入**——那是用户的全局文件，
-    为了留个副本把它整个写失败更糟。"""
+    """备份实际读到的旧配置字节。调用方在备份失败时拒绝写入。"""
     try:
         backup_dir.mkdir(parents=True, exist_ok=True)
         target = backup_dir / f"{path.name}.{time.time_ns()}.bak"

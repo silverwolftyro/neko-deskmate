@@ -33,7 +33,7 @@
   "entry.settings_set_explain_context.name": "Save task context setting",
   "entry.settings_set_explain_context.saved_off": "Saved. The plugin will not read Claude Code or Codex transcript files.",
   "entry.settings_set_explain_context.saved_on": "Saved. This takes effect the next time you click Explain. When on, your latest message and the agent's preceding explanation are used; nothing is saved.",
-  "entry.settings_set_roots.description": "Writes \"sessions in these directories were started by me\" into the config. Once declared, high-risk notices say \"a claude-code you started\" instead of \"initiator unknown\". An empty list withdraws the declaration.",
+  "entry.settings_set_roots.description": "Writes \"sessions in these directories were started by me\" into the config. Once declared, high-risk notices say \"an Agent session you started\" instead of \"initiator unknown\". An empty list withdraws the declaration.",
   "entry.settings_set_roots.name": "Save Directory Declaration",
   "entry.settings_set_speak.description": "Switch broadcasts between plain text and the character restating them in her own words.",
   "entry.settings_set_speak.name": "Save broadcast style",

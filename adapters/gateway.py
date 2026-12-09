@@ -18,9 +18,9 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 from ..events import UnifiedEvent, parse_gateway_row
+from ._sqlite import connect_readonly
 
 _TABLE = "proxy_request_logs"
 
@@ -36,11 +36,8 @@ GATEWAY_COLUMNS = (
 
 
 def _connect(path: Path) -> sqlite3.Connection:
-    """只读打开；没有 WAL 时用 immutable，避免在用户目录新建侧文件。"""
-    wal = path.with_name(path.name + "-wal")
-    mode = "mode=ro" if wal.is_file() else "immutable=1"
-    uri = "file:" + quote(path.as_posix(), safe="/:") + "?" + mode
-    return sqlite3.connect(uri, uri=True)
+    """只读打开；没有非空 WAL 时用 immutable，并禁止连接内写入。"""
+    return connect_readonly(path)
 
 
 def read_new_gateway_events(db_path: Any, watermark: int = 0,

@@ -48,6 +48,7 @@ from plugin.plugins.agent_deskmate.events import (
     EVENT_TOOL_RESULT,
     EVENT_TOOL_USE,
     EVENT_TURN_END,
+    EVENT_WAITING,
     UnifiedEvent,
 )
 from plugin.plugins.agent_deskmate.gated import GatedFailureLog
@@ -683,6 +684,22 @@ def test_the_blocked_set_reaches_the_tracker_as_bucket_keys() -> None:
     assert "没有回包" in host.pushed[0]["parts"][0]["text"]
     # 指名落到没被屏蔽的那个会话上
     assert host.pushed[0]["parts"][0]["text"].startswith(AGENT)
+
+
+def test_pending_plan_review_never_reaches_chat_or_voice() -> None:
+    """转录里的 ExitPlanMode 不得借通用 WAITING 通道绕进聊天 / 语音。"""
+    at = _now() - 400
+    host = _Host([_step(at, event=EVENT_WAITING, is_error=None,
+                        session="s1", kind="ExitPlanMode")],
+                 progress={"wait_escalate_seconds": 0}, model={"api_key": "k"})
+    host._approval = _FakeApproval([_pending("s1")])  # noqa: SLF001
+    assert host.poll(times=2) == []
+    assert host.pushed == []
+    state = host._tracker.state_of(AGENT, "s1")  # noqa: SLF001
+    assert state is not None
+    assert state.light.value == "waiting"
+    assert state.waiting_kind == "plan_review"
+    assert host._approval_blocked_sessions() == {(AGENT, "s1")}  # noqa: SLF001
 
 
 def test_the_action_survives_the_block_and_reports_afterwards() -> None:

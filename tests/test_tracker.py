@@ -50,7 +50,9 @@ def _ok(at: float = T0, *, action_id: str | None = "tu_1", kind: str = "Bash",
 
 
 def _wait(at: float = T0, **kw) -> Signal:
-    return _sig(Role.WAITING, at=at, reason="等「允许」", **kw)
+    # 通用等待测试走原生问答；审批 / 计划审核只走卡片，不能复用这条播报。
+    return _sig(Role.WAITING, at=at, waiting_kind="question",
+                reason="等你回答", **kw)
 
 
 def _boundary(at: float = T0, **kw) -> Signal:
@@ -331,8 +333,26 @@ def test_waiting_speaks_immediately_and_names_the_workspace() -> None:
     assert len(notices) == 1
     notice = notices[0]
     assert notice.light.value == "waiting"
-    assert notice.headline == "proj 在等你"
-    assert "允许" in notice.detail
+    assert notice.headline == "proj 有问题等你回答"
+    assert "回答" in notice.detail
+    assert tracker.counts()["waiting"] == 1
+
+
+@pytest.mark.parametrize("kind", ["approval", "plan_review"])
+def test_approval_waiting_keeps_state_but_never_emits_chat_or_voice(
+        kind: str) -> None:
+    """审批等待只走卡片 / HUD；立即提示、升级与持续 tick 都不得生成 Notice。"""
+    tracker = ProgressTracker()
+    assert tracker.feed(_sig(Role.WAITING, at=T0, waiting_kind=kind,
+                             waiting_action_id="plan_1")) == []
+    state = tracker.state_of("some-agent", "s1")
+    assert state is not None
+    assert state.light.value == "waiting"
+    assert state.waiting_kind == kind
+    assert state.waiting_action_id == "plan_1"
+    assert tracker.tick(T0 + 179) == []
+    assert tracker.tick(T0 + 180) == []
+    assert tracker.tick(T0 + 3600) == []
     assert tracker.counts()["waiting"] == 1
 
 

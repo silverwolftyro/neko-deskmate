@@ -146,10 +146,8 @@ def test_plan_review_waiting_clears_when_the_tool_returns() -> None:
     waiting = Signal(role=Role.WAITING, agent="claude-code", session="s1",
                      workspace=WD, at=T0, kind="ExitPlanMode",
                      waiting_kind="plan_review", waiting_action_id="plan_1")
-    notices = tracker.feed(waiting)
-    assert len(notices) == 1
-    assert "计划已写好" in notices[0].headline
-    assert "审批卡或 Hub" in notices[0].detail
+    assert tracker.feed(waiting) == []  # 计划审核只走卡片 / HUD，不播报
+    assert tracker.counts()["waiting"] == 1
     tracker.feed(_outcome(T0 + 1, action_id="plan_1", ok=True, kind=""))
     assert tracker.counts()["waiting"] == 0
     assert tracker.counts()["running"] == 1

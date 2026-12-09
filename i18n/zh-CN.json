@@ -33,7 +33,7 @@
   "entry.settings_set_explain_context.name": "保存任务上下文设置",
   "entry.settings_set_explain_context.saved_off": "已保存。插件完全不读 Claude Code / Codex 转录文件。",
   "entry.settings_set_explain_context.saved_on": "已保存。下一次点「这是什么」生效；开启时会参考最近消息与 Agent 调用前说明，不保存。",
-  "entry.settings_set_roots.description": "把「这些目录里的会话是我自己开的」写进配置。声明后，高危通知的主语会显示「你自己开的 claude-code」，而不是「发起者未知」。空列表等于撤销声明。",
+  "entry.settings_set_roots.description": "把「这些目录里的会话是我自己开的」写进配置。声明后，高危通知的主语会显示「你自己开的 Agent 会话」，而不是「发起者未知」。空列表等于撤销声明。",
   "entry.settings_set_roots.name": "保存目录声明",
   "entry.settings_set_speak.description": "切换播报是只出文字，还是让猫娘用她自己的话复述一遍。",
   "entry.settings_set_speak.name": "保存播报方式",

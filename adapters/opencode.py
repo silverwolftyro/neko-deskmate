@@ -85,7 +85,6 @@ import json
 import sqlite3
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 from ..events import (
     EVENT_ERROR,
@@ -95,6 +94,7 @@ from ..events import (
     UnifiedEvent,
     to_iso_utc,
 )
+from ._sqlite import connect_readonly, sqlite_uri
 
 #: 规范 agent id。没有网关账本要对齐，但**必须与接线处
 #: ``_source_state`` / 播报主语用的是同一个字符串**，否则
@@ -391,9 +391,8 @@ def _tool_part_events(session: str, ts: str,
 # ── I/O：只读打开 ────────────────────────────────────────────────────────
 
 def _uri(path: Path, params: str) -> str:
-    """SQLite file URI。路径要 percent-encode：``C:/Users/Some User/``
-    里的空格会截断 URI（``?`` / ``#`` 更是直接坏）。"""
-    return "file:" + quote(path.as_posix()) + "?" + params
+    """SQLite file URI；保留给既有调用与测试。"""
+    return sqlite_uri(path, params)
 
 
 def _connect(path: Path) -> sqlite3.Connection:
@@ -421,10 +420,7 @@ def _connect(path: Path) -> sqlite3.Connection:
     但会把 live WAL 整个跳过。取舍写在
     ``tests/test_opencode_adapter.py::test_a_live_wal_is_read_in_readonly_mode``。
     """
-    wal = Path(str(path) + "-wal")
-    if wal.is_file() and wal.stat().st_size > 0:
-        return sqlite3.connect(_uri(path, "mode=ro"), uri=True)
-    return sqlite3.connect(_uri(path, "immutable=1"), uri=True)
+    return connect_readonly(path)
 
 
 def current_message_watermark(db_path: Any) -> int:

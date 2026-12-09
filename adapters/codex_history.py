@@ -99,7 +99,6 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 from ..events import (
     AGENT_CODEX,
@@ -108,6 +107,7 @@ from ..events import (
     EVENT_TURN_END,
     UnifiedEvent,
 )
+from ._sqlite import connect_readonly, sqlite_uri
 
 #: 投影文件名。上游 `state/src/sqlite.rs:55` 写的固定名；
 #: 数字后缀是给多账户/多 profile 分的，所以用 glob 兜。
@@ -169,11 +169,7 @@ def history_db_path(codex_home: Any) -> Path | None:
 
 
 def _sqlite_uri(path: Path, query: str) -> str:
-    uri_path = quote(path.as_posix(), safe='/:')
-    if uri_path.startswith("//"):
-        # SQLite 把 file://server 当成 authority；Windows UNC 需要空 authority。
-        uri_path = "//" + uri_path
-    return f"file:{uri_path}?{query}"
+    return sqlite_uri(path, query)
 
 
 def _connect(path: Path) -> sqlite3.Connection:
@@ -195,9 +191,7 @@ def _connect(path: Path) -> sqlite3.Connection:
     if wal.is_file() and not shm.is_file():
         raise HistoryTemporarilyUnavailable(
             "WAL 存在但 SHM 缺失，跳过临时整库复制，等待 Codex 重建或改走 rollout")
-    if wal.is_file():
-        return sqlite3.connect(_sqlite_uri(path, "mode=ro"), uri=True)
-    return sqlite3.connect(_sqlite_uri(path, "immutable=1"), uri=True)
+    return connect_readonly(path)
 
 
 def _text(value: Any) -> str:
