@@ -37,6 +37,8 @@ from types import SimpleNamespace
 from typing import Any, Callable
 from urllib.parse import urlsplit, urlunsplit
 
+from pydantic import BaseModel, Field
+
 from plugin.sdk.plugin import (
     CardSubmissionError,
     Err,
@@ -51,7 +53,6 @@ from plugin.sdk.plugin import (
     tr,
     ui,
 )
-from pydantic import BaseModel, Field
 
 from . import hookhealth
 from .adapters import (
@@ -68,7 +69,11 @@ from .adapters.claude_code import (
 )
 from .adapters.codex import DEFAULT_SESSIONS_DIR
 from .adapters.discovery import discover_agents, observed_data_path
-from .adapters.gateway import GatewayReadError, current_watermark, read_new_gateway_events
+from .adapters.gateway import (
+    GatewayReadError,
+    current_watermark,
+    read_new_gateway_events,
+)
 from .adapters.opencode import OpenCodeReadError
 from .adapters.sessions import (
     gateway_app_types,
@@ -76,7 +81,14 @@ from .adapters.sessions import (
     glance_transcript_sessions,
 )
 from .agent_intent import read_agent_intent
-from .agentquery import TOOL_DESCRIPTION, TOOL_NAME, TOOL_PARAMETERS, TOOL_TIMEOUT, empty_answer, summarize
+from .agentquery import (
+    TOOL_DESCRIPTION,
+    TOOL_NAME,
+    TOOL_PARAMETERS,
+    TOOL_TIMEOUT,
+    empty_answer,
+    summarize,
+)
 from .approval import (
     ADVICE_STATE_FALLBACK,
     ADVICE_STATE_READY,
@@ -169,7 +181,12 @@ from .gated import (
     MODE_DEGRADED,
     GatedFailureLog,
 )
-from .hookhealth import SERVICE_DOWN, classify_hook, classify_session_end_hook, refine_with_relay
+from .hookhealth import (
+    SERVICE_DOWN,
+    classify_hook,
+    classify_session_end_hook,
+    refine_with_relay,
+)
 from .hooksetup import (
     SESSION_END_EVENT_NAME,
     STOP_EVENT_NAME,
@@ -200,7 +217,13 @@ from .model_advice import (
     ModelAdvisor,
 )
 from .panel_state import build_panel_state
-from .progress import ROLE_BOUNDARY, ROLE_OUTCOME, ROLE_WAITING, Light, signal_from_event
+from .progress import (
+    ROLE_BOUNDARY,
+    ROLE_OUTCOME,
+    ROLE_WAITING,
+    Light,
+    signal_from_event,
+)
 from .rules import (
     Coalescer,
     RuleHit,
