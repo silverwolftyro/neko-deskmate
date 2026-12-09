@@ -25,6 +25,13 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Container, Iterable
 
+from .background import (
+    BACKGROUND_ACTIVE,
+    BACKGROUND_CLEAR,
+    BACKGROUND_SCHEDULED,
+    BACKGROUND_UNKNOWN,
+    BACKGROUND_UNOBSERVED,
+)
 from .progress import (
     Light,
     Role,
@@ -278,6 +285,11 @@ class SessionState:
     round_started_at: float | None = None
     waiting_kind: str = ""
     waiting_action_id: str | None = None
+    # Claude Stop hook 最近一次后台任务快照。unobserved 表示还没收到 Stop，
+    # 不能与 clear 混为一谈；active / scheduled / unknown 都禁止完成确认。
+    background_status: str = BACKGROUND_UNOBSERVED
+    background_tasks: int = 0
+    background_crons: int = 0
 
     def key(self) -> tuple[str, str]:
         return (self.agent, self.session)
@@ -360,7 +372,11 @@ class ProgressTracker:
         for state in self._sessions.values():
             if (state.last_round is None or state.completion_due_at is None
                     or state.light is not Light.WAITING
-                    or state.waiting_kind != "input"):
+                    or state.waiting_kind != "input"
+                    or state.background_status in {
+                        BACKGROUND_ACTIVE, BACKGROUND_SCHEDULED,
+                        BACKGROUND_UNKNOWN,
+                    }):
                 continue
             rounds, actions, ranked, ended_at = state.last_round
             items.append({
@@ -425,6 +441,10 @@ class ProgressTracker:
         state = self._sessions.get(key)
         if state is not None:
             if state.light is Light.STOPPED or state.last_event_at > ended_at:
+                return False
+            if state.background_status in {
+                BACKGROUND_ACTIVE, BACKGROUND_SCHEDULED, BACKGROUND_UNKNOWN,
+            }:
                 return False
             if state.last_round is not None and state.completion_due_at is not None:
                 return False
@@ -528,9 +548,62 @@ class ProgressTracker:
                  if key not in blocked
                  and state.last_event_at > 0
                  and now - state.last_event_at > cfg.session_idle_seconds
+                 and state.background_status not in {
+                     BACKGROUND_ACTIVE, BACKGROUND_SCHEDULED,
+                 }
                  and not state.pending_failures]
         for key in stale:
             del self._sessions[key]
+
+    def observe_stop(self, agent: str, session: str, at: float,
+                     status: str, tasks: int = 0, crons: int = 0) -> bool:
+        """应用 Claude Stop 的后台任务快照，不产生完成播报。
+
+        active / scheduled / unknown 都只是暂停完成判定；只有后续 Stop 明确
+        返回 clear，或会话真的关闭，才允许按既有规则收尾。
+        """
+        state = self._sessions.get((agent, session))
+        if state is None:
+            state = SessionState(agent=agent, session=session)
+            self._sessions[(agent, session)] = state
+        elif state.light is Light.STOPPED:
+            return False
+        state.last_event_at = max(state.last_event_at, at)
+        state.background_status = status
+        state.background_tasks = max(0, int(tasks))
+        state.background_crons = max(0, int(crons))
+        if status == BACKGROUND_CLEAR:
+            # 不覆盖计划 / 问题 / 审批等待；这些状态本来就禁止完成确认。
+            if (state.light in (Light.ERROR, Light.STOPPED)
+                    or state.waiting_kind in {
+                        "plan_review", "question", "approval",
+                    }):
+                return True
+            state.light = Light.WAITING
+            state.waiting_kind = "input"
+            state.waiting_action_id = None
+            state.waiting_episode = None
+            state.waiting_escalated = False
+            state.completion_due_at = (
+                at + self._config.completion_quiet_seconds
+                if state.last_round is not None else None)
+            return True
+        if status not in {BACKGROUND_ACTIVE, BACKGROUND_SCHEDULED,
+                          BACKGROUND_UNKNOWN}:
+            return False
+        if state.waiting_kind in {"plan_review", "question", "approval"}:
+            return True
+        state.completion_due_at = None
+        state.waiting_episode = None
+        state.waiting_escalated = False
+        state.waiting_action_id = None
+        if status == BACKGROUND_ACTIVE:
+            state.light = Light.RUNNING
+            state.waiting_kind = ""
+        else:
+            state.light = Light.WAITING
+            state.waiting_kind = "background"
+        return True
 
     def stop(self, agent: str, session: str, at: float,
              reason: object = "") -> bool:
@@ -561,6 +634,9 @@ class ProgressTracker:
         state.waiting_episode = None
         state.waiting_kind = ""
         state.waiting_action_id = None
+        state.background_status = BACKGROUND_CLEAR
+        state.background_tasks = 0
+        state.background_crons = 0
         return True
 
     def release_gate(self, keys: Container[tuple[str, str]]) -> dict[tuple[str, str], int]:
@@ -680,6 +756,10 @@ class ProgressTracker:
                                now: float) -> list[Notice]:
         """显式 end_turn 等短静默确认；旧 boundary 仍沿用长静默门槛。"""
         if state.last_round is None:
+            return []
+        if state.background_status in {
+            BACKGROUND_ACTIVE, BACKGROUND_SCHEDULED, BACKGROUND_UNKNOWN,
+        }:
             return []
         if state.light in (Light.IDLE, Light.ERROR, Light.STOPPED):
             return []
@@ -919,6 +999,20 @@ class ProgressTracker:
                         has_round: bool) -> None:
         """显式回合结束：立即显示等你输入，完成播报再等短静默确认。"""
         if state.light in (Light.ERROR, Light.STOPPED) or state.pending_failures:
+            return
+        if state.background_status in {
+            BACKGROUND_ACTIVE, BACKGROUND_SCHEDULED, BACKGROUND_UNKNOWN,
+        }:
+            state.completion_due_at = None
+            state.waiting_action_id = None
+            state.waiting_episode = None
+            state.waiting_escalated = False
+            if state.background_status == BACKGROUND_ACTIVE:
+                state.light = Light.RUNNING
+                state.waiting_kind = ""
+            else:
+                state.light = Light.WAITING
+                state.waiting_kind = "background"
             return
         state.light = Light.WAITING
         state.waiting_kind = "input"

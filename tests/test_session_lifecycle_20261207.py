@@ -13,6 +13,8 @@ from plugin.plugins.agent_deskmate.hooksetup import (
     RELAY_MARKER,
     SESSION_END_EVENT_NAME,
     SESSION_END_MARKER,
+    STOP_EVENT_NAME,
+    STOP_MARKER,
     install_hook,
     read_settings,
     uninstall_hook,
@@ -26,6 +28,7 @@ from plugin.plugins.agent_deskmate.tracker import (
 )
 from plugin.plugins.agent_deskmate.waiting_view import (
     WaitingState,
+    build_waiting_actions,
     build_waiting_html,
     session_cards,
 )
@@ -269,7 +272,9 @@ def test_plan_waiting_card_renders_resume_without_approval_buttons() -> None:
     html = build_waiting_html(WaitingState(cards=cards, notices=()))
     assert "计划待审阅" in html
     assert "claude --resume s1" in html
-    assert "data-neko-action" not in html
+    actions = build_waiting_actions(WaitingState(cards=cards, notices=()))
+    assert actions and all(spec["entry"] == "hub_dismiss_card"
+                           for spec in actions.values())
 
 
 def test_session_end_hook_install_and_uninstall_are_paired(tmp_path: Path) -> None:
@@ -283,9 +288,10 @@ def test_session_end_hook_install_and_uninstall_are_paired(tmp_path: Path) -> No
     assert error == ""
     assert RELAY_MARKER in data["hooks"][EVENT_NAME][0]["hooks"][0]["command"]
     assert SESSION_END_MARKER in data["hooks"][SESSION_END_EVENT_NAME][0]["hooks"][0]["command"]
+    assert STOP_MARKER in data["hooks"][STOP_EVENT_NAME][0]["hooks"][0]["command"]
     removed = uninstall_hook(settings=settings, backup_dir=tmp_path / "backups")
     assert removed["ok"] is True
-    assert removed["removed"] == 2
+    assert removed["removed"] == 3
     data, error = read_settings(settings)
     assert error == ""
     assert "hooks" not in data

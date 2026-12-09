@@ -183,6 +183,7 @@ class _Host:
     def _restore_pending_completions(self, config):
         return None
     _drain_session_ends = AgentDeskmatePlugin._drain_session_ends
+    _drain_stop_events = AgentDeskmatePlugin._drain_stop_events
     _sync_tracker_config = AgentDeskmatePlugin._sync_tracker_config
     _sync_merge_window = AgentDeskmatePlugin._sync_merge_window
     _feed_tracker = AgentDeskmatePlugin._feed_tracker
@@ -226,6 +227,7 @@ class _Host:
         self._event_ledger = OrderedDict()
         self._event_outbox = {}
         self._session_end_queue = queue.SimpleQueue()
+        self._stop_queue = queue.SimpleQueue()
         # 0.6.26 任务卡的"最近发生"流水。真插件 __init__ 建它，
         # 这里手搭一份——少一个属性就是 27 个测试一起红。
         self._recent_notices: deque = deque(maxlen=5)

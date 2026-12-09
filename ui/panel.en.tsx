@@ -37,6 +37,8 @@ type HookState = {
   title?: string
   detail?: string
   action?: string | null
+  session_end?: HookState
+  stop?: HookState
 }
 
 type AttentionItem = {
@@ -395,7 +397,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       title: "连接 Claude Code",
       message:
         "会写入 Claude Code 的 ~/.claude/settings.json（写之前先备份），" +
-        "连接审批请求与会话关闭状态。重启 Claude Code 后生效；" +
+        "连接审批请求、会话关闭状态与后台任务状态。重启 Claude Code 后生效；" +
         "插件没启动时会交还给 Claude Code 原生权限弹窗，不会卡住你。",
       confirmLabel: "连接",
     })
@@ -768,6 +770,41 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   )
 
   const hookTone: Tone = hook.state === "ok" ? "success" : toneOf(hook.tone)
+  const hookStatusLabel = (item?: HookState) => {
+    if (!item || item.state === "service_down") {
+      return t("panel.hook.unknown", { defaultValue: "无法检查" })
+    }
+    if (item.state === "ok") {
+      return t("panel.hook.connected", { defaultValue: "已连接" })
+    }
+    if (item.state === "missing") {
+      return t("panel.hook.missing", { defaultValue: "未连接" })
+    }
+    return t("panel.hook.reconnect_required", { defaultValue: "需重连" })
+  }
+  const claudeHookRows = [
+    {
+      key: "approval",
+      label: t("panel.hook.connection.approval", { defaultValue: "审批请求" }),
+      event: "PermissionRequest",
+      health: hook,
+    },
+    {
+      key: "session_end",
+      label: t("panel.hook.connection.session_end", { defaultValue: "会话关闭" }),
+      event: "SessionEnd",
+      health: hook.session_end,
+    },
+    {
+      key: "stop",
+      label: t("panel.hook.connection.stop", { defaultValue: "后台任务状态" }),
+      event: "Stop",
+      health: hook.stop,
+    },
+  ]
+  const claudeHooksNeedAttention = claudeHookRows.some(
+    (row) => !row.health || row.health.state !== "ok",
+  )
   // Codex 的体检是异步问来的，没问到就不渲染这张卡——
   // 摆一个"需要装配"在那儿，等于拿猜测当事实（红线 3 的同一条理由）。
   const codexState = codexStatus ? codexStatus.state || "" : ""
@@ -830,9 +867,9 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
 
   const actionRow = (
     <Inline gap="sm">
-      {hasAction("hook_install") && hook.state !== "ok" ? (
+      {hasAction("hook_install") && claudeHooksNeedAttention ? (
         <Button tone="primary" onClick={onInstallHook} disabled={!running}>
-          连接 Claude Code
+          连接 / 修复 Claude Code
         </Button>
       ) : null}
       {/* Codex 那条并排：两个 agent 各写一个文件、各有一道授信门，
@@ -1210,9 +1247,40 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     </Stack>
   )
 
+  const claudeHooksCard = (
+    <Card title={t("panel.settings.claude_hooks", { defaultValue: "Claude Code Hook 连接" })}>
+      <Stack gap="sm">
+        {claudeHookRows.map((row) => (
+          <Inline key={row.key} gap="sm">
+            <Text>{row.label}</Text>
+            <StatusBadge
+              tone={row.health?.state === "ok" ? "success" : toneOf(row.health?.tone)}
+              label={hookStatusLabel(row.health)}
+            />
+            <Text>{row.event}</Text>
+          </Inline>
+        ))}
+        <Text>
+          {t("panel.settings.claude_hooks_help", {
+            defaultValue:
+              "三条 Hook 分别负责审批请求、会话关闭与后台任务状态。已连接时也可以重连；重连会先备份 settings.json，重启 Claude Code 后生效。",
+          })}
+        </Text>
+        {hasAction("hook_install") ? (
+          <Button onClick={onInstallHook} disabled={!running}>
+            {claudeHooksNeedAttention
+              ? t("panel.hook.connect_or_repair", { defaultValue: "连接 / 修复 Claude Code" })
+              : t("panel.hook.reconnect", { defaultValue: "重新连接 Claude Code" })}
+          </Button>
+        ) : null}
+      </Stack>
+    </Card>
+  )
+
   // ── 设置页 ─────────────────────────────────────────────────────────────
   const settingsTab = (
     <Stack gap="md">
+      {claudeHooksCard}
       <Card title={t("panel.settings.notifications", { defaultValue: "通知与播报" })}>
         <Stack gap="sm">
           <Inline gap="sm">

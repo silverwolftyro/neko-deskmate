@@ -37,9 +37,11 @@ from typing import Any
 # Claude Code 的 PermissionRequest 事件名。
 EVENT_NAME = "PermissionRequest"
 SESSION_END_EVENT_NAME = "SessionEnd"
+STOP_EVENT_NAME = "Stop"
 # 我们那条 hook 的标记。卸载与重复装配都靠它识别"这是我的"。
 RELAY_MARKER = "neko-deskmate-approval-relay"
 SESSION_END_MARKER = "neko-deskmate-session-end-relay"
+STOP_MARKER = "neko-deskmate-stop-relay"
 RELAY_SCRIPT_NAME = "hook_relay.py"
 RELAY_TOKEN_FILENAME = ".agent_deskmate-relay-token"
 # 老形状（5a 之前）的 http hook：直接挂回环地址 + onFailure:"block"。
@@ -83,6 +85,7 @@ HOOK_TYPE = "command"
 # 症状是"卡片还没点，Claude Code 那边已经报超时了"——那种故障极难归因。
 HOOK_TIMEOUT_SECONDS = 600
 SESSION_END_TIMEOUT_SECONDS = 10
+STOP_TIMEOUT_SECONDS = 5
 
 
 def settings_path() -> Path:
@@ -313,7 +316,8 @@ def parse_relay_command(command: Any) -> dict[str, Any]:
 def is_ours(command: Any) -> bool:
     """这条 command hook 是不是我们装的。按标记认，不按端口认——端口会变。"""
     return isinstance(command, str) and (RELAY_MARKER in command
-                                         or SESSION_END_MARKER in command)
+                                         or SESSION_END_MARKER in command
+                                         or STOP_MARKER in command)
 
 
 def is_our_hook(hook: Any) -> bool:
@@ -552,7 +556,7 @@ def _strip_ours(path: Path, backup_dir: Any) -> tuple[int, Path | None, str]:
     if not isinstance(hooks, dict):
         return 0, None, ""
     total = 0
-    for event in (EVENT_NAME, SESSION_END_EVENT_NAME):
+    for event in (EVENT_NAME, SESSION_END_EVENT_NAME, STOP_EVENT_NAME):
         kept, removed = _strip_our_hooks(_entries_of(data, event))
         total += removed
         if kept:
@@ -634,6 +638,15 @@ def install_hook(plugin_dir: Any, port: int, *, settings: Any = None,
         "timeout": SESSION_END_TIMEOUT_SECONDS,
     }]})
     hooks[SESSION_END_EVENT_NAME] = end_entries
+    stop_entries, stop_replaced = _strip_our_hooks(
+        _entries_of(data, STOP_EVENT_NAME))
+    stop_command = relay_command_for(
+        interpreter, str(target), int(port), marker=STOP_MARKER)
+    stop_entries.append({"matcher": "", "hooks": [{
+        "type": HOOK_TYPE, "command": stop_command,
+        "timeout": STOP_TIMEOUT_SECONDS,
+    }]})
+    hooks[STOP_EVENT_NAME] = stop_entries
 
     try:
         _write_atomic(path, data, expected_bytes=original_bytes)
@@ -660,11 +673,13 @@ def install_hook(plugin_dir: Any, port: int, *, settings: Any = None,
     return {
         "ok": True, "action": "install", "settings_file": str(path),
         "backup": str(backup) if backup else None,
-        "command": command, "session_end_command": end_command, "port": int(port),
+        "command": command, "session_end_command": end_command,
+        "stop_command": stop_command, "port": int(port),
         "relay_file": str(target),
         "entries_for_event": len(entries),
         "replaced_here": replaced,
         "session_end_replaced": end_replaced,
+        "stop_replaced": stop_replaced,
         "cleaned_elsewhere": cleaned,
         "note": ("已写入。重启 Claude Code 后生效；插件没启动时中继会输出空对象，"
                  "Claude Code 回退原生权限弹窗，不会卡住你。"),
@@ -682,7 +697,8 @@ def _is_our_entry(entry: dict[str, Any]) -> bool:
         if is_our_hook(hook):
             return True
     packed = json.dumps(entry, ensure_ascii=False)
-    return RELAY_MARKER in packed or SESSION_END_MARKER in packed
+    return (RELAY_MARKER in packed or SESSION_END_MARKER in packed
+            or STOP_MARKER in packed)
 
 
 def uninstall_hook(*, settings: Any = None,
@@ -698,7 +714,7 @@ def uninstall_hook(*, settings: Any = None,
         return {"ok": True, "action": "uninstall", "settings_file": str(path),
                 "removed": 0, "note": "本来就没装，什么都不用做"}
     removed = 0
-    for event in (EVENT_NAME, SESSION_END_EVENT_NAME):
+    for event in (EVENT_NAME, SESSION_END_EVENT_NAME, STOP_EVENT_NAME):
         kept, count = _strip_our_hooks(_entries_of(data, event))
         removed += count
         if kept:

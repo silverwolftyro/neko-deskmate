@@ -22,13 +22,13 @@
 
 1. Claude Code 在同桌猫面板点击「连接 Claude Code」；Codex 点击「装配并授信」。
 2. 连接时会自检中继脚本；自检失败时不会写入配置。
-3. Claude Code 只修改用户级 `~/.claude/settings.json`（审批与 SessionEnd 关闭提醒）；Codex 写 `~/.codex/hooks.json` 与对应授信记录。两者写入前都会备份，并只替换同桌猫自己的 hook。
+3. Claude Code 只修改用户级 `~/.claude/settings.json`（审批、SessionEnd 关闭提醒与 Stop 后台任务状态）；Codex 写 `~/.codex/hooks.json` 与对应授信记录。两者写入前都会备份，并只替换同桌猫自己的 hook。
 
 > **升级后必须重新装配 hook。** Claude Code 与 Codex 的 hook 命令都参与各自配置识别；Codex 还会把命令内容计入授信哈希，因此重新装配后要再次授信，并重启对应 Agent。只升级插件而保留旧 hook，不能保证新兜底与安全边界生效。Claude Code 面板现在会把旧 runner 形状标为“hook 命令形态过期”，不再误报健康。
 
 ## 重启
 
-- 装配完成后重启 Claude Code，让新的 PermissionRequest hook 生效。
+- 装配完成后重启 Claude Code，让新的 PermissionRequest / SessionEnd / Stop hook 生效。
 - Codex 使用其独立 hook 配置；按面板提示完成授信后重启 Codex。
 
 ## 插件能看到哪些审批

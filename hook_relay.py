@@ -1,4 +1,4 @@
-"""同桌猫审批中继：Claude Code 的 ``PermissionRequest`` command hook。
+"""同桌猫审批与状态中继：Claude Code 的 PermissionRequest / SessionEnd / Stop command hook。
 
 **为什么是 command hook 而不是 http hook**（2026-11-21 真机实测后改）：
 
@@ -468,23 +468,72 @@ def _forward_session_end(port: str, body: bytes, token: str) -> None:
     _emit({})
 
 
+def _stop_observation_body(body: bytes) -> bytes | None:
+    """把 Stop payload 裁成状态判断所需的最小白名单。
+
+    原输入还带最终回复、任务描述、shell 命令与 cron prompt；这些对判断
+    “有没有后台工作”无用，不能因为走本地 loopback 就整份转发。
+    """
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    minimal = {
+        key: payload[key]
+        for key in ("session_id", "hook_event_name")
+        if key in payload
+    }
+    for key in ("background_tasks", "session_crons"):
+        if key not in payload:
+            continue
+        value = payload[key]
+        minimal[key] = [{} for _ in value] if isinstance(value, list) else None
+    return json.dumps(minimal, ensure_ascii=True).encode("utf-8")
+
+
+def _forward_stop(port: str, body: bytes, token: str) -> None:
+    """Stop 只上报后台任务快照；任何结果都输出空对象，绝不阻止 Claude 停下。"""
+    observed = _stop_observation_body(body)
+    if observed is None:
+        _emit({})
+        return
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/hook/stop",
+        data=observed,
+        headers={"Content-Type": "application/json",
+                 HEALTH_TOKEN_HEADER: token},
+        method="POST",
+    )
+    try:
+        with _OPENER.open(request, timeout=2.0) as response:
+            response.read(MAX_HEALTH_BYTES)
+    except Exception:  # noqa: BLE001  观测 hook 不能改变 Claude 的控制流
+        pass
+    _emit({})
+
+
 def main(argv: list[str]) -> int:
     if "--selfcheck" in argv:
         _emit({"ok": True, "script": __file__})
         return 0
 
     # ``--marker <值>`` 是装配方写进来的识别凭据（Windows 的 cmd 不把 ``#``
-    # 当注释，所以不能用注释）。它对本脚本没有任何意义，连值一起丢掉。
+    # 当注释，所以不能用注释）。Stop 在 JSON 损坏时仍靠 marker 路由，避免把
+    # 状态观测误送成审批请求；其余事件不依赖 marker。
     args: list[str] = []
-    skip_next = False
-    for item in argv:
-        if skip_next:
-            skip_next = False
-            continue
+    marker = ""
+    index = 0
+    while index < len(argv):
+        item = argv[index]
         if item == "--marker":
-            skip_next = True
+            if index + 1 < len(argv):
+                marker = argv[index + 1]
+            index += 2
             continue
         args.append(item)
+        index += 1
 
     positional = [item for item in args if not item.startswith("--")]
     if not positional:
@@ -507,6 +556,10 @@ def main(argv: list[str]) -> int:
         payload = {}
     if isinstance(payload, dict) and payload.get("hook_event_name") == "SessionEnd":
         _forward_session_end(port, body, token)
+    elif (marker == "neko-deskmate-stop-relay"
+          or (isinstance(payload, dict)
+              and payload.get("hook_event_name") == "Stop")):
+        _forward_stop(port, body, token)
     else:
         _forward(port, body, token)
     return 0

@@ -46,6 +46,39 @@ def test_new_settings_copy_exists_in_both_locales() -> None:
 # ── 任务卡 Hub 设置（stopped_retention）─────────────────────────────────────
 
 
+def test_claude_hook_status_card_shows_all_three_and_reconnect() -> None:
+    panel = (ROOT / "ui/panel.tsx").read_text(encoding="utf-8")
+    english = (ROOT / "ui/panel.en.tsx").read_text(encoding="utf-8")
+    assert "hook.session_end" in panel
+    assert "hook.stop" in panel
+    assert "PermissionRequest" in panel
+    assert "SessionEnd" in panel
+    assert '"Stop"' in panel
+    assert "panel.hook.reconnect" in panel
+    assert "onInstallHook" in panel
+    assert english.endswith(panel)
+
+
+def test_claude_hook_status_i18n_exists_in_both_locales() -> None:
+    keys = (
+        "panel.settings.claude_hooks",
+        "panel.settings.claude_hooks_help",
+        "panel.hook.connection.approval",
+        "panel.hook.connection.session_end",
+        "panel.hook.connection.stop",
+        "panel.hook.connected",
+        "panel.hook.missing",
+        "panel.hook.reconnect_required",
+        "panel.hook.unknown",
+        "panel.hook.reconnect",
+        "panel.hook.connect_or_repair",
+    )
+    for locale in ("zh-CN.json", "en.json"):
+        data = json.loads((ROOT / "i18n" / locale).read_text(encoding="utf-8"))
+        for key in keys:
+            assert data.get(key), f"{locale} missing {key}"
+
+
 def test_hub_card_settings_action_exists_in_panel() -> None:
     panel = (ROOT / "ui/panel.tsx").read_text(encoding="utf-8")
     assert "settings_set_hub_cards" in panel

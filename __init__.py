@@ -168,6 +168,7 @@ from .gated import (
 from .hookhealth import SERVICE_DOWN, classify_hook, classify_session_end_hook, refine_with_relay
 from .hooksetup import (
     SESSION_END_EVENT_NAME,
+    STOP_EVENT_NAME,
     atomic_write_json,
     ensure_relay_token,
     install_hook,
@@ -218,13 +219,22 @@ from .viewcard import (
     new_probe_id,
 )
 from .waiting_view import (
+    HUB_DISMISS_ENTRY,
+    HUB_RESTORE_ACTION,
+    HUB_RESTORE_CARD_ENTRY,
+    HUB_SNOOZE_SECONDS,
+    MAX_SESSIONS,
     TITLE,
     WAITING_CSS,
     WAITING_RETRY_SECONDS,
+    HubDismissal,
+    IgnoredCard,
     WaitingState,
     build_waiting_actions,
     build_waiting_html,
     build_waiting_summary,
+    hub_dismissal_hides,
+    ignored_card,
     normalize_stopped_retention,
     session_cards,
 )
@@ -1254,6 +1264,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # ``_waiting_view_id`` 是当前那个视图的 id；None 表示没有。
         self._waiting_signature: tuple | None = None
         self._waiting_view_id: str | None = None
+        # 纯展示层关闭 / 忽视；不写 tracker、不抑制通知，插件重载即清空。
+        self._hub_dismissals: dict[tuple[str, str], HubDismissal] = {}
         # 最近几条通知，喂 AgentHUD 任务卡的"最近发生"那一块。
         # **只存 Notice**（detail 本来就是类别级、不含命令行），不存命令原文。
         self._recent_notices: deque = deque(maxlen=5)
@@ -1407,6 +1419,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
         self._tracker_cfg: TrackerConfig | None = None
         # SessionEnd 来自 HTTP handler 线程；只在 poll 线程排空，避免跨线程改状态机。
         self._session_end_queue: queue.SimpleQueue = queue.SimpleQueue()
+        # Stop 来自 HTTP handler 线程；同样只在 poll 线程排空，避免跨线程改状态机。
+        self._stop_queue: queue.SimpleQueue = queue.SimpleQueue()
         # 本轮没发完的推送。**这个字段修的是一个已发布 bug**：0.3.2 在
         # 条数上限处直接 `return`，而适配器的 offset 在那之前已经推进过了，
         # 于是日志写"余下留待下一轮"、实际那条通知永久消失。
@@ -1534,6 +1548,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
             relay_token=ensure_relay_token(self.data_path()),
             session_end_handler=lambda agent, session, reason: self._session_end_queue.put(
                 (agent, session, reason, time.time())),
+            stop_handler=lambda agent, session, status, tasks, crons: self._stop_queue.put(
+                (agent, session, status, tasks, crons, time.time())),
             timeout_seconds=max(1.0, timeout),
             retention_seconds=max(60.0, retention),
             ai_judgement=_to_bool(section.get("ai_judgement"), False),
@@ -1592,6 +1608,14 @@ class AgentDeskmatePlugin(NekoPluginBase):
         if end_health.state != hookhealth.OK:
             getattr(self.logger, end_health.log_method)(
                 end_health.log_message, *end_health.log_args)
+
+        stop_installed = installed_hook(
+            target, self.data_path(), event=STOP_EVENT_NAME)
+        stop_health = hookhealth.classify_stop_hook(
+            stop_installed, target=target, expected_port=port)
+        if stop_health.state != hookhealth.OK:
+            getattr(self.logger, stop_health.log_method)(
+                stop_health.log_message, *stop_health.log_args)
 
         # 过期：启动时自动修（这是启动自检的传统行为），修不好才报错。
         if health.state == hookhealth.OUTDATED:
@@ -2169,6 +2193,15 @@ class AgentDeskmatePlugin(NekoPluginBase):
         """丢掉超过 TTL 的旧任务，避免恢复时集中释放。"""
         self._pending_pushes = _prune_pending_jobs(self._pending_pushes, now)
 
+    def _drain_stop_events(self) -> None:
+        """把 HTTP 线程收到的 Stop 后台快照在 poll 线程应用到状态机。"""
+        while True:
+            try:
+                agent, session, status, tasks, crons, at = self._stop_queue.get_nowait()
+            except queue.Empty:
+                return
+            self._tracker.observe_stop(agent, session, at, status, tasks, crons)
+
     def _drain_session_ends(self) -> None:
         """把 HTTP 线程收到的 SessionEnd 在 poll 线程应用到状态机。"""
         while True:
@@ -2298,6 +2331,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
 
         self._sync_tracker_config(config)
         self._restore_pending_completions(config)
+        self._drain_stop_events()
         self._drain_session_ends()
         self._record_gate_stopped()
 
@@ -2697,13 +2731,44 @@ class AgentDeskmatePlugin(NekoPluginBase):
         tracker_sessions = []
         if self._tracker is not None:
             tracker_sessions = list(self._tracker.sessions())
+        approvals = self._approval.snapshot()
+        retention = _hub_card_retention(getattr(self, "_last_config", {}) or {})
+        dismissals = getattr(self, "_hub_dismissals", {})
+        for key, dismissal in list(dismissals.items()):
+            if dismissal.mode == "snooze" and dismissal.until <= now:
+                dismissals.pop(key, None)
+        # 先取全量候选，再过滤 / 计数 / 截断：被隐藏的卡片也要计入恢复入口，
+        # 不能因为前 5 张之外还有隐藏卡就让“撤销并恢复”消失。
+        all_cards = session_cards(
+            approvals=approvals, sessions=tracker_sessions, now=now,
+            max_sessions=None, stopped_retention=retention)
+        cards_by_key = {(card.agent, card.session): card for card in all_cards}
+        for key, dismissal in list(dismissals.items()):
+            card = cards_by_key.get(key)
+            if (dismissal.mode == "close" and card is not None
+                    and not hub_dismissal_hides(card, dismissal, now)):
+                # 已观察到新活动 / 审批 / 错误：关闭令完成，不再 hysteresis 回吸。
+                dismissals.pop(key, None)
+        visible = tuple(
+            card for card in all_cards
+            if (card.agent, card.session) not in dismissals
+            or not hub_dismissal_hides(
+                card, dismissals[(card.agent, card.session)], now)
+        )
+        hidden_count = len(all_cards) - len(visible)
+        ignored: list[IgnoredCard] = []
+        for card in all_cards:
+            key = (card.agent, card.session)
+            dismissal = dismissals.get(key)
+            if (dismissal is not None and dismissal.mode == "snooze"
+                    and now < dismissal.until and card.manageable
+                    and card.status in {"running", "waiting"}):
+                ignored.append(ignored_card(card, dismissal.until, now))
         state = WaitingState(
-            cards=session_cards(
-                approvals=self._approval.snapshot(),
-                sessions=tracker_sessions, now=now,
-                stopped_retention=_hub_card_retention(
-                    getattr(self, "_last_config", {}) or {})),
+            cards=visible[:MAX_SESSIONS],
             notices=tuple(self._recent_notice_lines()),
+            hidden_count=hidden_count,
+            ignored=tuple(ignored),
         )
         signature = state.signature()
         if signature == self._waiting_signature:
@@ -2733,7 +2798,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
             #
             # **虚报才是滥用，真活着不是**：这里没有任何"把完成的报成运行中"
             # 的成分，收起的依据始终是"确实没有会话、也没有审批了"。
-            if not state.cards:
+            if not state.cards and not state.hidden_count:
                 if self._waiting_view_id is not None:
                     await self.ctx.get_view(
                         self._waiting_view_id,
@@ -3463,6 +3528,93 @@ class AgentDeskmatePlugin(NekoPluginBase):
         self.logger.info("视图探针已关闭 {}（探针 {}）", view_id, probe_id)
         return Ok({"message": "已关掉"})
 
+    @ui.action(id=HUB_DISMISS_ENTRY, label=tr(
+        "entry.hub_dismiss_card.name", default="关闭或忽视任务卡"))
+    @plugin_entry(
+        id=HUB_DISMISS_ENTRY,
+        name=tr("entry.hub_dismiss_card.name", default="关闭或忽视任务卡"),
+        description=tr(
+            "entry.hub_dismiss_card.description",
+            default="只隐藏 Hub 卡片，不终止会话、不抑制通知；待决审批与错误卡不可隐藏。",
+        ),
+    )
+    async def hub_dismiss_card(self, agent: str, session: str, mode: str,
+                               _ctx: dict):
+        """关闭当前卡片，或限时忽视；必须来自当前 Hub 视图。"""
+        if not isinstance(mode, str) or mode not in {"close", "snooze"}:
+            return Err(SdkError("未知的任务卡操作"))
+        if (not isinstance(_ctx, dict) or not self._waiting_view_id
+                or _ctx.get("view_id") != self._waiting_view_id):
+            return Err(SdkError("任务卡操作必须来自当前 Hub 视图"))
+        if (not isinstance(agent, str) or not isinstance(session, str)
+                or not agent or not session or len(agent) > 256 or len(session) > 256):
+            return Err(SdkError("任务卡会话标识无效"))
+        tracker_sessions = list(self._tracker.sessions()) if self._tracker else []
+        cards = session_cards(
+            approvals=self._approval.snapshot() if self._approval else [],
+            sessions=tracker_sessions, now=time.time(), max_sessions=None,
+            stopped_retention=_hub_card_retention(
+                getattr(self, "_last_config", {}) or {}))
+        card = next((item for item in cards
+                     if item.agent == agent and item.session == session), None)
+        if card is None:
+            return Ok({"message": "这张卡片已经不在 Hub 中"})
+        if not card.manageable:
+            return Err(SdkError("待决审批与错误卡必须保持可见，不能隐藏"))
+        dismissals = getattr(self, "_hub_dismissals", None)
+        if dismissals is None:
+            dismissals = self._hub_dismissals = {}
+        # 有界保存展示状态；关闭卡在新活动出现时恢复，忽视卡到期恢复。
+        if len(dismissals) >= 256 and (agent, session) not in dismissals:
+            dismissals.pop(next(iter(dismissals)))
+        dismissals[(agent, session)] = HubDismissal(
+            mode=mode, activity=card.activity_signature(),
+            until=time.time() + HUB_SNOOZE_SECONDS if mode == "snooze" else 0.0)
+        self.logger.info("Hub 卡片已{}（agent={}，session={}）",
+                         "关闭" if mode == "close" else "忽视 15 分钟", agent, session)
+        return Ok({"message": "已隐藏卡片；可点“撤销并恢复”恢复"})
+
+    @ui.action(id=HUB_RESTORE_CARD_ENTRY, label=tr(
+        "entry.hub_restore_card.name", default="恢复这张任务卡"))
+    @plugin_entry(
+        id=HUB_RESTORE_CARD_ENTRY,
+        name=tr("entry.hub_restore_card.name", default="恢复这张任务卡"),
+        description=tr(
+            "entry.hub_restore_card.description",
+            default="从已忽视卡片区恢复一张卡，不改变会话或通知状态。",
+        ),
+    )
+    async def hub_restore_card(self, agent: str, session: str, _ctx: dict):
+        if (not isinstance(_ctx, dict) or not self._waiting_view_id
+                or _ctx.get("view_id") != self._waiting_view_id):
+            return Err(SdkError("恢复操作必须来自当前 Hub 视图"))
+        if (not isinstance(agent, str) or not isinstance(session, str)
+                or not agent or not session or len(agent) > 256 or len(session) > 256):
+            return Err(SdkError("任务卡会话标识无效"))
+        dismissals = getattr(self, "_hub_dismissals", None)
+        restored = bool(dismissals and dismissals.pop((agent, session), None))
+        return Ok({"message": "已恢复这张卡片" if restored else "这张卡片已经恢复"})
+
+    @ui.action(id=HUB_RESTORE_ACTION, label=tr(
+        "entry.hub_restore_cards.name", default="恢复隐藏的任务卡"))
+    @plugin_entry(
+        id=HUB_RESTORE_ACTION,
+        name=tr("entry.hub_restore_cards.name", default="恢复隐藏的任务卡"),
+        description=tr(
+            "entry.hub_restore_cards.description",
+            default="撤销 Hub 卡片的关闭与限时忽视，不改变会话或通知状态。",
+        ),
+    )
+    async def hub_restore_cards(self, _ctx: dict):
+        if (not isinstance(_ctx, dict) or not self._waiting_view_id
+                or _ctx.get("view_id") != self._waiting_view_id):
+            return Err(SdkError("恢复操作必须来自当前 Hub 视图"))
+        dismissals = getattr(self, "_hub_dismissals", None)
+        restored = len(dismissals) if dismissals else 0
+        if dismissals is not None:
+            dismissals.clear()
+        return Ok({"message": f"已恢复 {restored} 张隐藏卡片"})
+
     @ui.action(id="approval_decide", label=tr("entry.approval_decide.name", default="审批决定"))
     @plugin_entry(
         id="approval_decide",
@@ -3784,9 +3936,26 @@ class AgentDeskmatePlugin(NekoPluginBase):
         hook_health = health.as_dict()
         end_installed = installed_hook(
             settings_path(), self.data_path(), event=SESSION_END_EVENT_NAME)
-        hook_health["session_end"] = classify_session_end_hook(
+        end_health = classify_session_end_hook(
             end_installed, target=settings_path(),
-            expected_port=approval.port).as_dict()
+            expected_port=approval.port)
+        end_health = refine_with_relay(
+            end_health,
+            script=end_installed.get("script") if end_installed else None,
+            plugin_dir=self.plugin_dir, feature="会话关闭",
+        )
+        hook_health["session_end"] = end_health.as_dict()
+        stop_installed = installed_hook(
+            settings_path(), self.data_path(), event=STOP_EVENT_NAME)
+        stop_health = hookhealth.classify_stop_hook(
+            stop_installed, target=settings_path(),
+            expected_port=approval.port)
+        stop_health = refine_with_relay(
+            stop_health,
+            script=stop_installed.get("script") if stop_installed else None,
+            plugin_dir=self.plugin_dir, feature="后台任务",
+        )
+        hook_health["stop"] = stop_health.as_dict()
         return hook_health
 
     def _panel_agent_snapshot(self, config: dict[str, Any]) -> tuple[list[dict[str, object]], dict[str, list[dict[str, object]]]]:
@@ -4498,7 +4667,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         name=tr("entry.hook_install.name", default="连接 Claude Code"),
         description=tr(
             "entry.hook_install.description",
-            default="把同桌猫接到 Claude Code 的审批请求与会话关闭状态上。"
+            default="把同桌猫接到 Claude Code 的审批请求、会话关闭状态与后台任务状态上。"
                     "同桌猫没启动时会自动交还给 Claude Code 原生弹窗，不会卡住你。",
         ),
     )
@@ -4535,7 +4704,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
             "port": port,
             "command": result["command"],
             "relay_file": result.get("relay_file"),
-            "message": ("已连接审批与关闭状态提醒。重启 Claude Code 后生效；"
+            "message": ("已连接审批、关闭状态与后台任务状态提醒。重启 Claude Code 后生效；"
                         "同桌猫没启动时会交还给 Claude Code 原生弹窗。"),
         })
 
@@ -4544,7 +4713,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         name=tr("entry.hook_uninstall.name", default="断开 Claude Code"),
         description=tr(
             "entry.hook_uninstall.description",
-            default="只移除同桌猫接到 Claude Code 的审批与关闭状态连接，不改其他配置。",
+            default="只移除同桌猫接到 Claude Code 的审批、关闭状态与后台任务连接，不改其他配置。",
         ),
     )
     async def hook_uninstall(self, **_):

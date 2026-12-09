@@ -645,11 +645,16 @@ def test_parallel_tools_are_listed_as_human_activities() -> None:
     assert card.doing == "正在修改文件、执行命令、查阅文件"
 
 
-def test_no_open_actions_means_no_doing_line() -> None:
-    """没有未闭环调用就别编一个——那是假状态。"""
+def test_running_without_open_actions_keeps_a_conservative_caption() -> None:
+    """没有未闭环调用时只说明正在处理当前任务，不编造具体工具。"""
     card = _cards(sessions=[_session(open_actions={})])[0]
+    assert card.doing == "正在处理当前任务"
+    assert "正在处理当前任务" in build_waiting_html(_state([card]))
+
+
+def test_waiting_without_open_actions_does_not_claim_running_work() -> None:
+    card = _cards(sessions=[_session(light="waiting", open_actions={})])[0]
     assert card.doing == ""
-    assert "正在执行" not in build_waiting_html(_state([card]))
 
 
 def test_an_ordinary_card_shows_project_short_name_and_agent() -> None:

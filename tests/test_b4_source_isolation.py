@@ -106,6 +106,7 @@ class WatcherHost:
     def _restore_pending_completions(self, config):
         return None
     _drain_session_ends = AgentDeskmatePlugin._drain_session_ends
+    _drain_stop_events = AgentDeskmatePlugin._drain_stop_events
     _sync_tracker_config = AgentDeskmatePlugin._sync_tracker_config
     _sync_merge_window = AgentDeskmatePlugin._sync_merge_window
     _feed_tracker = AgentDeskmatePlugin._feed_tracker
@@ -139,6 +140,7 @@ class WatcherHost:
         self._event_ledger = OrderedDict()
         self._event_outbox = {}
         self._session_end_queue = queue.SimpleQueue()
+        self._stop_queue = queue.SimpleQueue()
         self.logger = ListLogger()
         self.push_message = RecordingPush()
         # 审批网关没起来 → 没有会话被阻塞（真插件 _approval 的初值是 None）。

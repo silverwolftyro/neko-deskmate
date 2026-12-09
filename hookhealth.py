@@ -17,7 +17,15 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from .hooksetup import RELAY_INTERPRETER, relay_command_for, relay_matches, resolve_relay_interpreter, source_relay_path
+from .hooksetup import (
+    RELAY_INTERPRETER,
+    SESSION_END_MARKER,
+    STOP_MARKER,
+    relay_command_for,
+    relay_matches,
+    resolve_relay_interpreter,
+    source_relay_path,
+)
 
 # 状态码。顺序按严重度排，面板据此着色。
 OK = "ok"
@@ -194,7 +202,7 @@ def classify_hook(installed: dict[str, Any] | None, *, target: str,
 
 
 def refine_with_relay(health: HookHealth, *, script: str | None,
-                      plugin_dir: Any) -> HookHealth:
+                      plugin_dir: Any, feature: str = "审批") -> HookHealth:
     """补两项只有落了盘才知道的判定：脚本在不在、副本是否过期。
 
     **只读**——不重写、不同步。同步是调用方的决定（启动时自动做，面板只报告）。
@@ -208,15 +216,14 @@ def refine_with_relay(health: HookHealth, *, script: str | None,
         return HookHealth(
             state=SCRIPT_MISSING, tone="danger",
             title="中继文件已丢失",
-            detail="{} 不在。权限请求打不通，卡片永远不会出现。"
-                   "点「装配」重新放好这份文件并重写 hook。".format(script),
+            detail="{} 不在。{}连接打不通。点「连接」重新放好这份文件并重写 hook。".format(
+                       script, feature),
             action="hook_install",
             log_method="error",
             log_message=(
-                "审批中继文件已丢失（{}）。它可能被宿主清理或手动删除了——"
-                "PermissionRequest 会打不通，卡片永远不会出现。"
-                "请调一次 hook_install 入口，它会重新放好这份文件并重写 hook"),
-            log_args=(script,),
+                "{}中继文件已丢失（{}）。它可能被宿主清理或手动删除了——"
+                "{}连接打不通。请调一次 hook_install 入口，它会重新放好这份文件并重写 hook"),
+            log_args=(feature, script, feature),
         )
 
     source = source_relay_path(plugin_dir)
@@ -229,44 +236,119 @@ def refine_with_relay(health: HookHealth, *, script: str | None,
             action="hook_install",
             log_method="warning",
             log_message=(
-                "审批中继副本（{}）与插件里的版本不一致。"
+                "{}中继副本（{}）与插件里的版本不一致。"
                 "某些新协议字段可能不生效；下次启动会自动重写，"
                 "或调一次 hook_install 入口"),
-            log_args=(script,),
+            log_args=(feature, script),
         )
 
     return health
 
 
-def classify_session_end_hook(installed: dict[str, Any] | None, *,
-                              target: str, expected_port: int) -> HookHealth:
-    """SessionEnd 单独体检；缺失不否定审批 hook 可用。"""
+def _classify_observation_hook(
+    installed: dict[str, Any] | None, *, target: str, expected_port: int,
+    marker: str, event_name: str, missing_title: str, missing_detail: str,
+    connected_title: str, connected_detail: str,
+) -> HookHealth:
+    """SessionEnd / Stop 共用的连接体检；不访问文件系统。"""
     if installed is None:
         return HookHealth(
             state=MISSING, tone="warning",
-            title="会话关闭状态未连接",
-            detail="重新连接 Claude Code 后，手动关闭会话才会显示“已关闭”，不会误报未回包。",
-            action="hook_install",
-            log_method="warning",
-            log_message="Claude Code settings 里没有 SessionEnd hook（{}），关闭状态未确认",
+            title=missing_title, detail=missing_detail,
+            action="hook_install", log_method="warning",
+            log_message="Claude Code settings 里没有 {} hook（{}），连接未确认".format(
+                event_name, target),
             log_args=(target,),
         )
-    if installed.get("port") != int(expected_port):
+    if installed.get("kind") == "http":
+        return HookHealth(
+            state=HTTP_STALE, tone="warning",
+            title="残留旧形态 hook",
+            detail="点「连接」备份后替换为当前 command hook。",
+            action="hook_install", log_method="warning",
+            log_message="{} hook 仍是旧 http 形态（{}），请重新连接".format(
+                event_name, target),
+            log_args=(target,),
+        )
+    script = installed.get("script")
+    if not script:
+        return HookHealth(
+            state=NO_SCRIPT, tone="warning",
+            title="hook 路径不明确",
+            detail="解析不出中继脚本路径，点「连接」重写。",
+            action="hook_install", log_method="warning",
+            log_message="{} hook 解析不出脚本路径（{}）".format(event_name, target),
+            log_args=(target,),
+        )
+    hooked = installed.get("port")
+    if hooked is None:
+        return HookHealth(
+            state=NO_PORT, tone="warning",
+            title="hook 端口不明确",
+            detail="解析不出端口，点「连接」重写。",
+            action="hook_install", log_method="warning",
+            log_message="{} hook 解析不出端口（{}）".format(event_name, target),
+            log_args=(target,),
+        )
+    if int(hooked) != int(expected_port):
         return HookHealth(
             state=PORT_MISMATCH, tone="warning",
-            title="关闭提醒连接已过期",
-            detail="重新连接 Claude Code，补齐会话关闭状态通知。",
-            action="hook_install",
-            log_method="warning",
-            log_message="SessionEnd hook 端口不一致（{}，应为 {}），请重新连接",
-            log_args=(installed.get("port"), expected_port),
+            title="连接已过期",
+            detail="hook 端口 {} 与插件端口 {} 不一致，点「连接」更新。".format(
+                hooked, expected_port),
+            action="hook_install", log_method="warning",
+            log_message="{} hook 端口不一致（{}，应为 {}），请重新连接".format(
+                event_name, hooked, expected_port),
+            log_args=(hooked, expected_port),
+        )
+    command = installed.get("command")
+    expected_commands = {
+        relay_command_for(resolve_relay_interpreter(), script, int(expected_port),
+                          marker=marker),
+        relay_command_for(RELAY_INTERPRETER, script, int(expected_port),
+                          marker=marker),
+        relay_command_for("python3", script, int(expected_port), marker=marker),
+    }
+    if isinstance(command, str) and command not in expected_commands:
+        return HookHealth(
+            state=COMMAND_OUTDATED, tone="warning",
+            title="hook 命令形态过期",
+            detail="功能可能可用，但点「连接」备份后更新为当前形状。",
+            action="hook_install", log_method="warning",
+            log_message="{} hook 命令形态过期（{}，端口 {}），请重新连接".format(
+                event_name, target, expected_port),
+            log_args=(target, expected_port),
         )
     return HookHealth(
         state=OK, tone="success",
-        title="关闭状态已连接",
-        detail="手动关闭会话会显示“已关闭”。",
-        action=None,
-        log_method="info",
-        log_message="SessionEnd hook 已连接（{}）",
+        title=connected_title, detail=connected_detail,
+        action=None, log_method="info",
+        log_message="{} hook 已连接（{}）".format(event_name, target),
         log_args=(target,),
+    )
+
+
+def classify_session_end_hook(installed: dict[str, Any] | None, *,
+                              target: str, expected_port: int) -> HookHealth:
+    """SessionEnd 单独体检；缺失不否定审批 hook 可用。"""
+    return _classify_observation_hook(
+        installed, target=target, expected_port=expected_port,
+        marker=SESSION_END_MARKER, event_name="SessionEnd",
+        missing_title="会话关闭状态未连接",
+        missing_detail="重新连接 Claude Code 后，手动关闭会话才会显示“已关闭”。",
+        connected_title="关闭状态已连接",
+        connected_detail="手动关闭会话会显示“已关闭”。",
+    )
+
+
+def classify_stop_hook(installed: dict[str, Any] | None, *,
+                       target: str, expected_port: int) -> HookHealth:
+    """Stop 后台任务快照单独体检；缺失不影响审批，但会让完成判定保守降级。"""
+    return _classify_observation_hook(
+        installed, target=target, expected_port=expected_port,
+        marker=STOP_MARKER, event_name="Stop",
+        missing_title="后台任务状态未连接",
+        missing_detail="重新连接 Claude Code 后，Hub 才能区分后台工作与已停下来。",
+        connected_title="后台任务状态已连接",
+        connected_detail="Stop hook 会报告后台任务与定时唤醒；字段缺失时按未知处理。",
     )

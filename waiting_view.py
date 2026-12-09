@@ -52,10 +52,20 @@ commission id → 404 → 没反应。**比不做更糟**，所以形状照抄�
 
 from __future__ import annotations
 
+import hashlib
 import html
+import math
 from dataclasses import dataclass
 
 from .approval import IRREVERSIBLE_CLASSES, compact_path
+from .background import (
+    BACKGROUND_ACTIVE,
+    BACKGROUND_CLEAR,
+    BACKGROUND_SCHEDULED,
+    BACKGROUND_STATUSES,
+    BACKGROUND_UNKNOWN,
+    BACKGROUND_UNOBSERVED,
+)
 from .broadcast import SEVERITY_LABEL
 from .commands import COMMAND_DISPLAY_MAX
 from .completion import activity_label
@@ -74,6 +84,12 @@ DEFAULT_STOPPED_RETENTION_SECONDS = {
     "unknown": IDLE_AFTER_SECONDS,
 }
 STOPPED_RETENTION_MAX_SECONDS = 86400.0
+
+#: 「忽视」只隐藏 Hub 卡片 15 分钟；不抑制通知，不终止会话。
+HUB_SNOOZE_SECONDS = 15 * 60
+HUB_RESTORE_ACTION = "hub_restore_cards"
+HUB_RESTORE_CARD_ENTRY = "hub_restore_card"
+HUB_DISMISS_ENTRY = "hub_dismiss_card"
 
 
 def normalize_stopped_retention(values: object) -> dict[str, float]:
@@ -110,25 +126,40 @@ WAITING_RETRY_SECONDS = 30.0
 
 WAITING_CSS = """
 html, body { overflow-y: auto; scrollbar-gutter: stable; }
-section { padding: 12px; font-size: 13px; line-height: 1.5; max-width: 100%;
+section { padding: 8px; font-size: 13px; line-height: 1.4; max-width: 100%;
+          max-height: min(560px, 58vh);
           width: 100%; box-sizing: border-box; overflow-x: hidden;
           overflow-y: auto; scrollbar-gutter: stable;
           overflow-wrap: anywhere; word-break: break-word;
           color: var(--neko-popup-text, #333); }
-.head { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; }
+.head { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; }
 .count { color: var(--neko-popup-text-sub, #888); font-size: 12px; }
 .session { border: 1px solid var(--neko-popup-border-color, #e4e4e7);
-           border-radius: 9px; padding: 8px 10px; margin: 0 0 8px;
+           border-radius: 9px; padding: 7px 9px; margin: 0 0 6px;
            background: var(--neko-popup-bg, rgba(255,255,255,.9));
            max-width: 100%; width: 100%; min-width: 0; box-sizing: border-box;
            overflow-x: hidden; overflow-wrap: anywhere;
            word-break: break-word; }
-.session.expanded { max-height: 360px; overflow: auto;
-                    scrollbar-gutter: stable; }
-.session.collapsed { padding: 6px 10px; }
+.session.expanded { max-height: 360px; max-height: min(360px, 42vh);
+                    overflow: auto; scrollbar-gutter: stable; }
+.session.collapsed { padding: 5px 9px; }
+.session.collapsed:not(details) { display: flex; align-items: center; gap: 8px; }
+.session.collapsed > summary { display: flex; align-items: center; gap: 8px;
+                               width: 100%; min-width: 0; }
+.session.collapsed .who { margin: 0; flex: 0 1 auto; min-width: 0; }
+.session.collapsed .meta { margin: 0; flex: 1 1 120px; min-width: 0;
+                           text-align: right; overflow: hidden;
+                           text-overflow: ellipsis; white-space: nowrap; }
+.manage-menu > summary { cursor: pointer; list-style: none; }
+.manage-menu > summary::-webkit-details-marker { display: none; }
+.manage-menu > summary::marker { content: ""; }
+.manage-menu[open] > summary { margin-bottom: 4px; }
 .session.waiting { border-color: var(--neko-popup-accent, #2a7bc4); }
 .session.error { border-color: var(--neko-popup-error, #dc2626); }
-.session.done { border-color: var(--neko-popup-border-color, #a1a1aa); }
+.session.done { border-color: var(--neko-popup-border-color, #a1a1aa);
+                background: var(--neko-hud-subtle-bg, #f8fafc); }
+.session.stopped { border-style: dashed;
+                   background: var(--neko-hud-subtle-bg, #f4f4f5); }
 .who { font-weight: 600; margin: 0 0 2px; display: flex;
       align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0;
       max-width: 100%; overflow-wrap: anywhere; }
@@ -145,8 +176,11 @@ section { padding: 12px; font-size: 13px; line-height: 1.5; max-width: 100%;
              color: var(--neko-popup-error, #9f1239); }
 .badge.idle { background: var(--neko-hud-subtle-bg, #f4f4f5);
               color: var(--neko-popup-text-sub, #52525b); }
-.badge.done { background: var(--neko-hud-subtle-bg, #f4f4f5);
-              color: var(--neko-popup-text-sub, #3f3f46); }
+.badge.done { background: var(--neko-popup-accent-bg, #eef2ff);
+              color: var(--neko-popup-accent, #3730a3); }
+.badge.stopped { background: transparent;
+                 border: 1px solid var(--neko-popup-border-color, #a1a1aa);
+                 color: var(--neko-popup-text-sub, #71717a); }
 .badge.risk { background: var(--neko-popup-error-bg, #fee2e2);
               color: var(--neko-popup-error, #991b1b); }
 .risk-banner { background: var(--neko-popup-error-bg, rgba(220,38,38,.08));
@@ -167,7 +201,7 @@ section { padding: 12px; font-size: 13px; line-height: 1.5; max-width: 100%;
        border-radius: 7px; padding: 7px 8px; margin: 6px 0 0;
        max-width: 100%; width: 100%; min-width: 0; box-sizing: border-box;
        overflow: hidden; }
-.ask > p { margin: 0 0 4px; display: block; max-height: 4.8em; overflow: hidden;
+.ask > p { margin: 0 0 4px; display: block; max-height: 3.6em; overflow: hidden;
            white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-all;
            max-width: 100%; }
 .ask .dir, .dir { color: var(--neko-popup-text-sub, #71717a); font-size: 11px;
@@ -195,7 +229,36 @@ section { padding: 12px; font-size: 13px; line-height: 1.5; max-width: 100%;
                    background: transparent; }
 .row button.explain { border: 0; background: transparent; padding-left: 0;
                       color: var(--neko-popup-accent, #2a7bc4); }
+.manage button { border-radius: 999px; padding: 3px 9px; }
+.manage .pending { flex-basis: 100%; }
+.recovery { margin-top: 8px; border: 1px solid var(--neko-popup-border-color, #e4e4e7);
+            border-radius: 999px; padding: 4px 10px;
+            background: var(--neko-hud-subtle-bg, #f4f4f5);
+            color: var(--neko-popup-text-sub, #71717a); font-size: 12px; }
+.recovery > summary { cursor: pointer; list-style: none; }
+.recovery > summary::-webkit-details-marker { display: none; }
+.recovery > summary::marker { content: ""; }
+.recovery .row { margin-top: 4px; }
+.ignored { margin-top: 8px; border: 1px solid var(--neko-popup-border-color, #e4e4e7);
+           border-radius: 9px; padding: 4px 10px;
+           background: var(--neko-hud-subtle-bg, #f4f4f5);
+           color: var(--neko-popup-text-sub, #71717a); font-size: 12px; }
+.ignored > summary { cursor: pointer; list-style: none; }
+.ignored > summary::-webkit-details-marker { display: none; }
+.ignored > summary::marker { content: ""; }
+.ignored-item { border-top: 1px solid var(--neko-popup-border-color, #e4e4e7);
+                padding: 6px 0 2px; margin-top: 4px; }
+.ignored-item:first-of-type { border-top: 0; }
+.ignored-item .who { font-size: 12px; }
+.ignored-item .meta { margin-bottom: 2px; }
+@media (max-width: 420px) {
+  section { padding: 6px; }
+  .session.collapsed:not(details), .session.collapsed > summary { flex-wrap: wrap; }
+}
 .log { color: var(--neko-popup-text-sub, #52525b); font-size: 12px; margin: 8px 0 0; }
+.log > summary { cursor: pointer; list-style: none; }
+.log > summary::-webkit-details-marker { display: none; }
+.log > summary::marker { content: ""; }
 .log ul { margin: 4px 0 0; padding-left: 18px; }
 .log li { margin: 0 0 2px; }
 """
@@ -213,7 +276,7 @@ _STATUS = {
     "error": ("出事了", "err"),
     "idle": ("闲着", "idle"),
     "done": ("已停下来", "done"),
-    "stopped": ("已关闭", "idle"),
+    "stopped": ("已关闭", "stopped"),
 }
 
 
@@ -319,34 +382,34 @@ class SessionCard:
     resume: str = ""
     waiting_kind: str = ""
     close_cause: str = "unknown"
+    background_status: str = BACKGROUND_UNOBSERVED
 
     @property
     def waiting(self) -> bool:
         return bool(self.approvals)
 
-    def signature(self) -> tuple:
-        # 严重度、动作类别与命令长度也进来：它们变了，屏幕上那一行就变了
-        # （徽标、横幅、截断说明、按钮个数），不变签名就不会重画。
-        #
-        # 年龄按**分钟**取整——每秒变的话就是每秒一次投递，而这个面板
-        # 挂在审批 tick 上（见 ``_sync_waiting_view``）。老实现把年龄整个
-        # 漏在签名外，于是「等了 N 分钟」是冻结的：分钟数改了签名不变，
-        # 早退那条先 return，update 永远走不到。
+    def activity_signature(self) -> tuple:
+        """关闭卡片后用于识别新活动的签名；刻意不含年龄，避免每分钟自行恢复。"""
         return (self.agent, self.session, self.status,
                 tuple((a.request_id, a.risk, a.rule, a.action_class,
                        a.command_length, a.uncertain, a.uncertainty_reasons,
-                       a.actions, a.working_directory, a.target_missing)
+                       a.actions, a.working_directory, a.target_missing,
+                       a.dry_run, a.opaque_target, a.tool_name)
                       for a in self.approvals),
-                _age_bucket(self.elapsed),
-                tuple(_age_bucket(a.wait_age) for a in self.approvals),
                 tuple(a.text for a in self.approvals),
-                # 摘要与目录也必须进签名：它们变了屏幕上的文字就变了。
-                self.summary,
-                # 这三个也必须进签名：它们变了屏幕上那一行就变了
-                # （「正在执行命令」出现/消失、目录换了、命令文案换了），
-                # 不进签名就不会重画——和 0.6.31 修的年龄冻结同一类病。
-                self.doing, self.resume, self.workspace, self.waiting_kind,
-                self.close_cause)
+                self.summary, self.doing, self.resume, self.workspace,
+                self.waiting_kind, self.close_cause, self.background_status)
+
+    def signature(self) -> tuple:
+        # 年龄按分钟取整——每秒变的话就是每秒一次投递，而这个面板
+        # 挂在审批 tick 上（见 ``_sync_waiting_view``）。
+        return (self.activity_signature(), _age_bucket(self.elapsed),
+                tuple(_age_bucket(a.wait_age) for a in self.approvals))
+
+    @property
+    def manageable(self) -> bool:
+        """待决审批与错误必须保持可见；其余卡片允许用户隐藏。"""
+        return not self.waiting and self.status != "error"
 
 
 @dataclass(frozen=True)
@@ -355,6 +418,8 @@ class WaitingState:
 
     cards: tuple[SessionCard, ...]
     notices: tuple[str, ...]
+    hidden_count: int = 0
+    ignored: tuple[IgnoredCard, ...] = ()
 
     @property
     def count(self) -> int:
@@ -379,14 +444,83 @@ class WaitingState:
         每分钟重建一次就是每分钟亮一次圆点。
         """
         return (self.count, tuple(c.signature() for c in self.cards),
-                self.notices)
+                self.notices, self.hidden_count,
+                tuple(card.signature() for card in self.ignored))
+
+
+@dataclass(frozen=True)
+class IgnoredCard:
+    """仍在活跃、但被限时忽视的卡片摘要；不包含命令或 transcript。"""
+
+    agent: str
+    session: str
+    title: str
+    status: str
+    detail: str
+    remaining_minutes: int
+
+    def signature(self) -> tuple:
+        return (self.agent, self.session, self.title, self.status,
+                self.detail, self.remaining_minutes)
+
+
+def ignored_card(card: SessionCard, until: float, now: float) -> IgnoredCard:
+    project = _project_name(card.workspace)
+    title = f"{project} · {card.agent}" if project and card.agent else (
+        project or card.agent or "未知")
+    status = _STATUS.get(card.status, _STATUS["idle"])[0]
+    if card.status == "waiting":
+        status = {"input": "等你输入", "plan_review": "计划待审阅",
+                  "question": "等你回答"}.get(card.waiting_kind, status)
+    if (not card.approvals and card.status not in {"error", "stopped"}
+            and card.waiting_kind not in {"plan_review", "question", "approval"}):
+        status = {
+            BACKGROUND_ACTIVE: "运行中",
+            BACKGROUND_SCHEDULED: "定时唤醒中",
+            BACKGROUND_UNKNOWN: "结束状态未确认",
+        }.get(card.background_status, status)
+    return IgnoredCard(
+        agent=card.agent, session=card.session, title=title, status=status,
+        detail=card.doing or card.summary,
+        remaining_minutes=max(1, math.ceil((until - now) / 60.0)),
+    )
+
+
+@dataclass(frozen=True)
+class HubDismissal:
+    """一次纯展示层的关闭 / 忽视；不修改 tracker 或通知状态。"""
+
+    mode: str                 # close / snooze
+    activity: tuple
+    until: float = 0.0        # close 为 0；snooze 为绝对到期时间
+
+
+def hub_dismissal_hides(card: SessionCard, dismissal: HubDismissal,
+                        now: float) -> bool:
+    if not card.manageable:
+        return False
+    if dismissal.mode == "snooze":
+        return now < dismissal.until
+    if dismissal.mode == "close":
+        return card.activity_signature() == dismissal.activity
+    return False
+
+
+def _card_action_id(card: SessionCard, mode: str) -> str:
+    return _session_action_id(card.agent, card.session, mode)
+
+
+def _session_action_id(agent: str, session: str, mode: str) -> str:
+    raw = f"{agent}\0{session}".encode("utf-8")
+    return f"hub_{mode}_{hashlib.sha256(raw).hexdigest()[:16]}"
 
 
 # ── 纯函数层：快照 → 面板状态 ──────────────────────────────────────────
 
 def session_cards(*, approvals: list[dict], sessions: list, now: float,
-                  max_sessions: int = MAX_SESSIONS,
+                  max_sessions: int | None = MAX_SESSIONS,
                   stopped_retention: dict[str, float] | None = None,
+                  dismissals: dict[tuple[str, str], HubDismissal] | None = None,
 ) -> tuple[SessionCard, ...]:
     """审批快照 + tracker 会话状态 → 分组后的面板卡。
 
@@ -441,6 +575,10 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
                                      resume=_resume_command(key[0], key[1]),
                                      waiting_kind="approval"))
             continue
+        background_status = str(
+            getattr(state, "background_status", "") or BACKGROUND_UNOBSERVED)
+        if background_status not in BACKGROUND_STATUSES:
+            background_status = BACKGROUND_UNKNOWN
         elapsed = max(0.0, now - float(getattr(state, "last_event_at", 0) or 0))
         light = str(getattr(getattr(state, "light", ""), "value",
                             getattr(state, "light", "")) or "idle")
@@ -453,7 +591,10 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
             # 因为每一轮结束灯都置 IDLE。用户原话「不可能跑完一条你就死了」。
             # 判据取 ``rounds > 0``：至少完整走过一轮，那才是"干完一波"；
             # 从没跑过的照样是「闲着」，两者对用户是不同的事。
-            if status == "idle" and int(getattr(state, "rounds", 0) or 0) > 0:
+            if (status == "idle" and int(getattr(state, "rounds", 0) or 0) > 0
+                    and background_status in {
+                        BACKGROUND_UNOBSERVED, BACKGROUND_CLEAR,
+                    }):
                 status = "done"
         # 没有工具动作的纯文字 end_turn 没有完成确认计时器，tracker 会一直
         # 停在 waiting_input。只让这张显示卡沿用完成 grace 期后退场，不改
@@ -462,6 +603,9 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
             status == "waiting"
             and getattr(state, "waiting_kind", "") == "input"
             and getattr(state, "last_round", None) is None
+            and background_status in {
+                BACKGROUND_UNOBSERVED, BACKGROUND_CLEAR,
+            }
             and elapsed > IDLE_AFTER_SECONDS
         )
         close_cause = str(getattr(state, "close_cause", "") or "unknown")
@@ -476,6 +620,9 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
             and now - float(stopped_at) > retention[close_cause])
         if not rows and (stopped_expired or stale_text_waiting
                          or (status in ("idle", "done")
+                             and background_status in {
+                                 BACKGROUND_UNOBSERVED, BACKGROUND_CLEAR,
+                             }
                              and elapsed > IDLE_AFTER_SECONDS)):
             # 什么都不做的会话不占版面。**但 grace 期内的 done 要留**——
             # 那 300 秒就是"完成后还能看见一会儿"，不需要另造计时器。
@@ -488,7 +635,19 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
             resume=_resume_command(key[0], key[1]),
             waiting_kind=str(getattr(state, "waiting_kind", "") or ""),
             close_cause=close_cause,
+            background_status=background_status,
         ))
+
+    hidden = 0
+    if dismissals:
+        visible: list[SessionCard] = []
+        for card in cards:
+            dismissal = dismissals.get((card.agent, card.session))
+            if dismissal is not None and hub_dismissal_hides(card, dismissal, now):
+                hidden += 1
+            else:
+                visible.append(card)
+        cards = visible
 
     # 有待决的排前面；同一档里**风险最高的排最前**，再按等待时间。
     # 面板一次只展开第一张，所以这个顺序就是"先让你看最该看的那张"。
@@ -507,9 +666,10 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
                     for row in card.approvals))
 
     # 已关闭会话仍可见，但不能把仍运行/等待的会话挤出版面。
-    cards.sort(key=lambda c: (c.status == "stopped", not c.waiting,
-                              card_risk(c), -c.elapsed))
-    return tuple(cards[:max_sessions])
+    dormant = {"idle", "done", "stopped"}
+    cards.sort(key=lambda c: (c.status == "stopped", c.status in dormant,
+                              not c.waiting, card_risk(c), -c.elapsed))
+    return tuple(cards if max_sessions is None else cards[:max_sessions])
 
 
 def _clip(text: str) -> str:
@@ -569,9 +729,15 @@ def _doing_now(state: object) -> str:
             continue
         if kind:
             labels.add(activity_label(kind))
-    if not labels:
-        return ""
-    return "正在" + "、".join(sorted(labels))
+    if labels:
+        return "正在" + "、".join(sorted(labels))
+    # running 是状态机已确认的在跑信号；没有未闭环工具调用时只给保守的
+    # 当前任务描述，不借用 round_kinds 冒充“此刻正在做”。
+    light = getattr(state, "light", "")
+    light = str(getattr(light, "value", light) or "")
+    if light == "running":
+        return "正在处理当前任务"
+    return ""
 
 
 def _resume_command(agent: str, session: str) -> str:
@@ -615,11 +781,11 @@ def _elapsed(seconds: float) -> str:
 
 def build_waiting_html(state: WaitingState) -> str:
     """面板正文。**动态内容全部转义**：工具摘要里有命令原文。"""
-    if not state.cards:
+    if not state.cards and not state.hidden_count:
         return ("<section><p class=\"meta\">"
                 "现在没有在跑的编码 Agent 会话。</p></section>")
     head = (f"{state.count} 个审批在等你"
-            if state.count else "在跑的会话")
+            if state.count else "会话动态" if state.cards else "任务卡")
     if state.count and state.oldest_age:
         head += f" · 最久的已等 {_elapsed(state.oldest_age)}"
     # 一次只展开第一张待审批卡（风险最高 / 最旧），其余折成一行。
@@ -634,8 +800,11 @@ def build_waiting_html(state: WaitingState) -> str:
         for index, card in enumerate(state.cards)
     )
     log = _log_html(state.notices)
+    other_hidden = max(0, state.hidden_count - len(state.ignored))
+    recovery = _recovery_html(other_hidden) if other_hidden else ""
+    ignored = _ignored_html(state.ignored) if state.ignored else ""
     return (f"<section><p class=\"head\">{html.escape(head)}</p>"
-            f"{body}{log}</section>")
+            f"{body}{log}{recovery}{ignored}</section>")
 
 
 def _cwd_html(path: str) -> str:
@@ -664,6 +833,14 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
     if card.status == "waiting":
         label = {"input": "等你输入", "plan_review": "计划待审阅",
                  "question": "等你回答"}.get(card.waiting_kind, label)
+    if (not card.approvals and card.status not in {"error", "stopped"}
+            and card.waiting_kind not in {"plan_review", "question", "approval"}):
+        if card.background_status == BACKGROUND_ACTIVE:
+            label, css = "运行中", "run"
+        elif card.background_status == BACKGROUND_SCHEDULED:
+            label, css = "定时唤醒中", "wait"
+        elif card.background_status == BACKGROUND_UNKNOWN:
+            label, css = "结束状态未确认", "wait"
     project = _project_name(card.workspace)
     who = html.escape(project or card.agent or "未知")
     if project and card.agent:
@@ -693,23 +870,51 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
         else:
             risk_badge = ""
         detail = card.doing or card.summary
+        if (not card.approvals and card.background_status == BACKGROUND_ACTIVE
+                and card.waiting_kind not in {
+                    "plan_review", "question", "approval",
+                }):
+            detail = "后台任务仍在运行"
+            if card.doing:
+                detail += f" · {card.doing}"
+        elif (not card.approvals and card.background_status == BACKGROUND_SCHEDULED
+                and card.waiting_kind not in {
+                    "plan_review", "question", "approval",
+                }):
+            detail = "会话正在等待定时唤醒"
+        elif (not card.approvals and card.background_status == BACKGROUND_UNKNOWN
+                and card.waiting_kind not in {
+                    "plan_review", "question", "approval",
+                }):
+            detail = "Claude 未提供可确认的结束状态"
         if not detail and card.waiting_kind == "plan_review":
             detail = "计划已写好 · 回到 Claude Code 审阅"
         elif not detail and card.waiting_kind == "question":
             detail = "有问题 · 回到 Claude Code 回答"
         summary = f" · {html.escape(detail)}" if detail else ""
-        return (
-            f'<div class="session collapsed {css}">'
+        content = (
             f'<p class="who">{who}<span class="badge {css}">{label}</span>'
             f'{risk_badge}<span class="pending">{pending}</span></p>'
-            f'<p class="meta">{summary.lstrip(" ·")}</p></div>'
+            f'<p class="meta">{summary.lstrip(" ·")}</p>'
         )
+        if card.manageable:
+            return (f'<details class="session collapsed manage-menu {css}">'
+                    f'<summary>{content}</summary>{_manage_html(card)}</details>')
+        return f'<div class="session collapsed {css}">{content}</div>'
 
     meta = []
     if card.elapsed:
         meta.append(f"最近动静 {_elapsed(card.elapsed)}前")
     if card.summary:
         meta.append(card.summary)
+    if (not card.approvals
+            and card.waiting_kind not in {"plan_review", "question", "approval"}):
+        if card.background_status == BACKGROUND_ACTIVE:
+            meta.append("后台任务仍在运行")
+        elif card.background_status == BACKGROUND_SCHEDULED:
+            meta.append("会话正在等待定时唤醒")
+        elif card.background_status == BACKGROUND_UNKNOWN:
+            meta.append("Claude 未提供可确认的结束状态")
     meta_html = (f'<p class="meta">{html.escape(" · ".join(meta))}</p>'
                  if meta else "")
     doing_html = (f'<p class="doing">{html.escape(card.doing)}</p>'
@@ -758,11 +963,58 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
         risk_html = '<div class="notice-banner">风险提示：请先确认。</div>'
     else:
         risk_html = ""
-    return (f'<div class="session expanded {css}">'
-            f'<p class="who">{who}'
-            f'<span class="badge {css}">{label}</span></p>'
-            f"{risk_html}{doing_html}{guidance_html}{meta_html}{where_html}"
-            f"{diagnostics_html}{asks}</div>")
+    header = (f'<p class="who">{who}'
+              f'<span class="badge {css}">{label}</span></p>')
+    content = (f"{risk_html}{doing_html}{guidance_html}{meta_html}{where_html}"
+               f"{diagnostics_html}{asks}")
+    if card.manageable:
+        return (f'<details class="session expanded manage-menu {css}">'
+                f'<summary>{header}</summary>{content}{_manage_html(card)}</details>')
+    return f'<div class="session expanded {css}">{header}{content}</div>'
+
+
+def _manage_html(card: SessionCard) -> str:
+    if not card.manageable:
+        return ""
+    close_id = _card_action_id(card, "close")
+    snooze_id = _card_action_id(card, "snooze")
+    return (
+        '<div class="row manage">'
+        f'<button data-neko-action="{close_id}">关闭卡片</button>'
+        f'<button data-neko-action="{snooze_id}">忽视 {HUB_SNOOZE_SECONDS // 60} 分钟</button>'
+        '<span class="pending">仅隐藏显示，不终止会话或抑制通知</span></div>'
+    )
+
+
+def _recovery_html(hidden_count: int) -> str:
+    return (
+        '<details class="recovery">'
+        f'<summary>已关闭或忽视 {hidden_count} 张卡片；会话与通知不受影响。</summary>'
+        f'<div class="row"><button data-neko-action="{HUB_RESTORE_ACTION}">'
+        '撤销并恢复</button></div></details>'
+    )
+
+
+def _ignored_html(cards: tuple[IgnoredCard, ...]) -> str:
+    rows = []
+    for card in cards:
+        action_id = _session_action_id(card.agent, card.session, "restore")
+        detail = (f'<p class="meta">{html.escape(card.detail)}</p>'
+                  if card.detail else "")
+        rows.append(
+            '<div class="ignored-item">'
+            f'<p class="who">{html.escape(card.title)}'
+            f'<span class="badge idle">{html.escape(card.status)}</span>'
+            f'<span class="pending">剩余 {card.remaining_minutes} 分钟</span></p>'
+            f'{detail}<div class="row">'
+            f'<button data-neko-action="{action_id}">恢复这张</button></div></div>'
+        )
+    return (
+        f'<details class="ignored"><summary>已忽视但仍在运行 · {len(cards)} 张</summary>'
+        + "".join(rows)
+        + f'<div class="row"><button data-neko-action="{HUB_RESTORE_ACTION}">'
+        '全部恢复</button></div></details>'
+    )
 
 
 def _ask_html(row: ApprovalRow) -> str:
@@ -796,16 +1048,35 @@ def _log_html(notices: tuple[str, ...]) -> str:
     if not notices:
         return ""
     items = "".join(f"<li>{html.escape(line)}</li>" for line in notices)
-    return (f'<div class="log">最近发生<ul>{items}</ul></div>')
+    return (f'<details class="log"><summary>最近发生 · {len(notices)}</summary>'
+            f'<ul>{items}</ul></details>')
 
 
 def build_waiting_actions(state: WaitingState) -> dict[str, dict[str, object]]:
     """整个面板的按钮映射。**每个按钮带各自那条的 request_id。**"""
     out: dict[str, dict[str, object]] = {}
-    if not state.cards or not state.cards[0].waiting:
-        return out
-    for row in state.cards[0].approvals:
-        out.update(row.buttons)
+    if state.hidden_count:
+        out[HUB_RESTORE_ACTION] = {
+            "entry": HUB_RESTORE_ACTION, "args": {}, "label": "撤销并恢复",
+        }
+    for card in state.ignored:
+        out[_session_action_id(card.agent, card.session, "restore")] = {
+            "entry": HUB_RESTORE_CARD_ENTRY,
+            "args": {"agent": card.agent, "session": card.session},
+            "label": "恢复这张",
+        }
+    for card in state.cards:
+        if not card.manageable:
+            continue
+        for mode in ("close", "snooze"):
+            out[_card_action_id(card, mode)] = {
+                "entry": HUB_DISMISS_ENTRY,
+                "args": {"agent": card.agent, "session": card.session, "mode": mode},
+                "label": "关闭卡片" if mode == "close" else f"忽视 {HUB_SNOOZE_SECONDS // 60} 分钟",
+            }
+    if state.cards and state.cards[0].waiting:
+        for row in state.cards[0].approvals:
+            out.update(row.buttons)
     return out
 
 
@@ -814,5 +1085,9 @@ def build_waiting_summary(state: WaitingState) -> str:
     if state.count:
         return (f"{state.count} 个审批在等你 · 最久的已等 "
                 f"{_elapsed(state.oldest_age)}")
+    if state.ignored and not state.cards:
+        return f"{len(state.ignored)} 个已忽视会话仍在运行"
+    if state.hidden_count and not state.cards:
+        return f"{state.hidden_count} 张卡片已关闭或忽视"
     running = sum(card.status == "running" for card in state.cards)
     return f"{running} 个会话在跑" if running else "没有在跑的会话"

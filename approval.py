@@ -91,6 +91,7 @@ from .adapters.codex import AGENT_CODEX
 from .agent_intent import tool_input_digest
 from .allowrules import SCOPE_ALWAYS, SCOPE_SESSION, AllowRules, rule_key
 from .auto_review import REVIEW_MAX_COMMAND_CHARS
+from .background import background_snapshot
 
 # redact 只有一份，在 broadcast 里（A 批 A4：三条出口共用一套形状）。
 # 审批自己不再长第二套——两套脱敏规则等于没有规则。
@@ -360,6 +361,7 @@ AUTHORIZATION_FOOTER = (
 
 HOOK_PATH = "/hook/permission"
 SESSION_END_PATH = "/hook/session-end"
+STOP_PATH = "/hook/stop"
 # 探活端点。中继转发之前先打这里；插件没起来时中继据此交还原生权限流程。
 HEALTH_PATH = "/health"
 MAX_BODY_BYTES = 256 * 1024
@@ -3358,9 +3360,11 @@ class ApprovalGateway:
                  judge: Any = None,
                  reviewer: Any = None,
                  relay_token: str | None = None,
-                 session_end_handler: Any = None) -> None:
+                 session_end_handler: Any = None,
+                 stop_handler: Any = None) -> None:
         self._logger = logger
         self._session_end_handler = session_end_handler
+        self._stop_handler = stop_handler
         self._port = int(port)
         self._timeout_seconds = float(timeout_seconds)
         self._retention_seconds = float(retention_seconds)
@@ -4520,7 +4524,7 @@ class _HookHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802  标准库命名
         path = self.path.split("?", 1)[0]
-        if path not in (HOOK_PATH, SESSION_END_PATH):
+        if path not in (HOOK_PATH, SESSION_END_PATH, STOP_PATH):
             self._respond(404, {"ok": False, "reason": "not_found"})
             return
         if self.gateway._relay_auth_required:
@@ -4531,6 +4535,9 @@ class _HookHandler(BaseHTTPRequestHandler):
                 return
         if path == SESSION_END_PATH:
             self._handle_session_end()
+            return
+        if path == STOP_PATH:
+            self._handle_stop()
             return
         # 挂起数量有上限（见 MAX_INFLIGHT）。拿不到额度就回 503：
         # 中继把 503 当"插件没有决定"，于是交还原生权限流程——
@@ -4570,6 +4577,33 @@ class _HookHandler(BaseHTTPRequestHandler):
         if self.gateway._session_end_handler is not None:
             self.gateway._session_end_handler(  # noqa: SLF001  同类回调边界
                 AGENT_CLAUDE_CODE, session, reason[:64])
+        self._respond(200, {"ok": True})
+
+    def _handle_stop(self) -> None:
+        """接收 Claude Stop 的后台任务快照；不占审批额度，不返回控制决定。"""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > MAX_BODY_BYTES:
+            self._respond(400, {"ok": False, "reason": "bad_length"})
+            return
+        try:
+            payload = json.loads(self.rfile.read(length))
+        except (ValueError, OSError):
+            self._respond(400, {"ok": False, "reason": "bad_json"})
+            return
+        if not isinstance(payload, dict):
+            self._respond(400, {"ok": False, "reason": "bad_json"})
+            return
+        session = str(payload.get("session_id") or "").strip()
+        if not session or len(session) > 128:
+            self._respond(400, {"ok": False, "reason": "bad_session"})
+            return
+        status, tasks, crons = background_snapshot(payload)
+        if self.gateway._stop_handler is not None:
+            self.gateway._stop_handler(  # noqa: SLF001  同类回调边界
+                AGENT_CLAUDE_CODE, session, status, tasks, crons)
         self._respond(200, {"ok": True})
 
     def _handle_post(self) -> None:

@@ -105,6 +105,9 @@ class _Host:
     def _drain_session_ends(self) -> None:
         return None
 
+    def _drain_stop_events(self) -> None:
+        return None
+
     def _record_gate_stopped(self) -> None:
         return None
 

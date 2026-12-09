@@ -313,6 +313,16 @@ def test_session_short_id_is_eight_chars() -> None:
 # ── 直通字段 ─────────────────────────────────────────────────────────────
 
 
+def test_nested_claude_hook_health_passes_through_unchanged() -> None:
+    hook = {
+        "state": "ok", "tone": "success", "title": "审批", "detail": "",
+        "action": None,
+        "session_end": {"state": "missing", "tone": "warning"},
+        "stop": {"state": "ok", "tone": "success"},
+    }
+    assert _base(hook=hook)["hook"] == hook
+
+
 def test_settings_fields_pass_through_unchanged() -> None:
     state = _base(
         explain_verbosity="detailed",

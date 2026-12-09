@@ -25,9 +25,15 @@ from plugin.plugins.agent_deskmate.hookhealth import (
     SERVICE_DOWN,
     classify_hook,
     classify_session_end_hook,
+    classify_stop_hook,
     refine_with_relay,
 )
-from plugin.plugins.agent_deskmate.hooksetup import RELAY_INTERPRETER, relay_command_for
+from plugin.plugins.agent_deskmate.hooksetup import (
+    RELAY_INTERPRETER,
+    SESSION_END_MARKER,
+    STOP_MARKER,
+    relay_command_for,
+)
 
 TARGET = r"C:\Users\test\.claude\settings.json"
 
@@ -266,6 +272,40 @@ def test_session_end_health_is_separate_from_approval_health() -> None:
     missing = classify_session_end_hook(None, target=TARGET, expected_port=48921)
     assert missing.state == MISSING
     assert missing.tone == "warning"
+    script = "C:/relay.py"
+    command = relay_command_for(
+        RELAY_INTERPRETER, script, 48921, marker=SESSION_END_MARKER)
     connected = classify_session_end_hook(
-        {"port": 48921}, target=TARGET, expected_port=48921)
+        {"kind": "command", "script": script, "port": 48921,
+         "command": command},
+        target=TARGET, expected_port=48921)
     assert connected.state == OK
+
+
+def test_stop_health_requires_its_own_marker_and_current_port() -> None:
+    missing = classify_stop_hook(None, target=TARGET, expected_port=48921)
+    assert missing.state == MISSING
+    assert missing.action == "hook_install"
+
+    script = "C:/relay.py"
+    current = relay_command_for(
+        RELAY_INTERPRETER, script, 48921, marker=STOP_MARKER)
+    connected = classify_stop_hook(
+        {"kind": "command", "script": script, "port": 48921,
+         "command": current},
+        target=TARGET, expected_port=48921)
+    assert connected.state == OK
+
+    wrong_marker = relay_command_for(
+        RELAY_INTERPRETER, script, 48921, marker=SESSION_END_MARKER)
+    stale = classify_stop_hook(
+        {"kind": "command", "script": script, "port": 48921,
+         "command": wrong_marker},
+        target=TARGET, expected_port=48921)
+    assert stale.state == COMMAND_OUTDATED
+
+    wrong_port = classify_stop_hook(
+        {"kind": "command", "script": script, "port": 5000,
+         "command": current},
+        target=TARGET, expected_port=48921)
+    assert wrong_port.state == PORT_MISMATCH
