@@ -51,9 +51,10 @@ def test_active_sessions_sort_ahead_of_newer_dormant_sessions() -> None:
 
 def test_compact_css_keeps_stability_and_narrow_screen_fallback() -> None:
     assert "section { padding: 8px;" in WAITING_CSS
-    assert "max-height: min(560px, 58vh)" in WAITING_CSS
+    assert "max-height: min(560px, 58vh)" not in WAITING_CSS
+    assert "overflow-y: visible" in WAITING_CSS
     assert "max-height: 3.6em" in WAITING_CSS
-    assert "max-height: min(360px, 42vh)" in WAITING_CSS
+    assert "max-height: min(360px, 42vh)" not in WAITING_CSS
     assert "text-overflow: ellipsis" in WAITING_CSS
     assert "@media (max-width: 420px)" in WAITING_CSS
     assert "scrollbar-gutter: stable" in WAITING_CSS

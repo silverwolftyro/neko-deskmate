@@ -127,9 +127,8 @@ WAITING_RETRY_SECONDS = 30.0
 WAITING_CSS = """
 html, body { overflow-y: auto; scrollbar-gutter: stable; }
 section { padding: 8px; font-size: 13px; line-height: 1.4; max-width: 100%;
-          max-height: min(560px, 58vh);
           width: 100%; box-sizing: border-box; overflow-x: hidden;
-          overflow-y: auto; scrollbar-gutter: stable;
+          overflow-y: visible;
           overflow-wrap: anywhere; word-break: break-word;
           color: var(--neko-popup-text, #333); }
 .head { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; }
@@ -140,8 +139,8 @@ section { padding: 8px; font-size: 13px; line-height: 1.4; max-width: 100%;
            max-width: 100%; width: 100%; min-width: 0; box-sizing: border-box;
            overflow-x: hidden; overflow-wrap: anywhere;
            word-break: break-word; }
-.session.expanded { max-height: 360px; max-height: min(360px, 42vh);
-                    overflow: auto; scrollbar-gutter: stable; }
+.session.expanded { max-height: 360px; overflow: auto;
+                    scrollbar-gutter: stable; }
 .session.collapsed { padding: 5px 9px; }
 .session.collapsed:not(details) { display: flex; align-items: center; gap: 8px; }
 .session.collapsed > summary { display: flex; align-items: center; gap: 8px;
