@@ -225,6 +225,7 @@ from .waiting_view import (
     build_waiting_actions,
     build_waiting_html,
     build_waiting_summary,
+    normalize_stopped_retention,
     session_cards,
 )
 from .warncount import COUNTS_FILENAME
@@ -489,6 +490,17 @@ class NotificationSettingsUpdate(BaseModel):
     voice: bool | None = Field(default=None, strict=True)
 
 
+class HubCardSettingsUpdate(BaseModel):
+    """Hub 已关闭卡片保留时长；未提供的字段保持不变。"""
+
+    closed_user_exit_seconds: int | None = Field(
+        default=None, strict=True, ge=0, le=86400)
+    closed_session_clear_seconds: int | None = Field(
+        default=None, strict=True, ge=0, le=86400)
+    closed_unknown_seconds: int | None = Field(
+        default=None, strict=True, ge=0, le=86400)
+
+
 class StatusReply(BaseModel):
     """status 入口的输出契约。返回模型实例，不要返回 dict。"""
 
@@ -602,6 +614,17 @@ def _to_number(value: object, default: float) -> float:
     except (TypeError, ValueError):
         return default
     return result if result == result else default
+
+
+def _hub_card_retention(config: dict[str, Any]) -> dict[str, float]:
+    """读取 Hub 已关闭卡片的三档保留时长；坏值由纯函数退回默认。"""
+    progress = config.get("progress")
+    section = progress if isinstance(progress, dict) else {}
+    return normalize_stopped_retention({
+        "user_exit": section.get("closed_user_exit_seconds"),
+        "session_clear": section.get("closed_session_clear_seconds"),
+        "unknown": section.get("closed_unknown_seconds"),
+    })
 
 
 def _to_bool(value: object, default: bool) -> bool:
@@ -2150,10 +2173,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
         """把 HTTP 线程收到的 SessionEnd 在 poll 线程应用到状态机。"""
         while True:
             try:
-                agent, session, _reason, at = self._session_end_queue.get_nowait()
+                agent, session, reason, at = self._session_end_queue.get_nowait()
             except queue.Empty:
                 return
-            self._tracker.stop(agent, session, at)
+            self._tracker.stop(agent, session, at, reason=reason)
 
     def _event_key(self, event: UnifiedEvent) -> str:
         """生产事件由适配器给稳定 ID；旧桩/缺字段时才用元数据回退。"""
@@ -2675,8 +2698,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
         if self._tracker is not None:
             tracker_sessions = list(self._tracker.sessions())
         state = WaitingState(
-            cards=session_cards(approvals=self._approval.snapshot(),
-                                sessions=tracker_sessions, now=now),
+            cards=session_cards(
+                approvals=self._approval.snapshot(),
+                sessions=tracker_sessions, now=now,
+                stopped_retention=_hub_card_retention(
+                    getattr(self, "_last_config", {}) or {})),
             notices=tuple(self._recent_notice_lines()),
         )
         signature = state.signature()
@@ -3834,6 +3860,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
                       if isinstance(config.get("auto_review"), dict) else {})
         progress_cfg = (config.get("progress")
                         if isinstance(config.get("progress"), dict) else {})
+        card_retention = _hub_card_retention(config)
 
         roots = _mine_roots(config)
         api_key_set = _has_model_key(config)
@@ -3900,6 +3927,9 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 "boundary_notify": _to_bool(progress_cfg.get("boundary_notify"), True),
                 "failure_profile": str(progress_cfg.get("failure_profile") or "light"),
                 "voice": _to_bool(progress_cfg.get("voice"), True),
+                "closed_user_exit_seconds": card_retention["user_exit"],
+                "closed_session_clear_seconds": card_retention["session_clear"],
+                "closed_unknown_seconds": card_retention["unknown"],
             },
             auto_review_enabled=_to_bool(review_cfg.get("enabled"), False),
             broadcast_review_stats={
@@ -4233,6 +4263,48 @@ class AgentDeskmatePlugin(NekoPluginBase):
         self._sync_tracker_config(config)
         self.logger.info("通知设置已保存")
         return Ok({"message": "已保存，下一次播报生效。"})
+
+    @ui.action(id="settings_set_hub_cards",
+               label=tr("entry.settings_set_hub_cards.name", default="保存任务卡设置"))
+    @plugin_entry(
+        id="settings_set_hub_cards",
+        name=tr("entry.settings_set_hub_cards.name", default="保存任务卡设置"),
+        description=tr(
+            "entry.settings_set_hub_cards.description",
+            default="调整已关闭会话卡片在任务卡 Hub 中的保留时长。",
+        ),
+        params=HubCardSettingsUpdate,
+    )
+    async def settings_set_hub_cards(
+            self, params: HubCardSettingsUpdate, _ctx: dict | None = None):
+        """保存关闭卡片保留时长；不重建 tracker，不丢已有会话状态。"""
+        updates = {
+            "closed_user_exit_seconds": params.closed_user_exit_seconds,
+            "closed_session_clear_seconds": params.closed_session_clear_seconds,
+            "closed_unknown_seconds": params.closed_unknown_seconds,
+        }
+        try:
+            for name, value in updates.items():
+                if value is not None:
+                    await self.config.set(f"agent_deskmate.progress.{name}",
+                                          value, timeout=5.0)
+        except Exception as exc:
+            self.logger.error("写任务卡设置失败：{}", type(exc).__name__)
+            return Err(SdkError("保存失败：{}".format(type(exc).__name__)))
+
+        # config.set 不触发宿主的 config_change；保留设置由下一次
+        # _sync_waiting_view 现读 _last_config，因此只同步这份内存配置。
+        config = getattr(self, "_last_config", {}) or {}
+        progress = config.get("progress")
+        if not isinstance(progress, dict):
+            progress = {}
+            config["progress"] = progress
+        for name, value in updates.items():
+            if value is not None:
+                progress[name] = value
+        self._last_config = config
+        self.logger.info("任务卡保留时长已保存")
+        return Ok({"message": "已保存，下一次任务卡刷新生效。"})
 
     @ui.action(id="settings_set_explain_context",
                label=tr("entry.settings_set_explain_context.name",

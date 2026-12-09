@@ -209,3 +209,67 @@ def test_broadcast_review_accepts_valid_shared_connection() -> None:
     result = asyncio.run(host.settings_set_broadcast_review(True))
     assert host.config.values["agent_deskmate.auto_review.enabled"] is True
     assert "已保存" in str(result)
+
+
+# ── panel_context / _hub_card_retention 浮点值回归 ──────────────────────────
+
+
+def test_hub_card_retention_values_are_floats() -> None:
+    """panel_context 返回的三档保留时长必须是 float，不可是 int。"""
+    from plugin.plugins.agent_deskmate import _hub_card_retention
+
+    result = _hub_card_retention({})
+    assert isinstance(result["user_exit"], float)
+    assert isinstance(result["session_clear"], float)
+    assert isinstance(result["unknown"], float)
+    assert result["user_exit"] == 15.0
+    assert result["session_clear"] == 60.0
+    assert result["unknown"] == 300.0
+
+
+def test_hub_card_retention_partial_config_returns_floats() -> None:
+    """部分配置时，未提供的字段回默认（float），已提供字段也转 float。"""
+    from plugin.plugins.agent_deskmate import _hub_card_retention
+
+    result = _hub_card_retention({
+        "progress": {"closed_user_exit_seconds": 30}
+    })
+    assert isinstance(result["user_exit"], float)
+    assert result["user_exit"] == 30.0
+    assert isinstance(result["session_clear"], float)
+    assert result["session_clear"] == 60.0  # default
+    assert isinstance(result["unknown"], float)
+    assert result["unknown"] == 300.0  # default
+
+
+# ── _hub_card_retention 回归 ──────────────────────────────────────────
+
+
+def test_panel_context_notifications_are_floats() -> None:
+    """panel_context 的 notifications.closed_* 字段必须是 float，不能是 int。"""
+    from plugin.plugins.agent_deskmate import _hub_card_retention
+
+    config = {
+        "progress": {
+            "closed_user_exit_seconds": 15,
+            "closed_session_clear_seconds": 60,
+            "closed_unknown_seconds": 300,
+        }
+    }
+    result = _hub_card_retention(config)
+    assert result == {"user_exit": 15.0, "session_clear": 60.0, "unknown": 300.0}
+    for key, value in result.items():
+        assert isinstance(value, float), (
+            f"{key} should be float, got {type(value).__name__}"
+        )
+
+
+def test_normalize_stopped_retention_importable() -> None:
+    from plugin.plugins.agent_deskmate.waiting_view import (
+        DEFAULT_STOPPED_RETENTION_SECONDS,
+        normalize_stopped_retention,
+    )
+
+    result = normalize_stopped_retention({})
+    assert result == dict(DEFAULT_STOPPED_RETENTION_SECONDS)
+    assert all(isinstance(v, float) for v in result.values())

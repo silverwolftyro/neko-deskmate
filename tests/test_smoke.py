@@ -97,6 +97,7 @@ def test_events_registered() -> None:
         # 用户够不着——而它管的正是最侵入的那种输出。
         "settings_set_voice",
         "settings_set_notifications", "settings_set_model_connection",
+        "settings_set_hub_cards",
         "view_probe", "view_probe_decide", "view_probe_close",
     }, sorted(registered)
     assert registered["startup"].event_type == "lifecycle"
@@ -131,7 +132,8 @@ def test_settings_actions_are_exposed_to_hosted_ui() -> None:
     """设置页按钮必须同时是 UI action；只有 plugin_entry 会变成「点了没反应」。"""
     module = __import__("plugin.plugins.agent_deskmate", fromlist=["*"])
     cls = module.AgentDeskmatePlugin
-    for entry in ("model_test", "settings_set_model_connection", "settings_set_notifications"):
+    for entry in ("model_test", "settings_set_model_connection",
+                  "settings_set_notifications", "settings_set_hub_cards"):
         meta = getattr(getattr(cls, entry), "__neko_ui_action__", None)
         assert meta and meta.get("id") == entry, f"{entry} 未注册为 UI action"
 

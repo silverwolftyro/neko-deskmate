@@ -186,6 +186,9 @@ type DeskmateState = {
     boundary_notify?: boolean
     failure_profile?: string
     voice?: boolean
+    closed_user_exit_seconds?: number
+    closed_session_clear_seconds?: number
+    closed_unknown_seconds?: number
   }
   session_count?: number
   last_broadcast_at?: number
@@ -277,6 +280,19 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   // 通知设置。
   const [savingNotifications, setSavingNotifications] = useLocalState("saving_notifications", false)
   const [savingVoice, setSavingVoice] = useLocalState("saving_voice", false)
+  const [savingHubCards, setSavingHubCards] = useLocalState("saving_hub_cards", false)
+  const [closedUserExitDraft, setClosedUserExitDraft] = useLocalState(
+    "closed_user_exit_draft",
+    String(state.notifications?.closed_user_exit_seconds ?? 15),
+  )
+  const [closedSessionClearDraft, setClosedSessionClearDraft] = useLocalState(
+    "closed_session_clear_draft",
+    String(state.notifications?.closed_session_clear_seconds ?? 60),
+  )
+  const [closedUnknownDraft, setClosedUnknownDraft] = useLocalState(
+    "closed_unknown_draft",
+    String(state.notifications?.closed_unknown_seconds ?? 300),
+  )
 
   const hasAction = (id: string): boolean =>
     (props.actions || []).some(
@@ -325,6 +341,16 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   useEffect(() => {
     loadCodexStatus()
   }, [running])
+
+  useEffect(() => {
+    setClosedUserExitDraft(String(state.notifications?.closed_user_exit_seconds ?? 15))
+    setClosedSessionClearDraft(String(state.notifications?.closed_session_clear_seconds ?? 60))
+    setClosedUnknownDraft(String(state.notifications?.closed_unknown_seconds ?? 300))
+  }, [
+    state.notifications?.closed_user_exit_seconds,
+    state.notifications?.closed_session_clear_seconds,
+    state.notifications?.closed_unknown_seconds,
+  ])
 
   const onSendTestCard = async () => {
     setSendingTestCard(true)
@@ -594,6 +620,36 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       toast.error(String(err && err.message ? err.message : err))
     } finally {
       setSavingNotifications(false)
+    }
+  }
+
+  const onSaveHubCards = async () => {
+    const drafts = [closedUserExitDraft, closedSessionClearDraft, closedUnknownDraft]
+    const values = drafts.map((value) => Number(value))
+    if (drafts.some((value) => value.trim() === "")
+        || values.some((value) => !Number.isInteger(value) || value < 0 || value > 86400)) {
+      toast.error(t("panel.settings.hub_cards_invalid", {
+        defaultValue: "请输入 0 到 86400 之间的整数秒。",
+      }))
+      return
+    }
+    setSavingHubCards(true)
+    try {
+      await props.api.call(
+        "settings_set_hub_cards",
+        {
+          closed_user_exit_seconds: values[0],
+          closed_session_clear_seconds: values[1],
+          closed_unknown_seconds: values[2],
+        },
+        { userInitiated: true },
+      )
+      await props.api.refresh()
+      toast.success(t("panel.settings.saved", { defaultValue: "已保存" }))
+    } catch (err: any) {
+      toast.error(String(err && err.message ? err.message : err))
+    } finally {
+      setSavingHubCards(false)
     }
   }
 
@@ -1223,6 +1279,52 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
           ) : null}
         </Stack>
       </Card>
+
+      {hasAction("settings_set_hub_cards") ? (
+        <Card title={t("panel.settings.hub_cards", { defaultValue: "任务卡" })}>
+          <Stack gap="sm">
+            <Text>
+              {t("panel.settings.hub_cards_help", {
+                defaultValue: "调整已关闭卡片在任务卡 Hub 中保留多久。0 表示下次刷新立即隐藏；待决审批仍会保留卡片。",
+              })}
+            </Text>
+            <Field
+              label={t("panel.settings.closed_user_exit_seconds", { defaultValue: "用户退出 / 登出后保留（秒）" })}
+            >
+              <Input
+                value={closedUserExitDraft}
+                disabled={!running || savingHubCards}
+                onChange={(value: string) => setClosedUserExitDraft(value)}
+              />
+            </Field>
+            <Field
+              label={t("panel.settings.closed_session_clear_seconds", { defaultValue: "清空会话后保留（秒）" })}
+            >
+              <Input
+                value={closedSessionClearDraft}
+                disabled={!running || savingHubCards}
+                onChange={(value: string) => setClosedSessionClearDraft(value)}
+              />
+            </Field>
+            <Field
+              label={t("panel.settings.closed_unknown_seconds", { defaultValue: "结束原因不明时保留（秒）" })}
+            >
+              <Input
+                value={closedUnknownDraft}
+                disabled={!running || savingHubCards}
+                onChange={(value: string) => setClosedUnknownDraft(value)}
+              />
+            </Field>
+            <Button
+              tone="primary"
+              disabled={!running || savingHubCards}
+              onClick={onSaveHubCards}
+            >
+              {t("panel.settings.save_hub_cards", { defaultValue: "保存任务卡设置" })}
+            </Button>
+          </Stack>
+        </Card>
+      ) : null}
 
       <Card title={t("panel.settings.ai", { defaultValue: "AI 解释（可选）" })}>
         <Stack gap="sm">

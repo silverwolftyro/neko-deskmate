@@ -108,6 +108,20 @@ class TrackerConfig:
 DEFAULT_CONFIG = TrackerConfig()
 
 
+def classify_session_end_reason(reason: object) -> str:
+    """把 SessionEnd 原因收敛成 Hub 清理用的内部枚举。
+
+    只认明确原因；缺失、``other`` 和未来新增值都按 unknown 保守处理。
+    原始 reason 不进入状态或卡片，避免把协议细节当成展示内容。
+    """
+    value = str(reason or "").strip().lower()
+    if value in {"prompt_input_exit", "logout"}:
+        return "user_exit"
+    if value == "clear":
+        return "session_clear"
+    return "unknown"
+
+
 # ── 通知 ────────────────────────────────────────────────────────────────
 
 @dataclass(frozen=True)
@@ -166,6 +180,10 @@ class SessionState:
     session: str
     workspace: str | None = None
     light: Light = Light.IDLE
+    # SessionEnd 的关闭时刻与原因。保留原因而不保留原始 reason，Hub 才能
+    # 对“用户退出 / 清会话 / 未知结束”实行不同保留时长。
+    stopped_at: float | None = None
+    close_cause: str = "unknown"
     last_event_at: float = 0.0
     # 最后一次**真实活动**的时刻（2026-11-29 加）。与 last_event_at 的分别：
     # 后者被任何角色的事件刷新（含网关行），前者只被 action / outcome 刷新。
@@ -514,7 +532,8 @@ class ProgressTracker:
         for key in stale:
             del self._sessions[key]
 
-    def stop(self, agent: str, session: str, at: float) -> bool:
+    def stop(self, agent: str, session: str, at: float,
+             reason: object = "") -> bool:
         """SessionEnd：会话已关闭，清理所有会在超时后误报的未结状态。"""
         state = self._sessions.get((agent, session))
         if state is None:
@@ -523,8 +542,15 @@ class ProgressTracker:
             state = SessionState(agent=agent, session=session)
             self._sessions[(agent, session)] = state
         elif state.light is Light.STOPPED:
+            # 重复结束不重置保留期；后来的明确原因可以把 unknown 升级，
+            # 但未知重复事件不能把明确原因降级。
+            cause = classify_session_end_reason(reason)
+            if state.close_cause == "unknown" and cause != "unknown":
+                state.close_cause = cause
             return False
         state.light = Light.STOPPED
+        state.stopped_at = at
+        state.close_cause = classify_session_end_reason(reason)
         state.last_event_at = max(state.last_event_at, at)
         state.open_actions.clear()
         state.unclosed_reported.clear()

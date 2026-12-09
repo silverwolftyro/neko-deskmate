@@ -52,7 +52,11 @@ from plugin.plugins.agent_deskmate.events import (
 )
 from plugin.plugins.agent_deskmate.gated import GatedFailureLog
 from plugin.plugins.agent_deskmate.progress import ROLE_BOUNDARY, Light, Role
-from plugin.plugins.agent_deskmate.tracker import Notice, ProgressTracker, TrackerConfig
+from plugin.plugins.agent_deskmate.tracker import (
+    Notice,
+    ProgressTracker,
+    TrackerConfig,
+)
 
 AGENT = "claude-code"
 
@@ -1397,3 +1401,41 @@ def test_failure_profile_is_read_and_bad_values_fall_back_to_light() -> None:
     assert _tracker_config({"failure_profile": "medium"}).failure_profile == "medium"
     assert _tracker_config({"failure_profile": "heavy"}).failure_profile == "heavy"
     assert _tracker_config({"failure_profile": "loud"}).failure_profile == "light"
+
+
+# ── I. _drain_session_ends 把队列 reason 传给 tracker.stop ─────────────────
+
+
+def test_drain_session_ends_passes_reason_to_tracker() -> None:
+    """端到端：HTTP 线程塞进队列的 reason 原样传到 tracker.stop。"""
+    host = _Host()
+    at = _now()
+    host._session_end_queue.put(("claude-code", "s1", "logout", at))   # noqa: SLF001
+    host._drain_session_ends()                                         # noqa: SLF001
+    state = host._tracker.state_of("claude-code", "s1")               # noqa: SLF001
+    assert state is not None
+    assert state.light is Light.STOPPED
+    assert state.stopped_at == at
+    assert state.close_cause == "user_exit"
+
+
+def test_drain_session_ends_handles_unknown_reason() -> None:
+    """unknown / 缺失 / 空白都能安全穿过队列，不炸 poll 线程。"""
+    host = _Host()
+    host._session_end_queue.put(("claude-code", "s1", "other", _now()))   # noqa: SLF001
+    host._session_end_queue.put(("claude-code", "s2", "", _now()))        # noqa: SLF001
+    host._session_end_queue.put(("claude-code", "s3", None, _now()))      # noqa: SLF001
+    host._drain_session_ends()                                            # noqa: SLF001
+    for sid, expected_cause in [("s1", "unknown"), ("s2", "unknown"),
+                                 ("s3", "unknown")]:
+        s = host._tracker.state_of("claude-code", sid)                    # noqa: SLF001
+        assert s is not None
+        assert s.close_cause == expected_cause
+        assert s.light is Light.STOPPED
+
+
+def test_drain_session_ends_empty_queue_is_a_noop() -> None:
+    """空队列直接返回，不建任何状态。"""
+    host = _Host()
+    host._drain_session_ends()                                         # noqa: SLF001
+    assert host._tracker.counts()["stopped"] == 0                      # noqa: SLF001

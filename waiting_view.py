@@ -67,6 +67,30 @@ TITLE = "同桌猫 · 任务卡"
 #: 默认值同义——"多久没动静算结束"只该有一个判据。
 IDLE_AFTER_SECONDS = 300.0
 
+#: 已关闭卡片的默认保留时长。用户可在设置面板逐项调整；0 表示立即隐藏。
+DEFAULT_STOPPED_RETENTION_SECONDS = {
+    "user_exit": 15.0,
+    "session_clear": 60.0,
+    "unknown": IDLE_AFTER_SECONDS,
+}
+STOPPED_RETENTION_MAX_SECONDS = 86400.0
+
+
+def normalize_stopped_retention(values: object) -> dict[str, float]:
+    """收敛关闭保留配置；坏值退回默认，合法值限制在 0..24 小时。"""
+    source = values if isinstance(values, dict) else {}
+    result: dict[str, float] = {}
+    for cause, default in DEFAULT_STOPPED_RETENTION_SECONDS.items():
+        try:
+            value = float(str(source.get(cause, default)).strip())
+        except (TypeError, ValueError):
+            value = default
+        if value != value or value in (float("inf"), float("-inf")):
+            value = default
+        result[cause] = min(STOPPED_RETENTION_MAX_SECONDS, max(0.0, value))
+    return result
+
+
 #: 一个视图里最多几个会话。再多就截断——这个面板是"看一眼现在什么情况"，
 #: 不是监控墙。真有人同时开十几个会话，他需要的是另一个工具。
 MAX_SESSIONS = 5
@@ -277,7 +301,7 @@ class SessionCard:
 
     agent: str
     session: str
-    status: str                 # running / waiting / error / idle / done
+    status: str                 # running / waiting / error / idle / done / stopped
     elapsed: float
     summary: str                # 普通视图的一句确定状态；不含工具统计
     approvals: tuple[ApprovalRow, ...]
@@ -294,6 +318,7 @@ class SessionCard:
     #: 自己复制——总比给一串看不出是谁的 8 位哈希强。
     resume: str = ""
     waiting_kind: str = ""
+    close_cause: str = "unknown"
 
     @property
     def waiting(self) -> bool:
@@ -320,7 +345,8 @@ class SessionCard:
                 # 这三个也必须进签名：它们变了屏幕上那一行就变了
                 # （「正在执行命令」出现/消失、目录换了、命令文案换了），
                 # 不进签名就不会重画——和 0.6.31 修的年龄冻结同一类病。
-                self.doing, self.resume, self.workspace, self.waiting_kind)
+                self.doing, self.resume, self.workspace, self.waiting_kind,
+                self.close_cause)
 
 
 @dataclass(frozen=True)
@@ -359,7 +385,9 @@ class WaitingState:
 # ── 纯函数层：快照 → 面板状态 ──────────────────────────────────────────
 
 def session_cards(*, approvals: list[dict], sessions: list, now: float,
-                  max_sessions: int = MAX_SESSIONS) -> tuple[SessionCard, ...]:
+                  max_sessions: int = MAX_SESSIONS,
+                  stopped_retention: dict[str, float] | None = None,
+) -> tuple[SessionCard, ...]:
     """审批快照 + tracker 会话状态 → 分组后的面板卡。
 
     ``approvals`` 是 ``ApprovalGateway.snapshot()``（已含已了结的，这里只取
@@ -369,6 +397,7 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
     只有一边有的照样显示——在跑但没待决的是大多数，只显示有待决的就把
     这个面板退化成了待办清单，而那正是我们第一版的问题。
     """
+    retention = normalize_stopped_retention(stopped_retention)
     pending: dict[tuple[str, str], list[ApprovalRow]] = {}
     for row in approvals:
         if row.get("state") != "pending":
@@ -435,7 +464,17 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
             and getattr(state, "last_round", None) is None
             and elapsed > IDLE_AFTER_SECONDS
         )
-        if not rows and (stale_text_waiting
+        close_cause = str(getattr(state, "close_cause", "") or "unknown")
+        if close_cause not in DEFAULT_STOPPED_RETENTION_SECONDS:
+            close_cause = "unknown"
+        stopped_at = getattr(state, "stopped_at", None)
+        if stopped_at is None:
+            stopped_at = float(getattr(state, "last_event_at", 0) or 0)
+        # 没有可信停止时刻时宁可留着，不拿“年龄未知”当成“已经过期”。
+        stopped_expired = bool(
+            status == "stopped" and stopped_at and stopped_at > 0
+            and now - float(stopped_at) > retention[close_cause])
+        if not rows and (stopped_expired or stale_text_waiting
                          or (status in ("idle", "done")
                              and elapsed > IDLE_AFTER_SECONDS)):
             # 什么都不做的会话不占版面。**但 grace 期内的 done 要留**——
@@ -448,6 +487,7 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
             doing=_doing_now(state),
             resume=_resume_command(key[0], key[1]),
             waiting_kind=str(getattr(state, "waiting_kind", "") or ""),
+            close_cause=close_cause,
         ))
 
     # 有待决的排前面；同一档里**风险最高的排最前**，再按等待时间。

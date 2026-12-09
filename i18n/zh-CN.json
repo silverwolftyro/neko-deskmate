@@ -161,6 +161,13 @@
   "panel.settings.failure_profile.medium": "中度",
   "panel.settings.failure_profile.heavy": "重度",
   "panel.settings.voice": "语音提醒",
+  "panel.settings.hub_cards": "任务卡",
+  "panel.settings.hub_cards_help": "调整已关闭卡片在任务卡 Hub 中保留多久。0 表示下次刷新立即隐藏；待决审批仍会保留卡片。",
+  "panel.settings.closed_user_exit_seconds": "用户退出 / 登出后保留（秒）",
+  "panel.settings.closed_session_clear_seconds": "清空会话后保留（秒）",
+  "panel.settings.closed_unknown_seconds": "结束原因不明时保留（秒）",
+  "panel.settings.hub_cards_invalid": "请输入 0 到 86400 之间的整数秒。",
+  "panel.settings.save_hub_cards": "保存任务卡设置",
   "panel.settings.ai": "AI 解释（可选）",
   "panel.settings.ai_help": "不配 key 也能用：审批、状态与文字播报不受影响。只有 AI 解释、猫娘复述和自动审查需要模型。",
   "panel.settings.model_configured": "已配置，AI 功能可用",
@@ -187,5 +194,7 @@
   "entry.settings_set_model_connection.description": "只配置一次模型地址、模型名与接口密钥；建议、解释和审查共用。",
   "entry.settings_set_notifications.name": "保存通知设置",
   "entry.settings_set_notifications.description": "完成播报、失败档位与语音提醒。",
+  "entry.settings_set_hub_cards.name": "保存任务卡设置",
+  "entry.settings_set_hub_cards.description": "调整已关闭会话卡片在任务卡 Hub 中的保留时长。",
   "panel.settings.explain_context": "解释时参考任务上下文"
 }

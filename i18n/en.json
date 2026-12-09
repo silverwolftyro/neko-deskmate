@@ -161,6 +161,13 @@
   "panel.settings.failure_profile.medium": "Medium",
   "panel.settings.failure_profile.heavy": "Heavy",
   "panel.settings.voice": "Voice reminders",
+  "panel.settings.hub_cards": "Task cards",
+  "panel.settings.hub_cards_help": "Choose how long closed cards stay in the Hub. 0 hides them on the next refresh; pending approvals still keep their card visible.",
+  "panel.settings.closed_user_exit_seconds": "After user exit or logout (seconds)",
+  "panel.settings.closed_session_clear_seconds": "After clearing a session (seconds)",
+  "panel.settings.closed_unknown_seconds": "After an unknown session end (seconds)",
+  "panel.settings.hub_cards_invalid": "Enter a whole number of seconds from 0 to 86400.",
+  "panel.settings.save_hub_cards": "Save task card settings",
   "panel.settings.ai": "AI explanations (optional)",
   "panel.settings.ai_help": "It works without a key: approvals, status and text broadcasts are unaffected. Only AI explanations, character restatement and auto-review need a model.",
   "panel.settings.model_configured": "Configured, AI features available",
@@ -187,5 +194,7 @@
   "entry.settings_set_model_connection.description": "Configure the model endpoint, model name and API key once; advice, explanations and review share them.",
   "entry.settings_set_notifications.name": "Save notification settings",
   "entry.settings_set_notifications.description": "Completion notices, failure alert level and voice reminders.",
+  "entry.settings_set_hub_cards.name": "Save task card settings",
+  "entry.settings_set_hub_cards.description": "Adjust how long closed session cards stay in the task card Hub.",
   "panel.settings.explain_context": "Use task context in explanations"
 }

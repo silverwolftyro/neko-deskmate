@@ -20,8 +20,16 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import pytest
 from plugin.plugins.agent_deskmate import AgentDeskmatePlugin
-from plugin.plugins.agent_deskmate.waiting_view import IDLE_AFTER_SECONDS
+from plugin.plugins.agent_deskmate.waiting_view import (
+    DEFAULT_STOPPED_RETENTION_SECONDS,
+    IDLE_AFTER_SECONDS,
+    STOPPED_RETENTION_MAX_SECONDS,
+    SessionCard,
+    normalize_stopped_retention,
+    session_cards,
+)
 from plugin.sdk.plugin import CardSubmissionError
 
 NOW = 1_000.0
@@ -243,3 +251,285 @@ def test_other_waiting_kinds_do_not_expire_as_pure_text() -> None:
         host = _host(sessions=[state])
         asyncio.run(host._sync_waiting_view(NOW))  # noqa: SLF001
         assert host.ctx.views[0].closed is False
+
+
+# ── stopped_retention / session_cards / normalize 回归 ──────────────────
+
+
+def test_normalize_defaults_when_no_input() -> None:
+    from plugin.plugins.agent_deskmate.waiting_view import (
+        DEFAULT_STOPPED_RETENTION_SECONDS,
+    )
+    result = normalize_stopped_retention({})
+    assert result == {
+        "user_exit": DEFAULT_STOPPED_RETENTION_SECONDS["user_exit"],
+        "session_clear": DEFAULT_STOPPED_RETENTION_SECONDS["session_clear"],
+        "unknown": DEFAULT_STOPPED_RETENTION_SECONDS["unknown"],
+    }
+    assert all(isinstance(v, float) for v in result.values())
+
+
+def test_normalize_uses_provided_values() -> None:
+    result = normalize_stopped_retention({"user_exit": 30, "session_clear": 120, "unknown": 600})
+    assert result == {"user_exit": 30.0, "session_clear": 120.0, "unknown": 600.0}
+
+
+def test_normalize_zero_is_valid() -> None:
+    result = normalize_stopped_retention({"user_exit": 0, "session_clear": 0, "unknown": 0})
+    assert result == {"user_exit": 0.0, "session_clear": 0.0, "unknown": 0.0}
+
+
+def test_normalize_clamps_negative_to_zero() -> None:
+    result = normalize_stopped_retention({"user_exit": -5, "session_clear": -100, "unknown": -1})
+    assert result == {"user_exit": 0.0, "session_clear": 0.0, "unknown": 0.0}
+
+
+def test_normalize_clamps_above_max() -> None:
+    result = normalize_stopped_retention({"user_exit": 99999, "session_clear": 100000})
+    assert result["user_exit"] == STOPPED_RETENTION_MAX_SECONDS
+    assert result["session_clear"] == STOPPED_RETENTION_MAX_SECONDS
+    assert result["unknown"] == 300.0  # default untouched
+
+
+def test_normalize_rejects_nan_and_inf() -> None:
+    import math
+
+    from plugin.plugins.agent_deskmate.waiting_view import (
+        DEFAULT_STOPPED_RETENTION_SECONDS,
+    )
+    result = normalize_stopped_retention({
+        "user_exit": math.nan,
+        "session_clear": float("inf"),
+        "unknown": float("-inf"),
+    })
+    assert result["user_exit"] == DEFAULT_STOPPED_RETENTION_SECONDS["user_exit"]
+    assert result["session_clear"] == DEFAULT_STOPPED_RETENTION_SECONDS["session_clear"]
+    assert result["unknown"] == DEFAULT_STOPPED_RETENTION_SECONDS["unknown"]
+
+
+def test_normalize_rejects_non_numeric_string() -> None:
+    from plugin.plugins.agent_deskmate.waiting_view import (
+        DEFAULT_STOPPED_RETENTION_SECONDS,
+    )
+    result = normalize_stopped_retention({"user_exit": "abc", "session_clear": "xyz"})
+    assert result["user_exit"] == DEFAULT_STOPPED_RETENTION_SECONDS["user_exit"]
+    assert result["session_clear"] == DEFAULT_STOPPED_RETENTION_SECONDS["session_clear"]
+
+
+def _stopped_session(close_cause="user_exit", stopped_at=None,
+                     last_event_at=0.0, rounds=1, approvals=None):
+    """Build a SimpleNamespace representing a stopped session."""
+    return SimpleNamespace(
+        agent="claude-code", session="s1", workspace=r"D:\work\proj",
+        light="stopped",
+        stopped_at=stopped_at,
+        close_cause=close_cause,
+        last_event_at=last_event_at,
+        rounds=rounds,
+        open_actions={},
+    )
+
+
+def test_stopped_session_expires_after_retention() -> None:
+    from plugin.plugins.agent_deskmate.waiting_view import session_cards
+
+    now = 1_000_000.0
+    # expired: stopped 20s ago, retention is 15s
+    cards_expired = session_cards(
+        approvals=[],
+        sessions=[_stopped_session(close_cause="user_exit", stopped_at=now - 20)],
+        now=now,
+        stopped_retention={"user_exit": 15},
+    )
+    assert len(cards_expired) == 0, "expired stopped session should not appear"
+
+    # visible: stopped 20s ago, retention is 30s
+    cards_visible = session_cards(
+        approvals=[],
+        sessions=[_stopped_session(close_cause="user_exit", stopped_at=now - 20)],
+        now=now,
+        stopped_retention={"user_exit": 30},
+    )
+    assert len(cards_visible) == 1, "stopped session within retention should appear"
+
+
+def test_stopped_session_zero_retention_hides_next_refresh() -> None:
+    from plugin.plugins.agent_deskmate.waiting_view import session_cards
+
+    now = 1_000_000.0
+    cards = session_cards(
+        approvals=[],
+        sessions=[_stopped_session(close_cause="user_exit", stopped_at=now - 5)],
+        now=now,
+        stopped_retention={"user_exit": 0},
+    )
+    assert len(cards) == 0, "zero retention means hide immediately"
+
+
+def test_stopped_session_pending_approval_overrides_retention() -> None:
+    from plugin.plugins.agent_deskmate.waiting_view import session_cards
+
+    now = 1_000_000.0
+    # Even though the session stopped 100s ago and user_exit retention is 15s,
+    # a pending approval keeps the card visible.
+    cards = session_cards(
+        approvals=[{
+            "request_id": "r1", "agent": "claude-code", "session_id": "s1",
+            "state": "pending", "created_at": now - 60,
+            "tool_name": "Bash", "tool_summary": "rm -rf build/",
+            "working_directory": r"D:\work\proj",
+            "risk": "notice", "command_length": 16, "action_class": "",
+        }],
+        sessions=[_stopped_session(close_cause="user_exit", stopped_at=now - 100)],
+        now=now,
+        stopped_retention={"user_exit": 15},
+    )
+    assert len(cards) == 1, "pending approval overrides retention expiry"
+    assert cards[0].status == "waiting"
+
+
+def test_stopped_session_approval_resolved_then_expires() -> None:
+    from plugin.plugins.agent_deskmate.waiting_view import session_cards
+
+    now = 1_000_000.0
+    sessions = [_stopped_session(close_cause="user_exit", stopped_at=now - 100)]
+    retention = {"user_exit": 15}
+
+    # First call: pending approval → card visible
+    cards_first = session_cards(
+        approvals=[{
+            "request_id": "r1", "agent": "claude-code", "session_id": "s1",
+            "state": "pending", "created_at": now - 60,
+            "tool_name": "Bash", "tool_summary": "rm -rf build/",
+            "working_directory": r"D:\work\proj",
+            "risk": "notice", "command_length": 16, "action_class": "",
+        }],
+        sessions=sessions,
+        now=now,
+        stopped_retention=retention,
+    )
+    assert len(cards_first) == 1
+
+    # Second call: approval settled → expired session drops out
+    cards_second = session_cards(
+        approvals=[{
+            "request_id": "r1", "agent": "claude-code", "session_id": "s1",
+            "state": "allow", "created_at": now - 60,
+            "tool_name": "Bash", "tool_summary": "rm -rf build/",
+            "working_directory": r"D:\work\proj",
+            "risk": "notice", "command_length": 16, "action_class": "",
+        }],
+        sessions=sessions,
+        now=now,
+        stopped_retention=retention,
+    )
+    assert len(cards_second) == 0, "expired stopped session with no pending approvals hides"
+
+
+def test_stopped_without_stopped_at_falls_back_to_last_event_at() -> None:
+    from plugin.plugins.agent_deskmate.waiting_view import session_cards
+
+    now = 1_000_000.0
+    # last_event_at is 30s ago; retention user_exit=15 → expired
+    cards_expired = session_cards(
+        approvals=[],
+        sessions=[_stopped_session(close_cause="user_exit",
+                                   stopped_at=None,
+                                   last_event_at=now - 30)],
+        now=now,
+        stopped_retention={"user_exit": 15},
+    )
+    assert len(cards_expired) == 0
+
+    # last_event_at is 30s ago; retention user_exit=60 → visible
+    cards_visible = session_cards(
+        approvals=[],
+        sessions=[_stopped_session(close_cause="user_exit",
+                                   stopped_at=None,
+                                   last_event_at=now - 30)],
+        now=now,
+        stopped_retention={"user_exit": 60},
+    )
+    assert len(cards_visible) == 1
+
+
+def test_stopped_unknown_moment_keeps_conservatively() -> None:
+    from plugin.plugins.agent_deskmate.waiting_view import session_cards
+
+    now = 1_000_000.0
+    # stopped_at=0 means "no valid timestamp" → conservative: card stays visible
+    cards = session_cards(
+        approvals=[],
+        sessions=[_stopped_session(close_cause="unknown",
+                                   stopped_at=0,
+                                   last_event_at=now - 9999)],
+        now=now,
+        stopped_retention={"unknown": 300},
+    )
+    assert len(cards) == 1, "unknown moment keeps card visible conservatively"
+
+
+def test_close_cause_in_signature() -> None:
+
+    card_a = SessionCard(
+        agent="a", session="s1", status="stopped", elapsed=10.0,
+        summary="", approvals=(), close_cause="user_exit",
+    )
+    card_b = SessionCard(
+        agent="a", session="s1", status="stopped", elapsed=10.0,
+        summary="", approvals=(), close_cause="session_clear",
+    )
+    assert card_a.signature() != card_b.signature(), (
+        "different close_cause must produce different signatures"
+    )
+
+
+def test_close_cause_unknown_default_for_invalid() -> None:
+    from plugin.plugins.agent_deskmate.waiting_view import session_cards
+
+    now = 1_000_000.0
+    # close_cause="bogus" should be treated as "unknown"
+    cards = session_cards(
+        approvals=[],
+        sessions=[_stopped_session(close_cause="bogus", stopped_at=now - 10)],
+        now=now,
+        stopped_retention={"unknown": 300},
+    )
+    assert len(cards) == 1, "invalid close_cause treated as unknown, card visible within 300s"
+    assert cards[0].close_cause == "unknown"
+
+
+def test_default_retention_values_match_constants() -> None:
+    from plugin.plugins.agent_deskmate.waiting_view import (
+        DEFAULT_STOPPED_RETENTION_SECONDS,
+    )
+    result = normalize_stopped_retention({})
+    assert result["user_exit"] == DEFAULT_STOPPED_RETENTION_SECONDS["user_exit"] == 15.0
+    assert result["session_clear"] == DEFAULT_STOPPED_RETENTION_SECONDS["session_clear"] == 60.0
+    assert result["unknown"] == DEFAULT_STOPPED_RETENTION_SECONDS["unknown"] == 300.0
+
+@pytest.mark.parametrize("cause", ["user_exit", "session_clear", "unknown"])
+def test_stopped_retention_boundary_is_inclusive(cause: str) -> None:
+    now = 1_000_000.0
+    retention = DEFAULT_STOPPED_RETENTION_SECONDS[cause]
+    at_boundary = _stopped_session(close_cause=cause, stopped_at=now - retention)
+    past_boundary = _stopped_session(close_cause=cause,
+                                     stopped_at=now - retention - 0.1)
+    assert len(session_cards(approvals=[], sessions=[at_boundary], now=now)) == 1
+    assert session_cards(approvals=[], sessions=[past_boundary], now=now) == ()
+
+
+@pytest.mark.parametrize("light", ["running", "waiting", "error"])
+def test_live_states_do_not_expire_as_stopped(light: str) -> None:
+    state = _session(light=light, age=90_000.0)
+    cards = session_cards(approvals=[], sessions=[state], now=NOW)
+    assert len(cards) == 1
+    assert cards[0].status == light
+
+
+def test_expired_stopped_card_closes_the_view() -> None:
+    state = _stopped_session(close_cause="user_exit", stopped_at=NOW - 16.0)
+    host = _host(sessions=[state])
+    asyncio.run(host._sync_waiting_view(NOW))  # noqa: SLF001
+    assert host.ctx.views[0].closed is True
+    assert host._waiting_view_id is None

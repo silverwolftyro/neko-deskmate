@@ -194,15 +194,15 @@
         },
         "progress": {
           "type": "object",
-          "title": "Progress and failure alerts",
-          "description": "How long counts as \"something is wrong\" when the agent goes quiet, loops, or fails. These only change when and how often you are told; they never affect approvals or any safety decision.",
+          "title": "Progress, task cards and failure alerts",
+          "description": "Task-card retention and how long counts as \"something is wrong\" when the agent goes quiet, loops, or fails. These only change what is displayed and when you are told; they never affect approvals or any safety decision.",
           "x-title-i18n": {
-            "en": "Progress and failure alerts",
-            "zh-CN": "进度与出错提醒"
+            "en": "Progress, task cards and failure alerts",
+            "zh-CN": "进度、任务卡与出错提醒"
           },
           "x-description-i18n": {
-            "en": "How long counts as \"something is wrong\" when the agent goes quiet, loops, or fails. These only change when and how often you are told; they never affect approvals or any safety decision.",
-            "zh-CN": "它安静了、兜圈子了、失败了，多久算「不对劲」。这些值只改变你什么时候被告知、多常被告知，不影响审批，也不影响任何安全判断。"
+            "en": "Task-card retention and how long counts as \"something is wrong\" when the agent goes quiet, loops, or fails. These only change what is displayed and when you are told; they never affect approvals or any safety decision.",
+            "zh-CN": "包括任务卡保留时长，以及它安静了、兜圈子了、失败了，多久算「不对劲」。这些值只改变显示与提醒，不影响审批，也不影响任何安全判断。"
           },
           "properties": {
             "wait_escalate_seconds": {
@@ -268,6 +268,54 @@
               "default": 30,
               "minimum": 0,
               "maximum": 600
+            },
+            "closed_user_exit_seconds": {
+              "type": "integer",
+              "title": "Keep cards after user exit or logout (seconds)",
+              "description": "How long a closed session card stays in the Hub after the user exits or logs out. 0 hides it on the next refresh.",
+              "x-title-i18n": {
+                "en": "Keep cards after user exit or logout (seconds)",
+                "zh-CN": "用户退出或登出后保留卡片（秒）"
+              },
+              "x-description-i18n": {
+                "en": "How long a closed session card stays in the Hub after the user exits or logs out. 0 hides it on the next refresh.",
+                "zh-CN": "用户退出或登出后，已关闭卡片在任务卡 Hub 中保留多久；0 表示下次刷新立即隐藏。"
+              },
+              "default": 15,
+              "minimum": 0,
+              "maximum": 86400
+            },
+            "closed_session_clear_seconds": {
+              "type": "integer",
+              "title": "Keep cards after clearing a session (seconds)",
+              "description": "How long a closed session card stays after its conversation is cleared. 0 hides it on the next refresh.",
+              "x-title-i18n": {
+                "en": "Keep cards after clearing a session (seconds)",
+                "zh-CN": "清空会话后保留卡片（秒）"
+              },
+              "x-description-i18n": {
+                "en": "How long a closed session card stays after its conversation is cleared. 0 hides it on the next refresh.",
+                "zh-CN": "清空会话后，已关闭卡片在任务卡 Hub 中保留多久；0 表示下次刷新立即隐藏。"
+              },
+              "default": 60,
+              "minimum": 0,
+              "maximum": 86400
+            },
+            "closed_unknown_seconds": {
+              "type": "integer",
+              "title": "Keep cards after an unknown session end (seconds)",
+              "description": "Conservative retention when the session-end reason is missing or unfamiliar. 0 hides it on the next refresh.",
+              "x-title-i18n": {
+                "en": "Keep cards after an unknown session end (seconds)",
+                "zh-CN": "结束原因不明时保留卡片（秒）"
+              },
+              "x-description-i18n": {
+                "en": "Conservative retention when the session-end reason is missing or unfamiliar. 0 hides it on the next refresh.",
+                "zh-CN": "SessionEnd 原因缺失或无法识别时的保守保留时长；0 表示下次刷新立即隐藏。"
+              },
+              "default": 300,
+              "minimum": 0,
+              "maximum": 86400
             },
             "failure_profile": {
               "type": "string",

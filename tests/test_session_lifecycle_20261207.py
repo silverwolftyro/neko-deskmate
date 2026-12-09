@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from plugin.plugins.agent_deskmate.events import UnifiedEvent
 from plugin.plugins.agent_deskmate.hooksetup import (
     EVENT_NAME,
@@ -17,7 +18,12 @@ from plugin.plugins.agent_deskmate.hooksetup import (
     uninstall_hook,
 )
 from plugin.plugins.agent_deskmate.progress import Role, Signal, signal_from_event
-from plugin.plugins.agent_deskmate.tracker import ProgressTracker, TrackerConfig
+from plugin.plugins.agent_deskmate.tracker import (
+    Light,
+    ProgressTracker,
+    TrackerConfig,
+    classify_session_end_reason,
+)
 from plugin.plugins.agent_deskmate.waiting_view import (
     WaitingState,
     build_waiting_html,
@@ -303,3 +309,96 @@ def test_pure_text_waiting_expires_from_view_without_completion_notice() -> None
     assert session_cards(approvals=[], sessions=[state], now=state.last_event_at + 301) == ()
     assert tracker.tick(state.last_event_at + 301) == []
     assert state.light.value == "waiting"
+
+
+# ── §I. SessionEnd 关闭原因映射与 stop 幂等 ─────────────────────────────
+
+
+class _Reasons:
+    """参数字典：避免在 parametrize 行里写魔法值。"""
+
+    user_exit_inputs = ["prompt_input_exit", "logout",
+                        "PROMPT_INPUT_EXIT", "  logout  "]
+    session_clear_inputs = ["clear"]
+    unknown_inputs = [None, "", "other", "unknown", "prompt_input", "log out",
+                      "x" * 300]
+
+
+@pytest.mark.parametrize("reason", _Reasons.user_exit_inputs)
+def test_prompt_input_exit_and_logout_map_to_user_exit(reason: object) -> None:
+    assert classify_session_end_reason(reason) == "user_exit"
+
+
+@pytest.mark.parametrize("reason", _Reasons.session_clear_inputs)
+def test_clear_maps_to_session_clear(reason: object) -> None:
+    assert classify_session_end_reason(reason) == "session_clear"
+
+
+@pytest.mark.parametrize("reason", _Reasons.unknown_inputs)
+def test_missing_blank_unknown_and_oversized_map_to_unknown(reason: object) -> None:
+    assert classify_session_end_reason(reason) == "unknown"
+
+
+def test_first_stop_records_stopped_at_and_cause() -> None:
+    tracker = ProgressTracker()
+    assert tracker.stop("claude-code", "s1", T0, reason="logout") is True
+    state = tracker.state_of("claude-code", "s1")
+    assert state is not None
+    assert state.stopped_at == T0
+    assert state.close_cause == "user_exit"
+    assert state.light is Light.STOPPED
+
+
+def test_repeated_stop_keeps_earliest_stopped_at() -> None:
+    tracker = ProgressTracker()
+    tracker.stop("claude-code", "s1", T0, reason="logout")
+    assert tracker.stop("claude-code", "s1", T0 + 999, reason="logout") is False
+    state = tracker.state_of("claude-code", "s1")
+    assert state is not None
+    assert state.stopped_at == T0
+    assert state.close_cause == "user_exit"
+
+
+def test_unknown_reason_does_not_downgrade_known_cause() -> None:
+    tracker = ProgressTracker()
+    tracker.stop("claude-code", "s1", T0, reason="logout")
+    assert tracker.stop("claude-code", "s1", T0 + 1, reason="other") is False
+    state = tracker.state_of("claude-code", "s1")
+    assert state is not None
+    assert state.close_cause == "user_exit"
+
+
+def test_known_reason_can_upgrade_unknown_cause() -> None:
+    tracker = ProgressTracker()
+    tracker.stop("claude-code", "s1", T0, reason="other")
+    assert tracker.stop("claude-code", "s1", T0 + 1, reason="logout") is False
+    state = tracker.state_of("claude-code", "s1")
+    assert state is not None
+    assert state.stopped_at == T0
+    assert state.close_cause == "user_exit"
+
+
+def test_tombstone_then_late_events_are_ignored() -> None:
+    """SessionEnd 先到 → 墓碑已立 → 后续事件不重开会话。"""
+    tracker = ProgressTracker()
+    assert tracker.stop("claude-code", "s1", T0, reason="logout") is True
+    state = tracker.state_of("claude-code", "s1")
+    assert state is not None
+    assert state.stopped_at == T0
+    assert state.close_cause == "user_exit"
+    # 迟到事件
+    assert tracker.feed(_action(T0 + 1)) == []
+    assert tracker.counts()["stopped"] == 1
+    assert tracker.state_of("claude-code", "s1").light is Light.STOPPED
+
+
+def test_tombstone_without_prior_activity_sets_stopped_at() -> None:
+    """SessionEnd 在任何事件之前到达：立墓碑，close_cause 仍正确记录。"""
+    tracker = ProgressTracker()
+    assert tracker.stop("claude-code", "s1", T0, reason="clear") is True
+    state = tracker.state_of("claude-code", "s1")
+    assert state is not None
+    assert state.stopped_at == T0
+    assert state.close_cause == "session_clear"
+    assert tracker.feed(_action(T0 + 1)) == []
+    assert tracker.counts()["stopped"] == 1
