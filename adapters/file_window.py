@@ -1,11 +1,60 @@
 """Shared fairness and ordering helpers for file-tail adapters."""
 from __future__ import annotations
 
+import stat
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 from ..events import UnifiedEvent
+
+
+@dataclass(frozen=True)
+class FileSnapshot:
+    """One stat result shared by discovery, dirty detection and baselines."""
+
+    path: Path
+    size: int
+    mtime_ns: int
+
+
+def iter_file_snapshots(root: Any, pattern: str) -> list[FileSnapshot]:
+    """Enumerate matching regular files, newest first, with one stat each."""
+    base = Path(root)
+    try:
+        candidates = list(base.rglob(pattern))
+    except OSError:
+        return []
+    found: list[FileSnapshot] = []
+    for path in candidates:
+        try:
+            info = path.stat()
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            found.append(FileSnapshot(path, info.st_size, info.st_mtime_ns))
+    found.sort(key=lambda item: item.mtime_ns, reverse=True)
+    return found
+
+
+def prune_missing_file_state(
+    paths: Iterable[str], present: set[str], *, offsets: dict[str, int],
+    prefixes: dict[str, bytes], mtimes: dict[str, int], initialized: set[str],
+) -> None:
+    """Drop state only for paths confirmed deleted, not transient stat failures."""
+    for key in set(paths) - present:
+        try:
+            Path(key).stat()
+        except FileNotFoundError:
+            offsets.pop(key, None)
+            prefixes.pop(key, None)
+            mtimes.pop(key, None)
+            initialized.discard(key)
+        except OSError:
+            # Permission/lock/transient enumeration failures must not turn into
+            # a cold reread of the file's history on the next successful poll.
+            continue
 
 
 class FileWindow:

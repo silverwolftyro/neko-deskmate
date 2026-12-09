@@ -426,8 +426,18 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
             # 从没跑过的照样是「闲着」，两者对用户是不同的事。
             if status == "idle" and int(getattr(state, "rounds", 0) or 0) > 0:
                 status = "done"
-        if not rows and status in ("idle", "done") \
-                and elapsed > IDLE_AFTER_SECONDS:
+        # 没有工具动作的纯文字 end_turn 没有完成确认计时器，tracker 会一直
+        # 停在 waiting_input。只让这张显示卡沿用完成 grace 期后退场，不改
+        # tracker 状态，也不新增完成播报；审批/plan/question 等待不受影响。
+        stale_text_waiting = (
+            status == "waiting"
+            and getattr(state, "waiting_kind", "") == "input"
+            and getattr(state, "last_round", None) is None
+            and elapsed > IDLE_AFTER_SECONDS
+        )
+        if not rows and (stale_text_waiting
+                         or (status in ("idle", "done")
+                             and elapsed > IDLE_AFTER_SECONDS)):
             # 什么都不做的会话不占版面。**但 grace 期内的 done 要留**——
             # 那 300 秒就是"完成后还能看见一会儿"，不需要另造计时器。
             continue

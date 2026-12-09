@@ -215,3 +215,31 @@ def test_an_idle_session_with_a_pending_approval_keeps_the_view_open() -> None:
                  sessions=[_session(light="idle", rounds=2)])
     asyncio.run(host._sync_waiting_view(NOW))  # noqa: SLF001
     assert host.ctx.views[0].closed is False
+
+
+def test_stale_pure_text_waiting_closes_the_view() -> None:
+    state = _session(light="waiting", age=IDLE_AFTER_SECONDS + 30, rounds=0)
+    state.waiting_kind = "input"
+    state.last_round = None
+    host = _host(sessions=[state])
+    asyncio.run(host._sync_waiting_view(NOW))  # noqa: SLF001
+    assert host.ctx.views[0].closed is True
+
+
+def test_pending_approval_keeps_stale_text_waiting_visible() -> None:
+    state = _session(light="waiting", age=IDLE_AFTER_SECONDS + 30, rounds=0)
+    state.waiting_kind = "input"
+    state.last_round = None
+    host = _host(approvals=[_approval()], sessions=[state])
+    asyncio.run(host._sync_waiting_view(NOW))  # noqa: SLF001
+    assert host.ctx.views[0].closed is False
+
+
+def test_other_waiting_kinds_do_not_expire_as_pure_text() -> None:
+    for kind in ("plan_review", "question", "approval"):
+        state = _session(light="waiting", age=IDLE_AFTER_SECONDS + 30, rounds=0)
+        state.waiting_kind = kind
+        state.last_round = None
+        host = _host(sessions=[state])
+        asyncio.run(host._sync_waiting_view(NOW))  # noqa: SLF001
+        assert host.ctx.views[0].closed is False

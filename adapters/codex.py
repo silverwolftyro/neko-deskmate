@@ -93,7 +93,13 @@ from .codex_history import (
     read_new_history_events,
     stale_note,
 )
-from .file_window import FileWindow, parse_timestamp, sort_events_chronologically
+from .file_window import (
+    FileWindow,
+    iter_file_snapshots,
+    parse_timestamp,
+    prune_missing_file_state,
+    sort_events_chronologically,
+)
 
 # 单轮最多读 1 MiB，避免巨型转录/rollout 一次读入内存。
 JSONL_READ_MAX_BYTES = 1024 * 1024
@@ -136,21 +142,7 @@ def iter_rollout_files(sessions_dir: Any) -> list[Path]:
     每一行都解析失败，结果是"零事件"而不是"读不了"，那正是要避免的静默。
     """
     root = Path(str(sessions_dir or "").replace("~", str(Path.home())))
-    if not root.is_dir():
-        return []
-    try:
-        candidates = list(root.rglob("rollout-*.jsonl"))
-    except OSError:
-        return []
-    files: list[tuple[int, Path]] = []
-    for path in candidates:
-        try:
-            if path.is_file():
-                files.append((path.stat().st_mtime, path))
-        except OSError:
-            continue
-    files.sort(key=lambda item: item[0], reverse=True)
-    return [path for _mtime, path in files]
+    return [item.path for item in iter_file_snapshots(root, "rollout-*.jsonl")]
 
 
 def iter_compressed_rollout_files(sessions_dir: Any) -> list[Path]:
@@ -455,9 +447,16 @@ class CodexAdapter:
             str(sessions_dir or DEFAULT_SESSIONS_DIR).replace(
                 "~", str(Path.home())))
         self._offsets: dict[str, int] = {}
-        self._seen_at_startup: frozenset[str] = frozenset(
-            str(p) for p in iter_rollout_files(self.sessions_dir))
-        self._initialized: set[str] = set()
+        self._prefixes: dict[str, bytes] = {}
+        self._mtimes: dict[str, int] = {}
+        # 启动基线必须在构造时固定；等窗口首次选中会吞掉其间追加的事件。
+        startup = iter_file_snapshots(self.sessions_dir, "rollout-*.jsonl")
+        self._initialized: set[str] = {str(item.path) for item in startup}
+        for item in startup:
+            key = str(item.path)
+            self._offsets[key] = item.size
+            self._mtimes[key] = item.mtime_ns
+            self._prefixes[key] = self._prefix(item.path, min(item.size, 256))
         self._cwd = CwdCache()
         self._file_window = FileWindow()
         self._logger = logger
@@ -507,6 +506,14 @@ class CodexAdapter:
 
     def available(self) -> bool:
         return self.sessions_dir.is_dir()
+
+    @staticmethod
+    def _prefix(path: Path, length: int) -> bytes:
+        try:
+            with path.open("rb") as handle:
+                return handle.read(length)
+        except OSError:
+            return b""
 
     def unreadable_note(self) -> str:
         """这一路读不了东西时，一句能往外显示的话。正常就空串。"""
@@ -603,6 +610,8 @@ class CodexAdapter:
 
         state: dict[str, Any] = {
             "offsets": self._offsets.copy(),
+            "prefixes": self._prefixes.copy(),
+            "mtimes": self._mtimes.copy(),
             "initialized": self._initialized.copy(),
             "cwd": self._cwd.copy(),
             "file_window": self._file_window.copy(),
@@ -645,6 +654,8 @@ class CodexAdapter:
             if committed:
                 return
             self._offsets = state["offsets"]
+            self._prefixes = state["prefixes"]
+            self._mtimes = state["mtimes"]
             self._initialized = state["initialized"]
             self._cwd = state["cwd"]
             self._file_window = state["file_window"]
@@ -667,29 +678,57 @@ class CodexAdapter:
         """jsonl tail。投影不可用时的退路（没有投影，或 `_poll_history` 失败）。"""
         events: list[UnifiedEvent] = []
         offsets = state["offsets"]
+        prefixes = state["prefixes"]
+        mtimes = state["mtimes"]
         initialized = state["initialized"]
+        snapshots = iter_file_snapshots(self.sessions_dir, "rollout-*.jsonl")
+        prune_missing_file_state(
+            set(offsets) | set(prefixes) | set(mtimes) | initialized,
+            {str(item.path) for item in snapshots}, offsets=offsets,
+            prefixes=prefixes, mtimes=mtimes, initialized=initialized)
+        dirty = [
+            item for item in snapshots
+            if str(item.path) not in initialized
+            or item.size != offsets.get(str(item.path), 0)
+            or item.mtime_ns != mtimes.get(str(item.path))
+        ]
         paths = state["file_window"].select(
-            iter_rollout_files(self.sessions_dir), max_files)
+            [item.path for item in dirty], max_files)
+        by_path = {str(item.path): item for item in dirty}
         for path in paths:
             key = str(path)
+            snapshot = by_path[key]
             old_offset = offsets.get(key)
+            old_prefix = prefixes.get(key)
+            old_mtime = mtimes.get(key)
             old_initialized = key in initialized
             try:
                 offset = offsets.get(key, 0)
-                if offset == 0 and key not in initialized:
-                    if key in self._seen_at_startup:
-                        offsets[key] = path.stat().st_size
-                        initialized.add(key)
-                        continue
+                if offset and key in prefixes:
+                    current_prefix = self._prefix(path, min(offset, 256))
+                    if current_prefix != prefixes[key]:
+                        offset = 0
+                        initialized.discard(key)
                 new_events, new_offset = read_new_rollout_events(
                     path, offset, state["cwd"])
                 offsets[key] = new_offset
+                mtimes[key] = snapshot.mtime_ns
+                if new_offset:
+                    prefixes[key] = self._prefix(path, min(new_offset, 256))
                 events.extend(new_events)
             except OSError as exc:
                 if old_offset is None:
                     offsets.pop(key, None)
                 else:
                     offsets[key] = old_offset
+                if old_prefix is None:
+                    prefixes.pop(key, None)
+                else:
+                    prefixes[key] = old_prefix
+                if old_mtime is None:
+                    mtimes.pop(key, None)
+                else:
+                    mtimes[key] = old_mtime
                 if old_initialized:
                     initialized.add(key)
                 else:

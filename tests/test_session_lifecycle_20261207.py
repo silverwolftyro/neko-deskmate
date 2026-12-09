@@ -283,3 +283,23 @@ def test_session_end_hook_install_and_uninstall_are_paired(tmp_path: Path) -> No
     data, error = read_settings(settings)
     assert error == ""
     assert "hooks" not in data
+
+
+def test_pure_text_waiting_expires_from_view_without_completion_notice() -> None:
+    tracker = _tracker()
+    tracker.feed(_boundary(T0))
+    waiting = UnifiedEvent(
+        agent="claude-code", session="s1", event="waiting_input", tool=None,
+        ts="2023-11-14T22:13:21Z", source_type="assistant")
+    signal = signal_from_event(waiting)
+    assert signal is not None
+    tracker.feed(signal)
+    state = tracker.state_of("claude-code", "s1")
+    assert state is not None
+    assert state.last_round is None
+
+    assert session_cards(approvals=[], sessions=[state], now=state.last_event_at + 299)
+    assert tracker.tick(state.last_event_at + 299) == []
+    assert session_cards(approvals=[], sessions=[state], now=state.last_event_at + 301) == ()
+    assert tracker.tick(state.last_event_at + 301) == []
+    assert state.light.value == "waiting"

@@ -148,9 +148,12 @@ def test_downstream_exception_does_not_commit_and_replay_succeeds(
         raise RuntimeError("downstream boom")
 
     monkeypatch.setattr(module, "_hits_for_event", boom)
-    with pytest.raises(RuntimeError, match="downstream boom"):
-        host._poll_once({})
+    host._poll_once({})
     assert source.commit_count == 0
+    assert host._event_failures["e1"] == 1
+    assert any("hits" in line and "RuntimeError" in line
+               for line in host.logger.lines)
+    assert "downstream boom" not in "\n".join(host.logger.lines)
 
     monkeypatch.setattr(module, "_hits_for_event", real_hits)
     host._poll_once({})
@@ -173,8 +176,7 @@ def test_replay_skips_the_already_processed_prefix(monkeypatch: pytest.MonkeyPat
         return real_hits(event, roots)
 
     monkeypatch.setattr(module, "_hits_for_event", sometimes)
-    with pytest.raises(RuntimeError, match="second event boom"):
-        host._poll_once({})
+    host._poll_once({})
     assert source.commit_count == 0
     assert host._event_ledger["e1"] == module.EVENT_STATE_DONE
 
@@ -269,8 +271,7 @@ def test_merger_exception_replays_without_refeeding_tracker(
         return real_offer(notices, now)
 
     monkeypatch.setattr(host._merger, "offer", flaky_offer)
-    with pytest.raises(RuntimeError, match="merger boom"):
-        host._poll_once({})
+    host._poll_once({})
     assert source.commit_count == 0
     assert fed == ["e1"]
     assert host._event_ledger["e1"] == module.EVENT_STATE_FED
@@ -281,3 +282,84 @@ def test_merger_exception_replays_without_refeeding_tracker(
     assert source.commit_count == 1
     assert host._event_ledger["e1"] == module.EVENT_STATE_DONE
     assert "e1" not in host._event_outbox
+
+
+def test_third_failure_quarantines_only_the_poison_event(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    source = _BatchSource([_event("e1"), _event("e2")])
+    host = _Host(source)
+    real_hits = module._hits_for_event
+    calls: list[str] = []
+
+    def poison(event: UnifiedEvent, roots: list[Any]) -> list[Any]:
+        calls.append(event.event_id)
+        if event.event_id == "e1":
+            raise RuntimeError("secret command body")
+        return real_hits(event, roots)
+
+    ticks: list[float] = []
+    real_tick = host._tracker.tick
+
+    def tick(now, blocked):
+        ticks.append(now)
+        return real_tick(now, blocked)
+
+    monkeypatch.setattr(module, "_hits_for_event", poison)
+    monkeypatch.setattr(host._tracker, "tick", tick)
+    for _ in range(3):
+        host._poll_once({})
+
+    assert calls == ["e1", "e1", "e1", "e2"]
+    assert len(ticks) == 3
+    assert source.commit_count == 1
+    assert host._event_ledger["e1"] == module.EVENT_STATE_DONE
+    assert "e1" not in host._event_outbox
+    assert host._event_ledger["e2"] == module.EVENT_STATE_DONE
+    assert "secret command body" not in "\n".join(host.logger.lines)
+
+
+@pytest.mark.parametrize("stage", ["feed", "merge", "flush"])
+def test_each_event_stage_is_isolated_and_does_not_refeed(
+        monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
+    source = _BatchSource([_event("e1")])
+    host = _Host(source)
+    fed: list[str] = []
+    real_feed = host._feed_tracker
+
+    def feed(event):
+        fed.append(event.event_id)
+        return real_feed(event)
+
+    monkeypatch.setattr(host, "_feed_tracker", feed)
+    if stage == "feed":
+        def fail(event):
+            fed.append(event.event_id)
+            raise RuntimeError("private event body")
+        monkeypatch.setattr(host, "_feed_tracker", fail)
+    elif stage == "merge":
+        calls = 0
+
+        def feed_with_notice(event):
+            fed.append(event.event_id)
+            return [object()]
+
+        def fail(notices, now):
+            nonlocal calls
+            calls += 1
+            if notices:
+                raise RuntimeError("private event body")
+            return notices
+        monkeypatch.setattr(host, "_feed_tracker", feed_with_notice)
+        monkeypatch.setattr(host._merger, "offer", fail)
+        monkeypatch.setattr(host._tracker, "tick", lambda *_args: [])
+    else:
+        def fail(*_args, **_kwargs):
+            raise RuntimeError("private event body")
+        monkeypatch.setattr(host, "_flush_event_outbox", fail)
+
+    host._poll_once({})
+    host._poll_once({})
+    assert source.commit_count == 0
+    expected = ["e1", "e1"] if stage == "feed" else ["e1"]
+    assert fed == expected
+    assert "private event body" not in "\n".join(host.logger.lines)

@@ -18,7 +18,13 @@ from pathlib import Path
 from typing import Any
 
 from ..events import UnifiedEvent, parse_transcript_line
-from .file_window import FileWindow, event_timestamp, sort_events_chronologically
+from .file_window import (
+    FileWindow,
+    event_timestamp,
+    iter_file_snapshots,
+    prune_missing_file_state,
+    sort_events_chronologically,
+)
 
 # 单轮最多读 1 MiB，避免巨型转录/rollout 一次读入内存。
 JSONL_READ_MAX_BYTES = 1024 * 1024
@@ -26,22 +32,7 @@ JSONL_READ_MAX_BYTES = 1024 * 1024
 
 def iter_transcript_files(projects_dir: Any) -> list[Path]:
     """列出转录目录下所有 ``*.jsonl``，按修改时间从新到旧。"""
-    root = Path(projects_dir)
-    try:
-        if not root.is_dir():
-            return []
-        candidates = list(root.rglob("*.jsonl"))
-    except OSError:
-        return []
-    files: list[tuple[int, Path]] = []
-    for path in candidates:
-        try:
-            if path.is_file():
-                files.append((path.stat().st_mtime, path))
-        except OSError:
-            continue
-    files.sort(key=lambda item: item[0], reverse=True)
-    return [path for _mtime, path in files]
+    return [item.path for item in iter_file_snapshots(projects_dir, "*.jsonl")]
 
 
 def read_new_transcript_events(path: Any, offset: int = 0) -> tuple[list[UnifiedEvent], int]:
@@ -211,18 +202,21 @@ class ClaudeCodeAdapter:
         self.projects_dir = Path(projects_dir)
         self._offsets: dict[str, int] = {}
         self._prefixes: dict[str, bytes] = {}
+        self._mtimes: dict[str, int] = {}
         # B8：跨轮次记住每个会话的 cwd。放在适配器里而不是全局——
         # 它是"这一批观测源"的状态，跟 offset 一样重启即失效。
         self._cwd = CwdCache()
         self._file_window = FileWindow()
-        # B4：构造时目录里已经有的文件。用于区分"历史"与"刚刚产生"。
-        self._seen_at_startup: frozenset[str] = frozenset(
-            str(path) for path in iter_transcript_files(self.projects_dir))
-        # 「这个文件已经做过初始化跳转」。**不能拿 offset == 0 当这个标记**：
-        # 启动时已存在且 size 为 0 的文件，跳完 offset 还是 0，下一轮会被
-        # 再次判成"第一次见到"，于是它后来写出的内容永久读不到——
-        # 不是只吞首批，是永远从当前末尾开始。所以另立一个集合记账。
-        self._initialized: set[str] = set()
+        # B4：构造时目录里已经有的文件。基线必须在这里记，不能等窗口
+        # 第一次选中；否则构造后到首次选中之间追加的事件会被当成历史跳过。
+        # ``_initialized`` 不能拿 offset == 0 代替：启动空文件跳完仍是 0。
+        startup = iter_file_snapshots(self.projects_dir, "*.jsonl")
+        self._initialized: set[str] = {str(item.path) for item in startup}
+        for item in startup:
+            key = str(item.path)
+            self._offsets[key] = item.size
+            self._mtimes[key] = item.mtime_ns
+            self._prefixes[key] = self._prefix(item.path, min(item.size, 256))
         # 读取失败的痕迹。调用方（插件主类）可以不传，适配器自己兜一个
         # SDK adapter logger——这样单独 import 的场景（测试、打包校验）也有日志。
         self._logger = logger if logger is not None else _adapter_logger()
@@ -251,30 +245,33 @@ class ClaudeCodeAdapter:
         events: list[UnifiedEvent] = []
         offsets = self._offsets.copy()
         prefixes = self._prefixes.copy()
+        mtimes = self._mtimes.copy()
         initialized = self._initialized.copy()
         cwd = self._cwd.copy()
         window = self._file_window.copy()
-        paths = window.select(iter_transcript_files(self.projects_dir), max_files)
+        snapshots = iter_file_snapshots(self.projects_dir, "*.jsonl")
+        prune_missing_file_state(
+            set(offsets) | set(prefixes) | set(mtimes) | initialized,
+            {str(item.path) for item in snapshots}, offsets=offsets,
+            prefixes=prefixes, mtimes=mtimes, initialized=initialized)
+        dirty = [
+            item for item in snapshots
+            if str(item.path) not in initialized
+            or item.size != offsets.get(str(item.path), 0)
+            or item.mtime_ns != mtimes.get(str(item.path))
+        ]
+        paths = window.select([item.path for item in dirty], max_files)
+        by_path = {str(item.path): item for item in dirty}
         for path in paths:
             key = str(path)
+            snapshot = by_path[key]
             old_offset = offsets.get(key)
             old_prefix = prefixes.get(key)
+            old_mtime = mtimes.get(key)
             old_initialized = key in initialized
             # 每个文件单独兜。异常只回滚这个文件的暂存状态，其余文件照常读。
             try:
                 offset = offsets.get(key, 0)
-                if offset == 0 and key not in initialized:
-                    # 第一次见到这个文件。分两种：
-                    # ① 构造时就在 → 历史，从当前末尾开始，不播；
-                    # ② 运行期新出现 → 这个会话是插件加载后才开的，
-                    #    从 0 开始读，否则它开头的事件全丢。
-                    if key in self._seen_at_startup:
-                        size = path.stat().st_size
-                        offsets[key] = size
-                        prefixes[key] = self._prefix(path, min(size, 256))
-                        initialized.add(key)
-                        continue
-                    # 运行期新文件：offset 保持 0，落到下面的读取里
                 if offset and key in prefixes:
                     current_prefix = self._prefix(path, min(offset, 256))
                     if current_prefix != prefixes[key]:
@@ -283,6 +280,7 @@ class ClaudeCodeAdapter:
                         initialized.discard(key)
                 new_events, new_offset = read_new_transcript_events(path, offset)
                 offsets[key] = new_offset
+                mtimes[key] = snapshot.mtime_ns
                 if new_offset:
                     prefixes[key] = self._prefix(path, min(new_offset, 256))
                 events.extend(new_events)
@@ -295,6 +293,10 @@ class ClaudeCodeAdapter:
                     prefixes.pop(key, None)
                 else:
                     prefixes[key] = old_prefix
+                if old_mtime is None:
+                    mtimes.pop(key, None)
+                else:
+                    mtimes[key] = old_mtime
                 if old_initialized:
                     initialized.add(key)
                 else:
@@ -314,6 +316,7 @@ class ClaudeCodeAdapter:
                 return
             self._offsets = offsets
             self._prefixes = prefixes
+            self._mtimes = mtimes
             self._initialized = initialized
             self._cwd = cwd
             self._file_window = window

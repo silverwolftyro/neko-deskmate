@@ -2284,6 +2284,9 @@ class AgentDeskmatePlugin(NekoPluginBase):
             self._event_outbox = {}
         ledger = self._event_ledger
         outbox = self._event_outbox
+        failures = getattr(self, "_event_failures", None)
+        if failures is None:
+            failures = self._event_failures = OrderedDict()
         reviewer = _broadcast_reviewer(config)
         now = time.time()
         ready_batches: list[PollBatch] = []
@@ -2296,29 +2299,55 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 state = ledger.get(event_id, 0)
                 if state == EVENT_STATE_DONE:
                     continue
-                if event_id not in outbox:
-                    hits = _hits_for_event(event, mine_roots)
-                    notices = (self._feed_tracker(event)
-                               if state != EVENT_STATE_FED else [])
-                    # 先保存原始通知并标记状态机已推进，再进合并器。
-                    # 合并器抛异常时，重放只续做合并/入队，不重复喂 tracker。
-                    outbox[event_id] = {
-                        "hits": hits,
-                        "notices": notices,
-                        "ready_notices": [],
-                        "prepared": False,
-                    }
-                    if state != EVENT_STATE_FED:
-                        self._remember_event(event_id, EVENT_STATE_FED)
-                effects = outbox[event_id]
-                if not effects["prepared"]:
-                    notices = list(effects["notices"])
-                    effects["ready_notices"] = (
-                        self._merger.offer(notices, now) if notices else [])
-                    effects["prepared"] = True
-                if not self._flush_event_outbox(
+                stage = "prepare"
+                try:
+                    if event_id not in outbox:
+                        stage = "hits"
+                        hits = _hits_for_event(event, mine_roots)
+                        stage = "feed"
+                        notices = (self._feed_tracker(event)
+                                   if state != EVENT_STATE_FED else [])
+                        # 先保存原始通知并标记状态机已推进，再进合并器。
+                        # 合并器抛异常时，重放只续做合并/入队，不重复喂 tracker。
+                        outbox[event_id] = {
+                            "hits": hits,
+                            "notices": notices,
+                            "ready_notices": [],
+                            "prepared": False,
+                        }
+                        if state != EVENT_STATE_FED:
+                            self._remember_event(event_id, EVENT_STATE_FED)
+                    effects = outbox[event_id]
+                    if not effects["prepared"]:
+                        stage = "merge"
+                        notices = list(effects["notices"])
+                        effects["ready_notices"] = (
+                            self._merger.offer(notices, now) if notices else [])
+                        effects["prepared"] = True
+                    stage = "flush"
+                    flushed = self._flush_event_outbox(
                         event_id, reviewer=reviewer, broadcaster=broadcaster,
-                        now=now, voice_on=voice_on, has_key=has_key):
+                        now=now, voice_on=voice_on, has_key=has_key)
+                except Exception as exc:
+                    # 单事件确定性异常不能卡住整条轮询，也不能静默丢事件。
+                    # 前两次保留批次重试；第三次隔离该事件并继续后续事件。
+                    count = failures.get(event_id, 0) + 1
+                    failures[event_id] = count
+                    failures.move_to_end(event_id)
+                    while len(failures) > EVENT_DEDUP_MAX:
+                        failures.popitem(last=False)
+                    self.logger.error(
+                        "观测事件处理失败（{} 阶段，第 {}/3 次，{}）：{}",
+                        stage, count, type(exc).__name__, event_id)
+                    if count >= 3:
+                        failures.pop(event_id, None)
+                        outbox.pop(event_id, None)
+                        self._remember_event(event_id, EVENT_STATE_DONE)
+                        continue
+                    batch_ready = False
+                    break
+                failures.pop(event_id, None)
+                if not flushed:
                     batch_ready = False
                     queue_blocked = True
                     break
