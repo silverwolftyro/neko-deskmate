@@ -11,6 +11,7 @@ from plugin.plugins.agent_deskmate import AgentDeskmatePlugin
 from plugin.plugins.agent_deskmate.adapters import PollBatch
 from plugin.plugins.agent_deskmate.broadcast import Broadcaster, NoticeMerger
 from plugin.plugins.agent_deskmate.events import EVENT_TOOL_USE, UnifiedEvent
+from plugin.plugins.agent_deskmate.final_reply import FinalReplyManager
 from plugin.plugins.agent_deskmate.gated import GatedFailureLog
 from plugin.plugins.agent_deskmate.tracker import BACKGROUND_ACTIVE, ProgressTracker
 
@@ -48,6 +49,7 @@ class _Host:
     _ensure_watchers = AgentDeskmatePlugin._ensure_watchers
     _poll_source = AgentDeskmatePlugin._poll_source
     _poll_once = AgentDeskmatePlugin._poll_once
+    _final_reply_capture_enabled = AgentDeskmatePlugin._final_reply_capture_enabled
     _event_key = AgentDeskmatePlugin._event_key
     _remember_event = AgentDeskmatePlugin._remember_event
     _flush_event_outbox = AgentDeskmatePlugin._flush_event_outbox
@@ -81,6 +83,8 @@ class _Host:
         self._source_state: dict[str, str] = {}
         self._tracker = ProgressTracker()
         self._tracker_cfg = None
+        self._final_reply_manager = FinalReplyManager()
+        self._advice_pool = None
         self._pending_pushes: list[Any] = []
         self._event_ledger: OrderedDict[str, int] = OrderedDict()
         self._event_outbox: dict[str, dict[str, Any]] = {}

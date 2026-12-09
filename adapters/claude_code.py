@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from ..events import UnifiedEvent, parse_transcript_line
+from ..events import UnifiedEvent, parse_transcript_line_with_text
 from .file_window import (
     FileWindow,
     event_timestamp,
@@ -35,7 +35,9 @@ def iter_transcript_files(projects_dir: Any) -> list[Path]:
     return [item.path for item in iter_file_snapshots(projects_dir, "*.jsonl")]
 
 
-def read_new_transcript_events(path: Any, offset: int = 0) -> tuple[list[UnifiedEvent], int]:
+def read_new_transcript_events(
+        path: Any, offset: int = 0, *, include_final_text: bool = False,
+        final_replies: dict[str, str] | None = None) -> tuple[list[UnifiedEvent], int]:
     """从 ``offset`` 字节处读一个新片段，返回 ``(事件, 新 offset)``。
 
     文件被截断或轮转（``size < offset``）时从头读，避免卡死在旧位置。
@@ -75,8 +77,9 @@ def read_new_transcript_events(path: Any, offset: int = 0) -> tuple[list[Unified
     events: list[UnifiedEvent] = []
     line_start = offset
     for raw in chunk[:newline].split(b"\n"):
-        parsed = parse_transcript_line(
-            raw.decode("utf-8", errors="replace"), with_event_ids=True)
+        parsed, final_texts = parse_transcript_line_with_text(
+            raw.decode("utf-8", errors="replace"), with_event_ids=True,
+            include_final_text=include_final_text)
         for event_index, event in enumerate(parsed):
             if not event.event_id:
                 event = event.model_copy(update={
@@ -84,6 +87,9 @@ def read_new_transcript_events(path: Any, offset: int = 0) -> tuple[list[Unified
                         f"claude-code:{file_path}:{line_start}:{event_index}"
                     ),
                 })
+            final_text = final_texts.get(event_index)
+            if final_text and final_replies is not None:
+                final_replies[event.event_id] = final_text
             events.append(event)
         line_start += len(raw) + 1
     return events, consumed
@@ -220,6 +226,9 @@ class ClaudeCodeAdapter:
         # 读取失败的痕迹。调用方（插件主类）可以不传，适配器自己兜一个
         # SDK adapter logger——这样单独 import 的场景（测试、打包校验）也有日志。
         self._logger = logger if logger is not None else _adapter_logger()
+        # Set by the plugin each poll.  Default false keeps every direct adapter
+        # caller from reading or retaining final reply text.
+        self.capture_final_text = False
 
     def available(self) -> bool:
         return self.projects_dir.is_dir()
@@ -243,6 +252,7 @@ class ClaudeCodeAdapter:
         from . import PollBatch
 
         events: list[UnifiedEvent] = []
+        final_replies: dict[str, str] = {}
         offsets = self._offsets.copy()
         prefixes = self._prefixes.copy()
         mtimes = self._mtimes.copy()
@@ -278,7 +288,9 @@ class ClaudeCodeAdapter:
                         # 等长或更长的原地轮转：size 没有缩小，只能比文件头。
                         offset = 0
                         initialized.discard(key)
-                new_events, new_offset = read_new_transcript_events(path, offset)
+                new_events, new_offset = read_new_transcript_events(
+                    path, offset, include_final_text=self.capture_final_text,
+                    final_replies=final_replies)
                 offsets[key] = new_offset
                 mtimes[key] = snapshot.mtime_ns
                 if new_offset:
@@ -322,4 +334,4 @@ class ClaudeCodeAdapter:
             self._file_window = window
             committed = True
 
-        return PollBatch(filled, commit)
+        return PollBatch(filled, commit, final_replies=final_replies)

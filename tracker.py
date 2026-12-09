@@ -173,6 +173,8 @@ class Notice:
     spoken: str = ""
     # 同一失败 incident 的后续升级只出文字，不再让 YUI 重复开口。
     voice_allowed: bool = True
+    # 私密解读只把正文推给用户，日志与失败诊断仅记录长度，不记录内容。
+    log_content: bool = True
 
     def lines(self) -> tuple[str, ...]:
         """普通视图只返回有信息的行；空 detail 不占第二行。"""

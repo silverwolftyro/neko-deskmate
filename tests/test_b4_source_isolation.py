@@ -37,6 +37,7 @@ from plugin.plugins.agent_deskmate.adapters.gateway import (
     read_new_gateway_events,
 )
 from plugin.plugins.agent_deskmate.broadcast import NoticeMerger
+from plugin.plugins.agent_deskmate.final_reply import FinalReplyManager
 from plugin.plugins.agent_deskmate.gated import GatedFailureLog
 from plugin.plugins.agent_deskmate.tracker import ProgressTracker
 
@@ -97,6 +98,7 @@ class WatcherHost:
     _ensure_watchers = AgentDeskmatePlugin._ensure_watchers
     _poll_source = AgentDeskmatePlugin._poll_source
     _poll_once = AgentDeskmatePlugin._poll_once
+    _final_reply_capture_enabled = AgentDeskmatePlugin._final_reply_capture_enabled
     _event_key = AgentDeskmatePlugin._event_key
     _remember_event = AgentDeskmatePlugin._remember_event
     _flush_event_outbox = AgentDeskmatePlugin._flush_event_outbox
@@ -136,6 +138,8 @@ class WatcherHost:
         # 否则 _poll_once 第一轮就 AttributeError。
         self._tracker = ProgressTracker()
         self._tracker_cfg = None
+        self._final_reply_manager = FinalReplyManager()
+        self._advice_pool = None
         self._pending_pushes: list = []
         self._event_ledger = OrderedDict()
         self._event_outbox = {}

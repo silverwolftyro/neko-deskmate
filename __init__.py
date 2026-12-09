@@ -81,6 +81,7 @@ from .approval import (
     ADVICE_STATE_FALLBACK,
     ADVICE_STATE_READY,
     APPROVE_ALLOW,
+    AUTH_SCOPE_FINAL_REPLY_CLOUD,
     AUTH_SCOPES,
     AUTHORIZATION_HEADLINE,
     AUTO_LOW_RISK_ONLY,
@@ -157,10 +158,12 @@ from .event_order import EventOrderBuffer
 from .events import (
     AGENT_CLAUDE_CODE,
     EVENT_TOOL_RESULT,
+    EVENT_TURN_END,
     UnifiedEvent,
     attribute,
     delegated_server,
 )
+from .final_reply import MODE_INFO, FinalReplyManager, final_reply_mode
 from .gated import (
     GATED_DEGRADED_WINDOW_SECONDS,
     MODE_DEGRADED,
@@ -356,6 +359,7 @@ def _deliver_notice(plugin: Any, notice: Notice, *, voice_on: bool,
     if broadcaster is None:
         return "dropped"
     speakable = (_should_speak(notice) and getattr(notice, "voice_allowed", True)
+                 and getattr(notice, "log_content", True)
                  and has_key and voice_on and broadcaster.speak)
     reservation = previous = 0.0
     if speakable:
@@ -376,7 +380,8 @@ def _deliver_notice(plugin: Any, notice: Notice, *, voice_on: bool,
         result = broadcast_notice(
             plugin.push_message, notice,
             source=SOURCE, logger=plugin.logger,
-            ai_behavior=behavior)
+            ai_behavior=behavior,
+            log_content=getattr(notice, "log_content", True))
         sent = result == "sent"
     if behavior == "respond":
         audio_sent = (isinstance(result, tuple) and len(result) == 2
@@ -511,6 +516,7 @@ class NotificationSettingsUpdate(BaseModel):
 
     boundary_notify: bool | None = Field(default=None, strict=True)
     failure_profile: str | None = Field(default=None, max_length=16)
+    final_reply_mode: str | None = Field(default=None, max_length=16)
     voice: bool | None = Field(default=None, strict=True)
 
 
@@ -1431,6 +1437,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # 塞在它后半段的初始化会被缓存路径整条绕过，第一次 poll 就 AttributeError。
         self._tracker = ProgressTracker()
         self._tracker_cfg: TrackerConfig | None = None
+        # 最终回复只在内存中短暂停留；重载 / 配置变更全部丢弃。
+        self._final_reply_manager = FinalReplyManager()
         # SessionEnd 来自 HTTP handler 线程；只在 poll 线程排空，避免跨线程改状态机。
         self._session_end_queue: queue.SimpleQueue = queue.SimpleQueue()
         # Stop 来自 HTTP handler 线程；同样只在 poll 线程排空，避免跨线程改状态机。
@@ -2055,6 +2063,16 @@ class AgentDeskmatePlugin(NekoPluginBase):
         else:
             self.logger.info("同目录通知跨批合并窗口就绪 窗口={:g}s", window)
 
+    def _final_reply_capture_enabled(self, config: dict[str, Any]) -> bool:
+        """Read final text only when interpretation can actually be delivered."""
+        if final_reply_mode(_tracker_section(config).get("final_reply_mode")) != MODE_INFO:
+            return False
+        if not _has_model_key(config):
+            return False
+        approval = self._approval
+        return (approval is not None
+                and AUTH_SCOPE_FINAL_REPLY_CLOUD in approval.authorized_scopes())
+
     def _feed_tracker(self, event: UnifiedEvent) -> list[Notice]:
         """一个事件 → 零或一条 Signal → 零或多条 Notice。
 
@@ -2331,6 +2349,9 @@ class AgentDeskmatePlugin(NekoPluginBase):
 
         mine_roots = _mine_roots(config)
         has_key = _has_model_key(config)
+        final_reply_enabled = self._final_reply_capture_enabled(config)
+        if self._transcript_adapter is not None:
+            self._transcript_adapter.capture_final_text = final_reply_enabled
         voice_on = _to_bool(_tracker_section(config).get("voice"), True)
         self._waiting_view_on = _to_bool(
             _tracker_section(config).get("waiting_view"), True)
@@ -2351,6 +2372,12 @@ class AgentDeskmatePlugin(NekoPluginBase):
                     return PollBatch([], lambda: None)
                 batch = self._poll_source(name, adapter)
                 pending_batches[name] = batch
+            sidecar = getattr(batch, "final_replies", None)
+            if sidecar:
+                if final_reply_enabled:
+                    for event_id, text in sidecar.items():
+                        self._final_reply_manager.stage(event_id, text, time.time())
+                sidecar.clear()
             for event in batch.events:
                 if not order.has_event(batch, event):
                     order.add_event(batch, event, self._event_key(event))
@@ -2402,23 +2429,33 @@ class AgentDeskmatePlugin(NekoPluginBase):
             if order.is_stale(item):
                 stale_count += 1
                 if item.kind == "event":
+                    self._final_reply_manager.discard(item.payload[1])
                     self._remember_event(item.payload[1], EVENT_STATE_DONE)
                 order.resolve(item)
                 continue
             if item.kind == "stop":
                 agent, session, status, tasks, crons, at = item.payload
                 self._tracker.observe_stop(agent, session, at, status, tasks, crons)
+                self._final_reply_manager.invalidate_session(agent, session)
                 order.resolve(item)
                 continue
             if item.kind == "session_end":
                 agent, session, reason, at = item.payload
                 self._tracker.stop(agent, session, at, reason=reason)
+                self._final_reply_manager.invalidate_session(agent, session)
                 order.resolve(item)
                 continue
 
             event, event_id = item.payload
+            if event.event == EVENT_TOOL_RESULT and self._approval is not None:
+                # 终端批准 Plan 后不一定关闭 hook 连接；转录 tool_result 是
+                # 原生流程已处理的可靠信号，只同步卡片，不替终端做决定。
+                self._approval.note_terminal_outcome(
+                    event.tool_use_id or "", agent=event.agent,
+                    session=event.session)
             state = ledger.get(event_id, 0)
             if state == EVENT_STATE_DONE:
+                self._final_reply_manager.discard(event_id)
                 order.resolve(item)
                 continue
             stage = "prepare"
@@ -2429,6 +2466,12 @@ class AgentDeskmatePlugin(NekoPluginBase):
                     stage = "feed"
                     notices = (self._feed_tracker(event)
                                if state != EVENT_STATE_FED else [])
+                    if event.event == EVENT_TURN_END:
+                        quiet = (self._tracker_cfg.completion_quiet_seconds
+                                 if self._tracker_cfg is not None
+                                 else DEFAULT_CONFIG.completion_quiet_seconds)
+                        self._final_reply_manager.activate(
+                            event_id, event, self._tracker, quiet)
                     # 先保存原始通知并标记状态机已推进，再进合并器。
                     # 合并器抛异常时，重放只续做合并/入队，不重复喂 tracker。
                     outbox[event_id] = {
@@ -2488,6 +2531,14 @@ class AgentDeskmatePlugin(NekoPluginBase):
                     count, agent, session or "无")
             global_notices = self._tracker.tick(time.time(), blocked)
             global_notices = self._merger.offer(global_notices, now)
+            quiet = (self._tracker_cfg.completion_quiet_seconds
+                     if self._tracker_cfg is not None
+                     else DEFAULT_CONFIG.completion_quiet_seconds)
+            global_notices.extend(self._final_reply_manager.poll(
+                now, self._tracker, enabled=final_reply_enabled,
+                quiet_seconds=quiet,
+                connection=resolve_model_config(config) if final_reply_enabled else {},
+                pool=self._advice_pool))
 
         self._pending_pushes = _prune_pending_jobs(self._pending_pushes, now)
         jobs: list[Callable[[], str]] = list(self._pending_pushes)
@@ -4164,6 +4215,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
             notifications={
                 "boundary_notify": _to_bool(progress_cfg.get("boundary_notify"), True),
                 "failure_profile": str(progress_cfg.get("failure_profile") or "light"),
+                "final_reply_mode": final_reply_mode(
+                    progress_cfg.get("final_reply_mode")),
                 "voice": _to_bool(progress_cfg.get("voice"), True),
                 "closed_user_exit_seconds": card_retention["user_exit"],
                 "closed_session_clear_seconds": card_retention["session_clear"],
@@ -4459,7 +4512,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         name=tr("entry.settings_set_notifications.name", default="保存通知设置"),
         description=tr(
             "entry.settings_set_notifications.description",
-            default="完成播报、失败档位与语音提醒。",
+            default="完成播报、失败档位、最终回复解读与语音提醒。",
         ),
         params=NotificationSettingsUpdate,
     )
@@ -4470,6 +4523,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
             profile = str(params.failure_profile).strip().lower()
             if profile not in {"light", "medium", "heavy"}:
                 return Err(SdkError("失败档位只能是 light / medium / heavy"))
+        if params.final_reply_mode is not None:
+            mode = final_reply_mode(params.final_reply_mode)
+            if mode != str(params.final_reply_mode).strip().lower():
+                return Err(SdkError("最终回复解读只能是 off / privacy / info"))
         if params.voice is True:
             config = await self._plugin_config()
             if not _has_model_key(config):
@@ -4479,6 +4536,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
             "boundary_notify": params.boundary_notify,
             "failure_profile": (str(params.failure_profile).strip().lower()
                                 if params.failure_profile is not None else None),
+            "final_reply_mode": (final_reply_mode(params.final_reply_mode)
+                                 if params.final_reply_mode is not None else None),
             "voice": params.voice,
         }
         try:
@@ -4498,6 +4557,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
             if value is not None:
                 progress[name] = value
         self._last_config = config
+        if final_reply_mode(progress.get("final_reply_mode")) != MODE_INFO:
+            self._final_reply_manager.clear()
         self._sync_tracker_config(config)
         self.logger.info("通知设置已保存")
         return Ok({"message": "已保存，下一次播报生效。"})
@@ -5101,7 +5162,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
 
         try:
             record = await asyncio.to_thread(
-                self._approval.grant_authorization, wanted)
+                self._approval.grant_authorization, wanted,
+                preserve_existing=AUTH_SCOPE_FINAL_REPLY_CLOUD in wanted)
         except ValueError as exc:
             return Err(SdkError(str(exc)))
         note = (f"已确认授权：{'、'.join(record.scopes)}（版本 v{record.version}）。"

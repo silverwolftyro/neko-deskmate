@@ -5,6 +5,7 @@ import html as html_module
 import json
 import re
 import socket
+import threading
 import time
 from types import SimpleNamespace
 
@@ -148,6 +149,81 @@ def test_terminal_takeover_settles_pending_without_sending_a_decision() -> None:
     assert rows[0]["decided_by"] == DECIDED_BY_TERMINAL
     assert rows[0]["tool_did_not_run"] is False
     assert gateway.stats()["terminal"] == 1
+
+
+def test_tool_result_settles_unique_pending_plan_without_disconnect() -> None:
+    """终端批准 Plan 后 socket 可能不关闭；转录 tool_result 仍须收尾卡片。"""
+    gateway = ApprovalGateway(_Logger(), port=0, timeout_seconds=10)
+    result_box: list[object] = []
+
+    def submit() -> None:
+        result_box.append(gateway.submit({
+            "session_id": "sess-plan-outcome",
+            "tool_name": "ExitPlanMode",
+            "tool_input": {"plan": "先检查，再修改。"},
+        }))
+
+    thread = threading.Thread(target=submit, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            rows = gateway.snapshot()
+            if rows and rows[0]["state"] == "pending":
+                break
+            time.sleep(0.01)
+        else:
+            raise AssertionError("pending Plan was not registered")
+
+        assert gateway.note_terminal_outcome(
+            "plan-tool-use", agent="claude-code", session="sess-plan-outcome")
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+        assert result_box == [None]
+        rows = gateway.snapshot()
+        assert rows[0]["state"] == "settled"
+        assert rows[0]["decided_by"] == DECIDED_BY_TERMINAL
+        assert rows[0]["decision"] is None
+        assert gateway.stats()["terminal"] == 1
+        from plugin.plugins.agent_deskmate.waiting_view import session_cards
+        assert session_cards(
+            approvals=gateway.snapshot(), sessions=[], now=time.time()) == ()
+    finally:
+        gateway.stop()
+        thread.join(timeout=2)
+
+
+def test_tool_result_uses_exact_request_id_before_plan_fallback() -> None:
+    gateway = ApprovalGateway(_Logger(), port=0, timeout_seconds=10)
+    result_box: list[object] = []
+
+    def submit() -> None:
+        result_box.append(gateway.submit({
+            "session_id": "sess-exact-outcome",
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo ok"},
+            "tool_use_id": "tool-exact",
+        }))
+
+    thread = threading.Thread(target=submit, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if gateway.snapshot():
+                break
+            time.sleep(0.01)
+        else:
+            raise AssertionError("pending request was not registered")
+        assert gateway.note_terminal_outcome(
+            "tool-exact", agent="claude-code", session="sess-exact-outcome")
+        thread.join(timeout=2)
+        assert result_box == [None]
+        assert gateway.snapshot()[0]["decided_by"] == DECIDED_BY_TERMINAL
+        assert gateway.stats()["terminal"] == 1
+    finally:
+        gateway.stop()
+        thread.join(timeout=2)
 
 
 def test_client_disconnect_detection_sees_a_closed_socket() -> None:

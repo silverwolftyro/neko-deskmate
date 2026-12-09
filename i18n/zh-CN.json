@@ -193,7 +193,7 @@
   "entry.settings_set_model_connection.name": "保存 AI 连接",
   "entry.settings_set_model_connection.description": "只配置一次模型地址、模型名与接口密钥；建议、解释和审查共用。",
   "entry.settings_set_notifications.name": "保存通知设置",
-  "entry.settings_set_notifications.description": "完成播报、失败档位与语音提醒。",
+  "entry.settings_set_notifications.description": "完成播报、失败档位、最终回复解读与语音提醒。",
   "entry.settings_set_hub_cards.name": "保存任务卡设置",
   "entry.settings_set_hub_cards.description": "调整已关闭会话卡片在任务卡 Hub 中的保留时长。",
   "panel.settings.explain_context": "解释时参考任务上下文",
@@ -213,5 +213,10 @@
   "entry.hub_restore_cards.name": "恢复隐藏的任务卡",
   "entry.hub_restore_cards.description": "撤销 Hub 卡片的关闭与限时忽视，不改变会话或通知状态。",
   "entry.hub_restore_card.name": "恢复这张任务卡",
-  "entry.hub_restore_card.description": "从已忽视卡片区恢复一张卡，不改变会话或通知状态。"
+  "entry.hub_restore_card.description": "从已忽视卡片区恢复一张卡，不改变会话或通知状态。",
+  "panel.settings.final_reply_mode": "最终回复解读",
+  "panel.settings.final_reply_mode_help": "关闭不读正文；隐私优先只用结构化状态；信息优先需 key 与单独云端授权，解读不替换原文、不改变运行状态。",
+  "panel.settings.final_reply_mode.off": "关闭（推荐）",
+  "panel.settings.final_reply_mode.privacy": "隐私优先",
+  "panel.settings.final_reply_mode.info": "信息优先"
 }

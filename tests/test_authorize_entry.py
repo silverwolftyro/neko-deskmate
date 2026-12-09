@@ -46,7 +46,7 @@ class _Approval:
     def __init__(self) -> None:
         self.granted: tuple[str, ...] | None = None
 
-    def grant_authorization(self, scopes: tuple[str, ...]):
+    def grant_authorization(self, scopes: tuple[str, ...], **_kwargs):
         self.granted = scopes
 
         class _Record:

@@ -269,6 +269,21 @@
               "minimum": 0,
               "maximum": 600
             },
+            "final_reply_mode": {
+              "type": "string",
+              "title": "Final reply interpretation",
+              "description": "Off reads no final reply. Privacy uses structured status only. Info reads a redacted user-visible final reply only when a model key and separate cloud authorization are present; interpretation never replaces the original or changes runtime status.",
+              "x-title-i18n": {
+                "en": "Final reply interpretation",
+                "zh-CN": "最终回复自然语言解读"
+              },
+              "x-description-i18n": {
+                "en": "Off reads no final reply. Privacy uses structured status only. Info reads a redacted user-visible final reply only when a model key and separate cloud authorization are present; interpretation never replaces the original or changes runtime status.",
+                "zh-CN": "关闭不读最终回复；隐私优先只用结构化状态；信息优先仅在已有 key 且单独确认云端授权后读取脱敏的用户可见最终回复。解读不替换原文，也不改变运行状态。"
+              },
+              "default": "off",
+              "enum": ["off", "privacy", "info"]
+            },
             "closed_user_exit_seconds": {
               "type": "integer",
               "title": "Keep cards after user exit or logout (seconds)",

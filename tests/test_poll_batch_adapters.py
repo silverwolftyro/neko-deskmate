@@ -79,6 +79,33 @@ def test_claude_batch_commits_offsets_and_has_stable_ids(tmp_path: Path) -> None
     assert adapter.poll_batch() == []
 
 
+def test_claude_final_reply_sidecar_is_opt_in_and_memory_only(tmp_path: Path) -> None:
+    adapter = ClaudeCodeAdapter(tmp_path)
+    path = tmp_path / "session.jsonl"
+    record = {
+        "type": "assistant", "uuid": "final-1", "sessionId": "s",
+        "timestamp": "2026-12-07T00:00:02Z",
+        "message": {"stop_reason": "end_turn", "content": [
+            {"type": "text", "text": "最终结论"},
+        ]},
+    }
+    path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    closed = adapter.poll_batch()
+    assert closed.final_replies == {}
+    closed.commit()
+
+    adapter.capture_final_text = True
+    path.write_text(path.read_text(encoding="utf-8") + json.dumps(
+        dict(record, uuid="final-2")) + "\n", encoding="utf-8")
+    batch = adapter.poll_batch()
+    assert batch.final_replies == {"claude-code:final-2:turn_end:0": "最终结论"}
+    assert "最终结论" not in repr(batch)
+    assert all("最终结论" not in event.model_dump().get("summary", "")
+               for event in batch)
+    batch.commit()
+
+
 def test_claude_file_failure_keeps_old_offset_and_other_file_progress(
         tmp_path: Path, monkeypatch) -> None:
     adapter = ClaudeCodeAdapter(tmp_path, logger=_Logger())
@@ -101,7 +128,7 @@ def test_claude_file_failure_keeps_old_offset_and_other_file_progress(
     good.write_bytes(record("good"))
     original = claude_code_mod.read_new_transcript_events
 
-    def read(path, offset=0):
+    def read(path, offset=0, **_kwargs):
         if Path(path).name == "bad.jsonl":
             raise OSError("locked")
         return original(path, offset)

@@ -994,7 +994,7 @@ def test_the_review_scope_is_separate_from_the_other_two() -> None:
 
     assert AUTH_SCOPE_REVIEW in AUTH_SCOPES
     assert AUTH_SCOPE_REVIEW not in (AUTH_SCOPE_ADVICE, AUTH_SCOPE_AUTO)
-    assert len(AUTH_SCOPES) == 3
+    assert len(AUTH_SCOPES) == 4
 
 
 # ── 7. 命题 3：只读白名单内的命令必须够得到 B9 ───────────────────────────

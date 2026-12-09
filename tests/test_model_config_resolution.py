@@ -13,6 +13,7 @@ from plugin.plugins.agent_deskmate import (
     _has_model_key,
     resolve_model_config,
 )
+from plugin.plugins.agent_deskmate.final_reply import FinalReplyManager
 from plugin.plugins.agent_deskmate.model_advice import ModelAdvisor
 
 
@@ -143,6 +144,7 @@ def test_save_model_connection_never_echoes_key(clear: bool) -> None:
 def test_notification_settings_update_only_provided_fields() -> None:
     host = object.__new__(AgentDeskmatePlugin)
     host.config = _Config()
+    host._final_reply_manager = FinalReplyManager()
     host._last_config = {"progress": {"voice": True}}
     synced = []
 
@@ -273,3 +275,26 @@ def test_normalize_stopped_retention_importable() -> None:
     result = normalize_stopped_retention({})
     assert result == dict(DEFAULT_STOPPED_RETENTION_SECONDS)
     assert all(isinstance(v, float) for v in result.values())
+
+
+@pytest.mark.parametrize("mode", ["off", "privacy", "info"])
+def test_notification_settings_accept_final_reply_modes(mode) -> None:
+    host = object.__new__(AgentDeskmatePlugin)
+    host.config = _Config()
+    host._last_config = {"progress": {}}
+    host._final_reply_manager = FinalReplyManager()
+    host._sync_tracker_config = lambda _config: None
+    host.logger = _Logger()
+    result = asyncio.run(host.settings_set_notifications(
+        NotificationSettingsUpdate(final_reply_mode=mode)))
+    assert "已保存" in str(result)
+    assert host.config.values["agent_deskmate.progress.final_reply_mode"] == mode
+
+
+def test_notification_settings_reject_unknown_final_reply_mode() -> None:
+    host = object.__new__(AgentDeskmatePlugin)
+    host.config = _Config()
+    result = asyncio.run(host.settings_set_notifications(
+        NotificationSettingsUpdate(final_reply_mode="everything")))
+    assert host.config.values == {}
+    assert "off / privacy / info" in str(result)

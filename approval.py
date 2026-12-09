@@ -314,7 +314,7 @@ def is_user_interaction_tool(payload: Any) -> bool:
 DECIDED_BY_USER = "user"                # 用户点了 → 回填
 DECIDED_BY_EXPIRED = "expired"          # 我们先到期 → **不回填、不记成拒绝**
 DECIDED_BY_HOST_TIMEOUT = "host_timeout"  # 连接被宿主断开 → **不回填**
-DECIDED_BY_TERMINAL = "terminal"      # Agent 终端接管并关闭 hook → 同步卡片
+DECIDED_BY_TERMINAL = "terminal"      # Agent 终端 / 原生流程已处理 → 同步卡片
 DECIDED_BY_AI = "ai"                    # L2 自动放行 → 回填，但必须可审计
 DECIDED_BY_RULE = "rule"                  # 用户点过「始终允许/这件事里都允许」→ 回填
 # 只出现在 kind="authorization" 的审计行上：那是"谁确认了授权"，
@@ -326,14 +326,17 @@ DECIDED_BY_AUTHORIZATION = "authorization"
 # 首次开启前必须先让用户确认授权文案。确认记录写进审计（时间、范围、授权版本）。
 # 插件没有任何方法能在运行期自行打开授权。
 
-AUTHORIZATION_VERSION = 1
+AUTHORIZATION_VERSION = 2
 AUTH_SCOPE_ADVICE = "ai_judgement"
 AUTH_SCOPE_AUTO = "auto_decide"
 # B9：自动审查档是**第三个**授权范围，与 auto_decide 分开签。
 # 分开的理由：它放行的东西比 auto_decide 宽（后者今天只覆盖只读白名单），
 # 用户该能只签"给建议"、或"给建议 + 只读白名单自动放行"而**不**签模型审查。
 AUTH_SCOPE_REVIEW = "auto_review"
-AUTH_SCOPES = (AUTH_SCOPE_ADVICE, AUTH_SCOPE_AUTO, AUTH_SCOPE_REVIEW)
+# 最终回复云端解读独立签字；不能借用 ai_judgement / auto_review 的授权。
+AUTH_SCOPE_FINAL_REPLY_CLOUD = "final_reply_cloud"
+AUTH_SCOPES = (AUTH_SCOPE_ADVICE, AUTH_SCOPE_AUTO, AUTH_SCOPE_REVIEW,
+               AUTH_SCOPE_FINAL_REPLY_CLOUD)
 
 # 授权文案里关于 B9 的那一句。**必须含"分类可能出错、错误放行需你承担后果"**——
 # 任务书的硬要求，测试逐句盯着。
@@ -341,6 +344,12 @@ AUTHORIZATION_REVIEW_TEXT = (
     "自动审查档会让模型只看「命令、工作目录、目标本地事实、本地规则档位」"
     "这四类信息后给出风险分类；只有它判「低风险且允许」时才会替你放行，"
     "其余一律仍然问你。模型分类可能出错，错误放行需你承担后果。"
+)
+
+AUTHORIZATION_FINAL_REPLY_TEXT = (
+    "最终回复解读会把脱敏后的用户可见最终回复发送到你配置的模型端点，"
+    "用于生成附加解读；不发送隐藏思维链、工具输出或审批数据。"
+    "解读可能出错，不能代替 Agent 原文，也不能证明任务仍在运行。"
 )
 
 AUTHORIZATION_TITLE = "同桌猫 · 授权确认"
@@ -3129,6 +3138,7 @@ AUTH_SCOPE_TEXT = {
     AUTH_SCOPE_ADVICE: "模型建议",
     AUTH_SCOPE_AUTO: "低风险时自动放行",
     AUTH_SCOPE_REVIEW: "让模型先审一次，低风险才放行",
+    AUTH_SCOPE_FINAL_REPLY_CLOUD: "发送脱敏后的最终回复给模型做附加解读",
 }
 
 
@@ -3144,12 +3154,21 @@ def scope_text(scopes: tuple[str, ...]) -> str:
                      for scope in scopes)
 
 
+def authorization_text_for(scopes: tuple[str, ...]) -> str:
+    """Authorization copy for exactly the scopes shown on this card."""
+    if set(scopes) == {AUTH_SCOPE_FINAL_REPLY_CLOUD}:
+        return AUTHORIZATION_FINAL_REPLY_TEXT
+    if AUTH_SCOPE_FINAL_REPLY_CLOUD in scopes:
+        return AUTHORIZATION_TEXT + AUTHORIZATION_FINAL_REPLY_TEXT
+    return AUTHORIZATION_TEXT
+
+
 def build_authorize_html(*, scopes: tuple[str, ...]) -> str:
     """授权确认卡。文案固定，不掺变量——用户签字前看到的话不该随上下文变。"""
     return (
         "<section>"
         f"<strong>{_escape(AUTHORIZATION_TITLE)}</strong>"
-        f"<p>{_escape(AUTHORIZATION_TEXT)}</p>"
+        f"<p>{_escape(authorization_text_for(scopes))}</p>"
         f"<p class=\"risk\">{_escape(AUTHORIZATION_HEADLINE)}</p>"
         f"<p>本次确认范围：{_escape(scope_text(scopes))}（授权版本 "
         f"v{AUTHORIZATION_VERSION}）</p>"
@@ -4108,7 +4127,7 @@ class ApprovalGateway:
         if record.decided_by == DECIDED_BY_HOST_TIMEOUT:
             return "回填时连接已被宿主断开，决定未送达"
         if record.decided_by == DECIDED_BY_TERMINAL:
-            return "Agent 终端已接管并关闭审批连接，插件卡片同步结束"
+            return "Agent 终端 / 原生流程已处理，插件卡片同步结束"
         # 到期：**不许出现"拒绝"字样**——我们没拒绝，是宿主自己处理的。
         return "到期无人决定；宿主已自行处理，本插件未做判断"
 
@@ -4169,7 +4188,8 @@ class ApprovalGateway:
     # ── 显式授权（规格 §2 硬规则 2） ─────────────────────────────────────────
 
     def grant_authorization(self, scopes: Any, *,
-                            confirmed_by: str = "user") -> AuthorizationRecord:
+                            confirmed_by: str = "user",
+                            preserve_existing: bool = False) -> AuthorizationRecord:
         """记录用户的授权确认。**只有用户在卡片上点了「确认授权」才能走到这。**
 
         插件自身没有任何路径调用它：没有定时任务、没有 hook、没有配置变更会
@@ -4179,6 +4199,9 @@ class ApprovalGateway:
             str(scope) for scope in (scopes or ()) if str(scope) in AUTH_SCOPES))
         if not clean:
             raise ValueError(f"没有可授权的范围（可用：{'/'.join(AUTH_SCOPES)}）")
+        with self._lock:
+            if preserve_existing and self._authorization is not None:
+                clean = tuple(dict.fromkeys(self._authorization.scopes + clean))
         record = AuthorizationRecord(scopes=clean, confirmed_by=confirmed_by or "user")
         with self._lock:
             self._authorization = record
@@ -4229,6 +4252,55 @@ class ApprovalGateway:
             "headline": AUTHORIZATION_HEADLINE,
         })
         return snapshot
+
+    def note_terminal_outcome(self, tool_use_id: str, *, agent: str = "",
+                              session: str = "") -> bool:
+        """转录里出现工具结果：终端 / 原生流程已经处理，插件只收尾卡片。
+
+        PermissionRequest 在某些 Plan 流程里不会关闭 HTTP 连接，socket 探测
+        等不到断开；但工具一旦返回，宿主必然已经走完自己的权限流程。这里
+        **不批准、不拒绝、不回填**，只把仍 pending 的记录标成 terminal，让
+        submit 线程按既有路径写审计与计数，并让 approval timer 结算卡片。
+
+        优先按 tool_use_id 精确配对。官方 PermissionRequest 可能不带该字段，
+        因此 Plan 允许回退到同会话唯一一条缺 id 的待审 Plan；有歧义时不动。
+        """
+        wanted_id = str(tool_use_id or "")
+        wanted_agent = str(agent or "")
+        wanted_session = str(session or "")
+        with self._lock:
+            for record in self._records.values():
+                if not record.is_pending():
+                    continue
+                if (wanted_id and record.request.tool_use_id == wanted_id
+                        and (not wanted_agent
+                             or record.request.agent == wanted_agent)
+                        and (not wanted_session
+                             or record.request.session_id == wanted_session)):
+                    record.decided_by = DECIDED_BY_TERMINAL
+                    record.event.set()
+                    self._logger.info(
+                        "转录工具结果确认终端已处理：请求 {}，插件卡片同步结束",
+                        record.request.request_id)
+                    return True
+            candidates = [
+                record for record in self._records.values()
+                if record.is_pending()
+                and record.request.tool_name == PLAN_REVIEW_TOOL
+                and not record.request.tool_use_id
+                and (not wanted_agent or record.request.agent == wanted_agent)
+                and (not wanted_session
+                     or record.request.session_id == wanted_session)
+            ]
+            if len(candidates) == 1:
+                record = candidates[0]
+                record.decided_by = DECIDED_BY_TERMINAL
+                record.event.set()
+                self._logger.info(
+                    "转录工具结果确认终端已处理（Plan 唯一配对）：请求 {}，"
+                    "插件卡片同步结束", record.request.request_id)
+                return True
+        return False
 
     def note_host_timeout(self, request_id: str) -> None:
         """投递失败：决定可能做了但没送到宿主。

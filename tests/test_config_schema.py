@@ -317,3 +317,11 @@ def test_chinese_text_is_actually_chinese(schema: dict) -> None:
             text = node[key]["zh-CN"]
             assert any("一" <= char <= "鿿" for char in text), (
                 f"{path} 的 {key} 中文栏里没有汉字")
+
+
+def test_final_reply_enum_matches_code_and_defaults_off(schema: dict) -> None:
+    from plugin.plugins.agent_deskmate.final_reply import FINAL_REPLY_MODES
+
+    node = _dig_schema(schema, "agent_deskmate.progress.final_reply_mode")
+    assert tuple(node["enum"]) == FINAL_REPLY_MODES
+    assert node["default"] == "off"

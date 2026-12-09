@@ -193,7 +193,7 @@
   "entry.settings_set_model_connection.name": "Save AI connection",
   "entry.settings_set_model_connection.description": "Configure the model endpoint, model name and API key once; advice, explanations and review share them.",
   "entry.settings_set_notifications.name": "Save notification settings",
-  "entry.settings_set_notifications.description": "Completion notices, failure alert level and voice reminders.",
+  "entry.settings_set_notifications.description": "Completion notices, failure alert level, final reply interpretation and voice reminders.",
   "entry.settings_set_hub_cards.name": "Save task card settings",
   "entry.settings_set_hub_cards.description": "Adjust how long closed session cards stay in the task card Hub.",
   "panel.settings.explain_context": "Use task context in explanations",
@@ -213,5 +213,10 @@
   "entry.hub_restore_cards.name": "Restore hidden task cards",
   "entry.hub_restore_cards.description": "Undo Hub card closing and snoozing without changing session or notification state.",
   "entry.hub_restore_card.name": "Restore this task card",
-  "entry.hub_restore_card.description": "Restore one card from the ignored area without changing session or notification state."
+  "entry.hub_restore_card.description": "Restore one card from the ignored area without changing session or notification state.",
+  "panel.settings.final_reply_mode": "Final reply interpretation",
+  "panel.settings.final_reply_mode_help": "Off reads no reply text; privacy uses structured status only; info needs a key and separate cloud authorization. Interpretation never replaces the original or changes runtime status.",
+  "panel.settings.final_reply_mode.off": "Off (recommended)",
+  "panel.settings.final_reply_mode.privacy": "Privacy first",
+  "panel.settings.final_reply_mode.info": "Information first"
 }

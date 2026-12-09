@@ -258,3 +258,39 @@ def test_settings_set_hub_cards_does_not_rebuild_tracker() -> None:
     )))
     assert "已保存" in str(result)
     assert synced == [], "_sync_tracker_config must NOT be called for hub card settings"
+
+
+def test_final_reply_selector_and_locales() -> None:
+    panel = (ROOT / "ui/panel.tsx").read_text(encoding="utf-8")
+    english = (ROOT / "ui/panel.en.tsx").read_text(encoding="utf-8")
+    assert "panel.settings.final_reply_mode" in panel
+    assert "final_reply_mode: value" in panel
+    assert english.endswith(panel)
+    for locale in ("zh-CN.json", "en.json"):
+        data = json.loads((ROOT / "i18n" / locale).read_text(encoding="utf-8"))
+        for suffix in ("", "_help", ".off", ".privacy", ".info"):
+            assert data.get("panel.settings.final_reply_mode" + suffix)
+
+
+def test_final_reply_panel_state_exposes_independent_authorization() -> None:
+    from plugin.plugins.agent_deskmate.panel_state import build_panel_state
+
+    base = dict(running=True, hook={"state": "ok"}, roots=["D:/work"],
+                api_key_set=False, auto_review_enabled=False,
+                authorized_scopes=[], explain_verbosity="standard",
+                warning_emphasis="all", warning_first_n=3,
+                sessions=[], approvals=[], now=1.0,
+                notifications={"final_reply_mode": "info"})
+    missing_key = build_panel_state(**base)
+    assert missing_key["final_reply"] == {"mode": "info", "signed": False}
+    assert any(item["tone"] == "warning" and "密钥" in item["title"]
+               for item in missing_key["attention"])
+    base.update(api_key_set=True)
+    unsigned = build_panel_state(**base)
+    auth = [item for item in unsigned["attention"]
+            if item.get("action") == "approval_authorize"]
+    assert auth and auth[0]["action_scopes"] == "final_reply_cloud"
+    signed = build_panel_state(**dict(base, authorized_scopes=["final_reply_cloud"]))
+    assert signed["final_reply"]["signed"] is True
+    assert not any(item.get("action_scopes") == "final_reply_cloud"
+                   for item in signed["attention"])

@@ -51,6 +51,7 @@ from plugin.plugins.agent_deskmate.events import (
     EVENT_WAITING,
     UnifiedEvent,
 )
+from plugin.plugins.agent_deskmate.final_reply import FinalReplyManager
 from plugin.plugins.agent_deskmate.gated import GatedFailureLog
 from plugin.plugins.agent_deskmate.progress import ROLE_BOUNDARY, Light, Role
 from plugin.plugins.agent_deskmate.tracker import (
@@ -187,6 +188,7 @@ class _Host:
     _drain_stop_events = AgentDeskmatePlugin._drain_stop_events
     _sync_tracker_config = AgentDeskmatePlugin._sync_tracker_config
     _sync_merge_window = AgentDeskmatePlugin._sync_merge_window
+    _final_reply_capture_enabled = AgentDeskmatePlugin._final_reply_capture_enabled
     _feed_tracker = AgentDeskmatePlugin._feed_tracker
     _approval_blocked_sessions = AgentDeskmatePlugin._approval_blocked_sessions
     _released_gate_sessions = AgentDeskmatePlugin._released_gate_sessions
@@ -224,6 +226,7 @@ class _Host:
                                         speak=speak)
         self._tracker = ProgressTracker()
         self._tracker_cfg: TrackerConfig | None = None
+        self._final_reply_manager = FinalReplyManager()
         self._pending_pushes: list = []
         self._event_ledger = OrderedDict()
         self._event_outbox = {}
@@ -607,11 +610,21 @@ class _FakeApproval:
     """只实现 ``snapshot()``——``_approval_blocked_sessions`` 与
     ``_record_gate_stopped`` 都只调它。"""
 
-    def __init__(self, rows: list[dict]) -> None:
+    def __init__(self, rows: list[dict], scopes: tuple[str, ...] = ()) -> None:
         self._rows = rows
+        self._scopes = set(scopes)
+        self.terminal_outcomes: list[tuple[str, str, str]] = []
+
+    def authorized_scopes(self) -> set[str]:
+        return set(self._scopes)
 
     def snapshot(self) -> list[dict]:
         return self._rows
+
+    def note_terminal_outcome(self, tool_use_id: str, *, agent: str = "",
+                              session: str = "") -> bool:
+        self.terminal_outcomes.append((tool_use_id, agent, session))
+        return True
 
 
 def _pending(session: str, agent: str = AGENT) -> dict:
@@ -666,6 +679,15 @@ def test_an_empty_agent_falls_back_to_claude_code() -> None:
     host = _Host()
     host._approval = _FakeApproval([_pending("s1", agent="")])        # noqa: SLF001
     assert host._approval_blocked_sessions() == {("claude-code", "s1")}  # noqa: SLF001
+
+
+def test_tool_result_notifies_approval_gateway_of_terminal_completion() -> None:
+    at = _now() - 400
+    host = _Host([_ok_step(at, session="s1", action_id="tu_terminal")])
+    host._approval = _FakeApproval([_pending("s1")])  # noqa: SLF001
+    host.poll()
+    assert host._approval.terminal_outcomes == [  # noqa: SLF001
+        ("tu_terminal", AGENT, "s1")]
 
 
 def test_the_blocked_set_reaches_the_tracker_as_bucket_keys() -> None:
@@ -1468,3 +1490,19 @@ def test_drain_session_ends_empty_queue_is_a_noop() -> None:
     host = _Host()
     host._drain_session_ends()                                         # noqa: SLF001
     assert host._tracker.counts()["stopped"] == 0                      # noqa: SLF001
+
+
+@pytest.mark.parametrize("mode,key,scopes,expected", [
+    ("off", True, ("final_reply_cloud",), False),
+    ("privacy", True, ("final_reply_cloud",), False),
+    ("info", False, ("final_reply_cloud",), False),
+    ("info", True, (), False),
+    ("info", True, ("auto_review",), False),
+    ("info", True, ("final_reply_cloud",), True),
+])
+def test_final_reply_capture_requires_mode_key_and_independent_scope(
+        mode, key, scopes, expected) -> None:
+    host = _Host(progress={"final_reply_mode": mode},
+                 model={"api_key": "k"} if key else None)
+    host._approval = _FakeApproval([], scopes)
+    assert host._final_reply_capture_enabled(host.config()) is expected

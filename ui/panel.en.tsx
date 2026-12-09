@@ -158,6 +158,10 @@ type DeskmateState = {
   hook?: HookState
   roots?: string[]
   api_key_set?: boolean
+  final_reply?: {
+    mode?: string
+    signed?: boolean
+  }
   auto_review?: {
     enabled?: boolean
     signed?: boolean
@@ -191,6 +195,7 @@ type DeskmateState = {
   notifications?: {
     boundary_notify?: boolean
     failure_profile?: string
+    final_reply_mode?: string
     voice?: boolean
     closed_user_exit_seconds?: number
     closed_session_clear_seconds?: number
@@ -1339,6 +1344,23 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
                     { label: t("panel.settings.failure_profile.heavy", { defaultValue: "重度" }), value: "heavy" },
                   ]}
                   onChange={(value: string) => onSetNotifications({ failure_profile: value })}
+                />
+              </Field>
+              <Field
+                label={t("panel.settings.final_reply_mode", { defaultValue: "最终回复解读" })}
+                help={t("panel.settings.final_reply_mode_help", {
+                  defaultValue: "关闭不读正文；隐私优先只用结构化状态；信息优先需 key 与单独云端授权，解读不替换原文、不改变运行状态。",
+                })}
+              >
+                <Select
+                  value={state.notifications?.final_reply_mode || "off"}
+                  disabled={!running || savingNotifications}
+                  options={[
+                    { label: t("panel.settings.final_reply_mode.off", { defaultValue: "关闭（推荐）" }), value: "off" },
+                    { label: t("panel.settings.final_reply_mode.privacy", { defaultValue: "隐私优先" }), value: "privacy" },
+                    { label: t("panel.settings.final_reply_mode.info", { defaultValue: "信息优先" }), value: "info" },
+                  ]}
+                  onChange={(value: string) => onSetNotifications({ final_reply_mode: value })}
                 />
               </Field>
               <Switch

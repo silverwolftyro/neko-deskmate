@@ -214,7 +214,8 @@ def push_text(push: Callable[..., dict], text: str, *, source: str, priority: in
               logger: Any, tag: str = "", log_commands: bool = False,
               command_length: int | None = None,
               ai_behavior: str = "blind",
-              visibility: list[str] | None = None) -> str:
+              visibility: list[str] | None = None,
+              log_content: bool = True) -> str:
     """把一段文本推去聊天窗。返回 ``sent`` / 拒绝原因，**永不抛异常**。
 
     ``tag`` 只进日志（``播报未被接受（backpressure）：[error] …``），不进正文。
@@ -236,12 +237,15 @@ def push_text(push: Callable[..., dict], text: str, *, source: str, priority: in
             priority=priority,
         )
     except Exception as exc:  # noqa: BLE001  播报失败绝不能炸掉观测循环
-        logger.warning("播报抛出异常（{}）：{}", type(exc).__name__,
-                       for_log(text, log_commands=log_commands,
-                               command_length=command_length))
+        logged = (for_log(text, log_commands=log_commands,
+                          command_length=command_length)
+                  if log_content else f"<{len(text)} chars>")
+        logger.warning("播报抛出异常（{}）：{}", type(exc).__name__, logged)
         return "exception"
 
-    logged = for_log(text, log_commands=log_commands, command_length=command_length)
+    logged = (for_log(text, log_commands=log_commands,
+                      command_length=command_length)
+              if log_content else f"<{len(text)} chars>")
     if not isinstance(result, dict):
         logger.warning("播报返回了非预期类型 {}：{}", type(result).__name__, logged)
         return "unexpected"
@@ -806,7 +810,8 @@ class NoticeMerger:
 
 
 def broadcast_notice(push: Callable[..., dict], notice: Notice, *, source: str,
-                     logger: Any, ai_behavior: str = "blind") -> str:
+                     logger: Any, ai_behavior: str = "blind",
+                     log_content: bool = True) -> str:
     """播一条状态机 Notice。返回 ``sent`` / 拒绝原因，**永不抛异常**。
 
     **刻意不与 Broadcaster 合体**：规则层播 RuleHit（要脱敏、要合并、要按
@@ -841,13 +846,16 @@ def broadcast_notice(push: Callable[..., dict], notice: Notice, *, source: str,
         # 用户要的是"时不时说一下进行到哪一步"——那正是这一类，
         # 只给删除类开 speak 会得到一个半成品。
         ai_behavior=ai_behavior,
+        log_content=log_content,
     )
     if outcome == "sent":
         # 通知的第一行是 headline（谁、怎么了）；detail 有内容时再落第二行。
         # ``ai_behavior`` 也落：``respond`` 才是"她开口了"，
         # ``blind`` 只上文字。没有这一项就分不清"说了"和"写了"。
+        logged = (for_log(text, log_commands=True) if log_content
+                  else f"<{len(text)} chars>")
         logger.info("已播通知 [{}/{}] {}（{}）", key, ai_behavior,
-                    notice.headline, for_log(text, log_commands=True))
+                    notice.headline, logged)
     return outcome
 
 

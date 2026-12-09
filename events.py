@@ -50,6 +50,7 @@ EVENT_TYPES = (EVENT_TOOL_USE, EVENT_TURN_END, EVENT_ERROR, EVENT_TOOL_RESULT,
 # 只记「长度 + 前 40 字」；打开之后也**必须先脱敏**再写。
 # 权威实现在 ``broadcast.for_log``，本模块不重复第二套。
 SUMMARY_INPUT_MAX = 80
+FINAL_REPLY_TEXT_MAX = 16_384
 
 AGENT_CLAUDE_CODE = "claude-code"
 # Codex 的规范 agent id。**放在这里而不是 adapters/codex.py**：
@@ -467,6 +468,45 @@ def parse_transcript_line(line: str, *, with_event_ids: bool = False) -> list[Un
         events.append(UnifiedEvent(event=EVENT_WAITING_INPUT, tool=None,
                                    summary="等待用户输入", **common))
     return with_ids(events)
+
+
+def parse_transcript_line_with_text(
+        line: str, *, with_event_ids: bool = False,
+        include_final_text: bool = False) -> tuple[list[UnifiedEvent], dict[int, str]]:
+    """Parse events and, only when requested, the user-visible final reply.
+
+    The second result maps the turn_end event index to text.  It is a sidecar
+    for the Claude adapter, never a UnifiedEvent field, so the normal parser
+    and every existing caller keep the no-content contract.
+    """
+    events = parse_transcript_line(line, with_event_ids=with_event_ids)
+    if not include_final_text:
+        return events, {}
+    turn_index = next((i for i, event in enumerate(events)
+                       if event.event == EVENT_TURN_END), None)
+    if turn_index is None:
+        return events, {}
+    try:
+        record = json.loads(line)
+    except (json.JSONDecodeError, ValueError):
+        return events, {}
+    if not isinstance(record, dict) or record.get("type") != "assistant":
+        return events, {}
+    if bool(record.get("isSidechain")) or _clean(record.get("agentId")):
+        return events, {}
+    message = record.get("message")
+    if not isinstance(message, dict) or message.get("stop_reason") != "end_turn":
+        return events, {}
+    content = message.get("content")
+    if not isinstance(content, list):
+        return events, {}
+    parts = [block.get("text") for block in content
+             if isinstance(block, dict) and block.get("type") == "text"
+             and isinstance(block.get("text"), str)]
+    text = "\n".join(parts).strip()
+    if not text or len(text) > FINAL_REPLY_TEXT_MAX:
+        return events, {}
+    return events, {turn_index: text}
 
 
 # ── 网关元数据解析 ─────────────────────────────────────────────────────────

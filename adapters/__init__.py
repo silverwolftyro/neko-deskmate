@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Iterator
 
 from ..events import UnifiedEvent
@@ -38,6 +38,7 @@ class PollBatch:
 
     events: list[UnifiedEvent]
     commit: Callable[[], None]
+    final_replies: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         callback = self.commit

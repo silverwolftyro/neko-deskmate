@@ -28,6 +28,7 @@ from plugin.plugins.agent_deskmate.events import (
     delegated_server,
     parse_gateway_row,
     parse_transcript_line,
+    parse_transcript_line_with_text,
     to_iso_utc,
 )
 from pydantic import ValidationError
@@ -129,6 +130,42 @@ def test_turn_end_record_yields_boundary_and_waiting_input() -> None:
     events = parse_transcript_line(_json(TURN_END_RECORD))
     assert [event.event for event in events] == [EVENT_TURN_END, "waiting_input"]
     assert events[0].tool is None
+
+
+def test_final_reply_text_is_opt_in_and_never_enters_the_event() -> None:
+    events, texts = parse_transcript_line_with_text(_json(TURN_END_RECORD))
+    assert texts == {}
+    events, texts = parse_transcript_line_with_text(
+        _json(TURN_END_RECORD), include_final_text=True)
+    assert [event.event for event in events] == [EVENT_TURN_END, "waiting_input"]
+    assert texts == {0: "好的"}
+    assert "好的" not in json.dumps(events[0].model_dump(), ensure_ascii=False)
+
+
+def test_final_reply_extraction_excludes_hidden_and_subagent_content() -> None:
+    record = dict(TURN_END_RECORD)
+    record["message"] = {"stop_reason": "end_turn", "content": [
+        {"type": "thinking", "thinking": "隐藏内容"},
+        {"type": "text", "text": "可见结论"},
+    ]}
+    assert parse_transcript_line_with_text(
+        _json(record), include_final_text=True)[1] == {0: "可见结论"}
+    record["isSidechain"] = True
+    assert parse_transcript_line_with_text(
+        _json(record), include_final_text=True)[1] == {}
+    record["isSidechain"] = False
+    record["agentId"] = "subagent-1"
+    assert parse_transcript_line_with_text(
+        _json(record), include_final_text=True)[1] == {}
+
+
+def test_oversized_final_reply_is_not_partially_interpreted() -> None:
+    record = dict(TURN_END_RECORD)
+    record["message"] = {"stop_reason": "end_turn", "content": [
+        {"type": "text", "text": "x" * 16_385},
+    ]}
+    assert parse_transcript_line_with_text(
+        _json(record), include_final_text=True)[1] == {}
 
 
 def test_api_error_record_yields_error_event() -> None:

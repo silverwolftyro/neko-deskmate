@@ -1215,7 +1215,7 @@ def test_l2_auto_allow_is_audited_with_model_and_reason(port: int) -> None:
         # 授权溯源必须能在审计里查到：谁授权的、授权到什么范围、哪个版本
         assert "ai_judgement" in row["authorization"]
         assert "auto_decide" in row["authorization"]
-        assert "v1" in row["authorization"]
+        assert "v2" in row["authorization"]
         assert gateway.stats()["ai"] == 1
     finally:
         gateway.stop()
@@ -1740,7 +1740,8 @@ def test_every_card_the_user_can_see_has_no_internal_words() -> None:
         assert phrase not in AUTHORIZATION_TEXT, (
             f"授权正文里出现了内部词 {phrase!r}")
     assert scope_text(AUTH_SCOPES) == ("模型建议、低风险时自动放行、"
-                                     "让模型先审一次，低风险才放行")
+                                     "让模型先审一次，低风险才放行、"
+                                     "发送脱敏后的最终回复给模型做附加解读")
     # 结果卡（三种结局都要查）。第四条用人话版的授权溯源——
     # 它正是 _settle_approval_card 现在传进去的那一种。
     for note in ("已允许，Claude Code 继续执行。",
@@ -2203,8 +2204,9 @@ def test_grant_writes_an_audit_row_with_scope_and_version(tmp_path: Path) -> Non
                               authorization_path=tmp_path / "authorization.json")
     record = gateway.grant_authorization([AUTH_SCOPE_AUTO, AUTH_SCOPE_ADVICE,
                                           AUTH_SCOPE_REVIEW, "不是合法范围"])
-    assert set(record.scopes) == set(AUTH_SCOPES)     # 非法范围被丢掉，不猜
-    assert set(gateway.authorized_scopes()) == set(AUTH_SCOPES)
+    expected = {AUTH_SCOPE_ADVICE, AUTH_SCOPE_AUTO, AUTH_SCOPE_REVIEW}
+    assert set(record.scopes) == expected              # 非法范围被丢掉，不猜
+    assert set(gateway.authorized_scopes()) == expected
 
     rows = gateway.audit_rows()
     assert len(rows) == 1
@@ -2215,7 +2217,7 @@ def test_grant_writes_an_audit_row_with_scope_and_version(tmp_path: Path) -> Non
     assert "ai_judgement" in row["authorization"]
     assert "auto_decide" in row["authorization"]
     assert "auto_review" in row["authorization"]
-    assert "v1" in row["authorization"]
+    assert "v2" in row["authorization"]
     assert "承担后果" in row["reason"]
     assert row["time"]                                # ISO 时间
 
@@ -2575,8 +2577,8 @@ def test_authorization_record_round_trips_through_json() -> None:
                                  note="测试")
     restored = AuthorizationRecord.model_validate(json.loads(record.model_dump_json()))
     assert restored.scopes == AUTH_SCOPES
-    assert restored.version == 1
-    assert "v1" in restored.as_audit_text()
+    assert restored.version == 2
+    assert "v2" in restored.as_audit_text()
     assert restored.as_dict()["scopes"] == list(AUTH_SCOPES)
     assert restored.as_dict()["confirmed_time"]
 
@@ -2630,3 +2632,21 @@ def test_the_warning_banner_keeps_the_risk_marker() -> None:
     # 假承诺的两处措辞都不许回来
     assert "任何配置都不会" not in WARNING_BANNER
     assert "永远不会" not in WARNING_BANNER
+
+
+def test_final_reply_scope_has_independent_cloud_copy_and_preserves_scopes(tmp_path) -> None:
+    from plugin.plugins.agent_deskmate.approval import (
+        AUTH_SCOPE_FINAL_REPLY_CLOUD,
+    )
+
+    gateway = ApprovalGateway(ListLogger(), audit_path=tmp_path / "audit",
+                            authorization_path=tmp_path / "authorization.json")
+    gateway.grant_authorization([AUTH_SCOPE_AUTO])
+    record = gateway.grant_authorization(
+        [AUTH_SCOPE_FINAL_REPLY_CLOUD], preserve_existing=True)
+    assert set(record.scopes) == {AUTH_SCOPE_AUTO, AUTH_SCOPE_FINAL_REPLY_CLOUD}
+    only = build_authorize_html(scopes=(AUTH_SCOPE_FINAL_REPLY_CLOUD,))
+    assert "用户可见最终回复" in only
+    assert "隐藏思维链" in only
+    assert "不能证明任务仍在运行" in only
+    assert AUTHORIZATION_HEADLINE in only

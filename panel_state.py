@@ -131,6 +131,28 @@ def build_panel_state(
             "action_scopes": "auto_review",
         })
 
+    final_reply_mode = str((notifications or {}).get("final_reply_mode") or "off")
+    if final_reply_mode == "info" and not api_key_set:
+        attention.append({
+            "ts": now,
+            "tone": "warning",
+            "title": "最终回复解读已开启但缺模型密钥",
+            "detail": "信息优先需要 key 才能生成解读；当前不会读取或外发最终回复。"
+                      "请在「AI 解释（可选）」里填 key，或切回关闭 / 隐私优先。",
+            "action": None,
+        })
+    elif (final_reply_mode == "info"
+          and "final_reply_cloud" not in authorized_scopes):
+        attention.append({
+            "ts": now,
+            "tone": "danger",
+            "title": "最终回复解读还未确认云端授权",
+            "detail": "信息优先只会在你签字后读取脱敏的用户可见最终回复，"
+                      "并发送到配置的模型端点；不发送隐藏思维链、工具输出或审批数据。",
+            "action": "approval_authorize",
+            "action_scopes": "final_reply_cloud",
+        })
+
     # ── 会话列表 ───────────────────────────────────────────────────────────
     session_rows = []
     for state in sorted(
@@ -276,6 +298,10 @@ def build_panel_state(
             "signed": "auto_review" in authorized_scopes,
             "advice_signed": "ai_judgement" in authorized_scopes,
             "auto_signed": "auto_decide" in authorized_scopes,
+        },
+        "final_reply": {
+            "mode": final_reply_mode,
+            "signed": "final_reply_cloud" in authorized_scopes,
         },
         "explain_verbosity": explain_verbosity,
         "explain_include_context": bool(explain_include_context),
