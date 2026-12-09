@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import io
 import json
 import re
@@ -24,7 +25,12 @@ from pathlib import Path
 
 import pytest
 
-from tools.host_meta_compat import _payload_hash, downgrade, main
+# Ruff 0.12 (release CI) and newer local Ruff disagree on whether this
+# repository-local helper is first-party. Resolve it explicitly so both pass.
+_compat = importlib.import_module("tools.host_meta_compat")
+_payload_hash = _compat._payload_hash
+downgrade = _compat.downgrade
+main = _compat.main
 
 META_REL = "payload/plugins/agent_deskmate/plugin.meta.json"
 
