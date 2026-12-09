@@ -37,8 +37,6 @@ from types import SimpleNamespace
 from typing import Any, Callable
 from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import BaseModel, Field
-
 from plugin.sdk.plugin import (
     CardSubmissionError,
     Err,
@@ -53,6 +51,7 @@ from plugin.sdk.plugin import (
     tr,
     ui,
 )
+from pydantic import BaseModel, Field
 
 from . import hookhealth
 from .adapters import (

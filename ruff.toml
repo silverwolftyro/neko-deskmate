@@ -8,6 +8,9 @@ respect-gitignore = false
 [lint]
 select = ["E4", "E7", "E9", "F", "I"]
 
-# CI 的复用工作流使用 ``ruff --isolated``，不会读取本文件。不要强制
-# ``plugin.*`` / ``tools`` 的第三方分组：隔离模式会按源码布局把它们识别为
-# 一方组，强制覆盖反而会造成本地与 CI 的 I001 分叉（0.6.154 已复核）。
+# CI 的复用工作流使用 ``ruff --isolated``，不会读取本文件；隔离模式下
+# ``plugin.*`` 与 ``pytest`` 同属第三方分组。本地配置必须显式对齐同一口径，
+# 否则会出现「本地 Ruff 与 CI 互相打架」——本文件原本的 first-party 声明
+# 正是 0.6.128 Release CI 的 15 条 I001 根因。
+[lint.isort]
+known-third-party = ["plugin", "tools"]
