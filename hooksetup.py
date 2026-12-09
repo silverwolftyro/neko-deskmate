@@ -228,7 +228,10 @@ def relay_command_for(interpreter: str, script: str, port: int, *,
     失败兜底全部在 ``RELAY_RUNNER`` 的 Python 层完成，不依赖 shell 的
     ``||``——Git Bash 与 cmd 对退出语义不同，不能把正确性押在壳上。
     """
-    rendered = f'"{interpreter}"' if any(char.isspace() for char in interpreter) else interpreter
+    # 始终给解释器加双引号：Windows 绝对路径里的反斜杠在 Git Bash / POSIX
+    # shell 中会被当转义符，裸写会把 C:\Python314\python.exe 吃掉成
+    # C:Python314python.exe。双引号同时兼容 cmd 与 Git Bash。
+    rendered = f'"{interpreter}"'
     return (f'{rendered} -c "{RELAY_RUNNER}" "{script}" '
             f"{int(port)} --marker {marker}")
 

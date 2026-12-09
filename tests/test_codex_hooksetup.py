@@ -65,8 +65,8 @@ def test_both_command_fields_are_written() -> None:
     # POSIX 上 Path 仍生成合法命令，只是分隔符保持正斜杠。
     if os.name == "nt":
         assert "\\" in handler["commandWindows"]
-    assert handler["commandWindows"].startswith("python ")
-    assert handler["command"].startswith("python3 ")
+    assert handler["commandWindows"].startswith('"python" ')
+    assert handler["command"].startswith('"python3" ')
     assert " -c " in handler["commandWindows"]
     assert " -c " in handler["command"]
     assert "||" not in handler["commandWindows"]

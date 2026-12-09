@@ -313,7 +313,9 @@ def test_third_failure_quarantines_only_the_poison_event(
         host._poll_once({})
 
     assert calls == ["e1", "e1", "e1", "e2"]
-    assert len(ticks) == 3
+    # Failed/blocked rounds must not evaluate timeouts against a partially
+    # applied global order; only the successful round ticks the tracker.
+    assert len(ticks) == 1
     assert source.commit_count == 1
     assert host._event_ledger["e1"] == module.EVENT_STATE_DONE
     assert "e1" not in host._event_outbox

@@ -153,6 +153,7 @@ from .commands import (
     opacity_is_the_only_reason,
     parse_uncertainty,
 )
+from .event_order import EventOrderBuffer
 from .events import (
     AGENT_CLAUDE_CODE,
     EVENT_TOOL_RESULT,
@@ -290,8 +291,21 @@ MAX_BROADCAST_PER_TICK = 5
 
 # 观测事件重放账本：只存 ID 与处理阶段，不存事件内容或路径。
 EVENT_DEDUP_MAX = 4096
+EVENT_ORDER_MAX = 4096
+EVENT_ORDER_GRACE_SECONDS = 3.0
 EVENT_STATE_FED = 1
 EVENT_STATE_DONE = 2
+
+
+def _event_order_buffer(plugin: Any) -> EventOrderBuffer:
+    """Lazily create ordering state, including for lightweight test hosts."""
+    order = getattr(plugin, "_event_order", None)
+    if order is None:
+        order = plugin._event_order = EventOrderBuffer(
+            max_items=EVENT_ORDER_MAX,
+            grace_seconds=EVENT_ORDER_GRACE_SECONDS,
+        )
+    return order
 
 # 单轮审批卡并发上限：模型 worker 已有界，SDK 建卡/结算也不能一次全放出去。
 MAX_CARD_TASKS_PER_TICK = 8
@@ -1421,6 +1435,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
         self._session_end_queue: queue.SimpleQueue = queue.SimpleQueue()
         # Stop 来自 HTTP handler 线程；同样只在 poll 线程排空，避免跨线程改状态机。
         self._stop_queue: queue.SimpleQueue = queue.SimpleQueue()
+        # Uncommitted source batches stay cached while the global reorder buffer
+        # holds any of their events; polling them again would only duplicate work.
+        self._pending_source_batches: dict[str, PollBatch] = {}
+        self._event_order: EventOrderBuffer | None = None
         # 本轮没发完的推送。**这个字段修的是一个已发布 bug**：0.3.2 在
         # 条数上限处直接 `return`，而适配器的 offset 在那之前已经推进过了，
         # 于是日志写"余下留待下一轮"、实际那条通知永久消失。
@@ -2194,22 +2212,25 @@ class AgentDeskmatePlugin(NekoPluginBase):
         self._pending_pushes = _prune_pending_jobs(self._pending_pushes, now)
 
     def _drain_stop_events(self) -> None:
-        """把 HTTP 线程收到的 Stop 后台快照在 poll 线程应用到状态机。"""
-        while True:
+        """把 HTTP Stop 快照放入与轮询事件共享的全局时间缓冲。"""
+        order = _event_order_buffer(self)
+        while len(order) < EVENT_ORDER_MAX:
             try:
                 agent, session, status, tasks, crons, at = self._stop_queue.get_nowait()
             except queue.Empty:
                 return
-            self._tracker.observe_stop(agent, session, at, status, tasks, crons)
+            order.add_hook(
+                "stop", (agent, session, status, tasks, crons, at), at)
 
     def _drain_session_ends(self) -> None:
-        """把 HTTP 线程收到的 SessionEnd 在 poll 线程应用到状态机。"""
-        while True:
+        """把 HTTP SessionEnd 放入与轮询事件共享的全局时间缓冲。"""
+        order = _event_order_buffer(self)
+        while len(order) < EVENT_ORDER_MAX:
             try:
                 agent, session, reason, at = self._session_end_queue.get_nowait()
             except queue.Empty:
                 return
-            self._tracker.stop(agent, session, at, reason=reason)
+            order.add_hook("session_end", (agent, session, reason, at), at)
 
     def _event_key(self, event: UnifiedEvent) -> str:
         """生产事件由适配器给稳定 ID；旧桩/缺字段时才用元数据回退。"""
@@ -2303,7 +2324,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         return kept
 
     def _poll_once(self, config: dict[str, Any]) -> list[str]:
-        """扫观测源 → 规则/状态机 → 入队 → 提交水位。同步函数，由 timer 跑。"""
+        """扫观测源 → 全局重排 → 规则/状态机 → 入队 → 提交水位。"""
         broadcaster = self._ensure_watchers(config)
         if broadcaster is None:
             return []
@@ -2314,25 +2335,44 @@ class AgentDeskmatePlugin(NekoPluginBase):
         self._waiting_view_on = _to_bool(
             _tracker_section(config).get("waiting_view"), True)
 
+        order = _event_order_buffer(self)
+        self._drain_stop_events()
+        self._drain_session_ends()
+        pending_batches = getattr(self, "_pending_source_batches", None)
+        if pending_batches is None:
+            pending_batches = self._pending_source_batches = {}
+
+        def read_batch(name: str, adapter: Any) -> PollBatch:
+            batch = pending_batches.get(name)
+            if batch is None:
+                # Once the reorder buffer is saturated, do not pull more source
+                # history until the existing backlog has drained.
+                if len(order) >= EVENT_ORDER_MAX:
+                    return PollBatch([], lambda: None)
+                batch = self._poll_source(name, adapter)
+                pending_batches[name] = batch
+            for event in batch.events:
+                if not order.has_event(batch, event):
+                    order.add_event(batch, event, self._event_key(event))
+            return batch
+
         batches: list[tuple[str, PollBatch]] = []
         if self._transcript_adapter is not None:
-            batches.append(("转录", self._poll_source("转录", self._transcript_adapter)))
+            batches.append(("转录", read_batch("转录", self._transcript_adapter)))
         if self._gateway_adapter is not None:
-            batches.append(("网关", self._poll_source("网关", self._gateway_adapter)))
+            batches.append(("网关", read_batch("网关", self._gateway_adapter)))
         if self._codex_adapter is not None:
-            batches.append(("Codex", self._poll_source("Codex", self._codex_adapter)))
+            batches.append(("Codex", read_batch("Codex", self._codex_adapter)))
             note = self._codex_adapter.unreadable_note()
             if note:
                 self._source_state["codex_rollout"] = "format_unreadable"
         if self._opencode_adapter is not None:
-            batches.append(("opencode", self._poll_source("opencode", self._opencode_adapter)))
+            batches.append(("opencode", read_batch("opencode", self._opencode_adapter)))
             if self._opencode_adapter.unreadable_note():
                 self._source_state["opencode_db"] = "tool_calls_missing"
 
         self._sync_tracker_config(config)
         self._restore_pending_completions(config)
-        self._drain_stop_events()
-        self._drain_session_ends()
         self._record_gate_stopped()
 
         if getattr(self, "_event_ledger", None) is None:
@@ -2346,76 +2386,100 @@ class AgentDeskmatePlugin(NekoPluginBase):
             failures = self._event_failures = OrderedDict()
         reviewer = _broadcast_reviewer(config)
         now = time.time()
-        ready_batches: list[PollBatch] = []
+
+        overflow = len(order) >= EVENT_ORDER_MAX
+        if overflow and not getattr(self, "_event_order_overflow_logged", False):
+            self.logger.warning(
+                "全局事件重排缓冲达到上限 %d 条，提前释放并推进水位；"
+                "更晚到达的旧事件将按迟到隔离", EVENT_ORDER_MAX)
+            self._event_order_overflow_logged = True
+        elif len(order) < EVENT_ORDER_MAX:
+            self._event_order_overflow_logged = False
+
         queue_blocked = False
+        stale_count = 0
+        for item in order.ready(now, force=overflow):
+            if order.is_stale(item):
+                stale_count += 1
+                if item.kind == "event":
+                    self._remember_event(item.payload[1], EVENT_STATE_DONE)
+                order.resolve(item)
+                continue
+            if item.kind == "stop":
+                agent, session, status, tasks, crons, at = item.payload
+                self._tracker.observe_stop(agent, session, at, status, tasks, crons)
+                order.resolve(item)
+                continue
+            if item.kind == "session_end":
+                agent, session, reason, at = item.payload
+                self._tracker.stop(agent, session, at, reason=reason)
+                order.resolve(item)
+                continue
 
-        for _name, batch in batches:
-            batch_ready = True
-            for event in batch.events:
-                event_id = self._event_key(event)
-                state = ledger.get(event_id, 0)
-                if state == EVENT_STATE_DONE:
+            event, event_id = item.payload
+            state = ledger.get(event_id, 0)
+            if state == EVENT_STATE_DONE:
+                order.resolve(item)
+                continue
+            stage = "prepare"
+            try:
+                if event_id not in outbox:
+                    stage = "hits"
+                    hits = _hits_for_event(event, mine_roots)
+                    stage = "feed"
+                    notices = (self._feed_tracker(event)
+                               if state != EVENT_STATE_FED else [])
+                    # 先保存原始通知并标记状态机已推进，再进合并器。
+                    # 合并器抛异常时，重放只续做合并/入队，不重复喂 tracker。
+                    outbox[event_id] = {
+                        "hits": hits,
+                        "notices": notices,
+                        "ready_notices": [],
+                        "prepared": False,
+                    }
+                    if state != EVENT_STATE_FED:
+                        self._remember_event(event_id, EVENT_STATE_FED)
+                effects = outbox[event_id]
+                if not effects["prepared"]:
+                    stage = "merge"
+                    notices = list(effects["notices"])
+                    effects["ready_notices"] = (
+                        self._merger.offer(notices, now) if notices else [])
+                    effects["prepared"] = True
+                stage = "flush"
+                flushed = self._flush_event_outbox(
+                    event_id, reviewer=reviewer, broadcaster=broadcaster,
+                    now=now, voice_on=voice_on, has_key=has_key)
+            except Exception as exc:
+                # 单事件确定性异常不能卡住整条轮询，也不能静默丢事件。
+                # 前两次保留批次重试；第三次隔离该事件并继续后续事件。
+                count = failures.get(event_id, 0) + 1
+                failures[event_id] = count
+                failures.move_to_end(event_id)
+                while len(failures) > EVENT_DEDUP_MAX:
+                    failures.popitem(last=False)
+                self.logger.error(
+                    "观测事件处理失败（{} 阶段，第 {}/3 次，{}）：{}",
+                    stage, count, type(exc).__name__, event_id)
+                if count >= 3:
+                    failures.pop(event_id, None)
+                    outbox.pop(event_id, None)
+                    self._remember_event(event_id, EVENT_STATE_DONE)
+                    order.resolve(item)
                     continue
-                stage = "prepare"
-                try:
-                    if event_id not in outbox:
-                        stage = "hits"
-                        hits = _hits_for_event(event, mine_roots)
-                        stage = "feed"
-                        notices = (self._feed_tracker(event)
-                                   if state != EVENT_STATE_FED else [])
-                        # 先保存原始通知并标记状态机已推进，再进合并器。
-                        # 合并器抛异常时，重放只续做合并/入队，不重复喂 tracker。
-                        outbox[event_id] = {
-                            "hits": hits,
-                            "notices": notices,
-                            "ready_notices": [],
-                            "prepared": False,
-                        }
-                        if state != EVENT_STATE_FED:
-                            self._remember_event(event_id, EVENT_STATE_FED)
-                    effects = outbox[event_id]
-                    if not effects["prepared"]:
-                        stage = "merge"
-                        notices = list(effects["notices"])
-                        effects["ready_notices"] = (
-                            self._merger.offer(notices, now) if notices else [])
-                        effects["prepared"] = True
-                    stage = "flush"
-                    flushed = self._flush_event_outbox(
-                        event_id, reviewer=reviewer, broadcaster=broadcaster,
-                        now=now, voice_on=voice_on, has_key=has_key)
-                except Exception as exc:
-                    # 单事件确定性异常不能卡住整条轮询，也不能静默丢事件。
-                    # 前两次保留批次重试；第三次隔离该事件并继续后续事件。
-                    count = failures.get(event_id, 0) + 1
-                    failures[event_id] = count
-                    failures.move_to_end(event_id)
-                    while len(failures) > EVENT_DEDUP_MAX:
-                        failures.popitem(last=False)
-                    self.logger.error(
-                        "观测事件处理失败（{} 阶段，第 {}/3 次，{}）：{}",
-                        stage, count, type(exc).__name__, event_id)
-                    if count >= 3:
-                        failures.pop(event_id, None)
-                        outbox.pop(event_id, None)
-                        self._remember_event(event_id, EVENT_STATE_DONE)
-                        continue
-                    batch_ready = False
-                    break
-                failures.pop(event_id, None)
-                if not flushed:
-                    batch_ready = False
-                    queue_blocked = True
-                    break
-            if batch_ready:
-                ready_batches.append(batch)
-            if queue_blocked:
+                queue_blocked = True
                 break
+            failures.pop(event_id, None)
+            if not flushed:
+                queue_blocked = True
+                break
+            order.resolve(item)
 
+        if stale_count:
+            self.logger.info("隔离 %d 条晚于全局事件水位的旧事件", stale_count)
         global_notices: list[Notice] = []
         if not queue_blocked:
-            blocked = self._approval_blocked_sessions()
+            blocked = self._approval_blocked_sessions() | order.pending_sessions()
             dropped = self._tracker.release_gate(self._released_gate_sessions(blocked))
             for (agent, session), count in sorted(dropped.items()):
                 self.logger.info(
@@ -2439,13 +2503,18 @@ class AgentDeskmatePlugin(NekoPluginBase):
         jobs.sort(key=self._job_sort_key)
 
         # 下游规则、状态机与播报队列都已完成；此刻才提交各源水位。
-        for batch in ready_batches:
+        for name, batch in batches:
+            if not order.batch_complete(batch):
+                continue
             try:
                 batch.commit()
             except Exception as exc:
                 self.logger.warning(
                     "观测源水位提交失败（{}），下轮允许重放：{}",
                     type(exc).__name__, exc)
+            else:
+                pending_batches.pop(name, None)
+                order.forget_batch(batch)
 
         outcomes: list[str] = []
         for job in jobs:
@@ -2453,9 +2522,9 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 break
             outcomes.append(job())
 
-        overflow = jobs[len(outcomes):]
-        if overflow:
-            self._pending_pushes = self._trim_pending_overflow(overflow)
+        overflow_jobs = jobs[len(outcomes):]
+        if overflow_jobs:
+            self._pending_pushes = self._trim_pending_overflow(overflow_jobs)
             self.logger.info("本轮推送已达上限 %d 条，余下 %d 条下一轮接着发",
                              MAX_BROADCAST_PER_TICK, len(self._pending_pushes))
 

@@ -1414,6 +1414,11 @@ def test_drain_session_ends_passes_reason_to_tracker() -> None:
     at = _now()
     host._session_end_queue.put(("claude-code", "s1", "logout", at))   # noqa: SLF001
     host._drain_session_ends()                                         # noqa: SLF001
+    order = plugin_module._event_order_buffer(host)
+    for item in order.ready(at + 1, force=True):
+        host._tracker.stop(item.payload[0], item.payload[1], item.payload[3],
+                             reason=item.payload[2])
+        order.resolve(item)
     state = host._tracker.state_of("claude-code", "s1")               # noqa: SLF001
     assert state is not None
     assert state.light is Light.STOPPED
@@ -1428,6 +1433,11 @@ def test_drain_session_ends_handles_unknown_reason() -> None:
     host._session_end_queue.put(("claude-code", "s2", "", _now()))        # noqa: SLF001
     host._session_end_queue.put(("claude-code", "s3", None, _now()))      # noqa: SLF001
     host._drain_session_ends()                                            # noqa: SLF001
+    order = plugin_module._event_order_buffer(host)
+    for item in order.ready(time.time() + 1, force=True):
+        host._tracker.stop(item.payload[0], item.payload[1], item.payload[3],
+                             reason=item.payload[2])
+        order.resolve(item)
     for sid, expected_cause in [("s1", "unknown"), ("s2", "unknown"),
                                  ("s3", "unknown")]:
         s = host._tracker.state_of("claude-code", sid)                    # noqa: SLF001
