@@ -27,14 +27,18 @@ from plugin.plugins.agent_deskmate.commands import (
     RECOVERY_WORDS,
     UNKNOWN_ACTION,
     absolute_target,
+    analyze_command,
     card_lines,
     conclusion_for,
+    delete_segment_texts,
+    delete_targets,
     discard_facts,
     fact_line,
     first_banned,
     is_delete_command,
     is_single_action,
     scope_line,
+    severity_for_tier,
     strip_heredocs,
     target_unparseable,
     translate,
@@ -737,3 +741,25 @@ def test_discard_facts_only_reports_non_delete_segments(command, expected):
     所有删除都拿 RULE_DISCARD，B9 从此再也不审删除。"""
     got = tuple(f.action for f in discard_facts(command))
     assert got == expected, command
+
+
+@pytest.mark.parametrize("case_clause", [
+    'case "$DOCSREPO" in /tmp/neko-docs.*/repo) rm -rf "$DOCSREPO/repo" ;; esac',
+    'case "$DOCSREPO" in\n  /tmp/neko-docs.*/repo)\n'
+    '    rm -rf "$DOCSREPO/repo"\n    ;;\nesac',
+])
+def test_case_pattern_is_not_a_delete_target(case_clause) -> None:
+    command = ('DOCSREPO=/tmp/neko-docs.demo\n' + case_clause
+               + '\nrm -f /tmp/neko_docs_repo_path')
+    assert delete_segment_texts(command) == [
+        'rm -rf "$DOCSREPO/repo"', 'rm -f /tmp/neko_docs_repo_path']
+    assert delete_targets(command) == (
+        '/tmp/neko-docs.demo/repo', '/tmp/neko_docs_repo_path')
+    assert analyze_command(command, CWD).tier == 'recoverable'
+    assert severity_for_tier(analyze_command(command, CWD).tier) == 'notice'
+
+
+def test_quoted_case_example_is_not_executed() -> None:
+    command = 'echo "case x in y) rm -rf /tmp/z ;; esac"'
+    assert delete_segment_texts(command) == []
+    assert analyze_command(command, CWD).tier == 'unknown'

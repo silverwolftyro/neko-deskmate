@@ -51,6 +51,7 @@ def build_panel_state(
     now: float,
     agents: list[dict[str, Any]] | None = None,
     agent_sessions: dict[str, list[dict[str, Any]]] | None = None,
+    input_guard: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """把插件的内部状态压成面板要的那一份。
 
@@ -85,6 +86,31 @@ def build_panel_state(
             "title": hook.get("title", "审批功能有问题"),
             "detail": hook.get("detail", ""),
             "action": hook.get("action"),
+        })
+
+    guard_hook = hook.get("input_guard")
+    if isinstance(guard_hook, dict) and guard_hook.get("state") not in (None, "ok"):
+        attention.append({
+            "ts": now,
+            "tone": guard_hook.get("tone", "danger"),
+            "title": guard_hook.get("title", "输入防护未连接"),
+            "detail": guard_hook.get("detail", ""),
+            "action": guard_hook.get("action"),
+        })
+
+    guard_rows = list(input_guard or [])
+    if guard_rows:
+        pending = sum(row.get("state") == "pending" for row in guard_rows)
+        active = sum(row.get("state") in {"active", "unconfirmed"} for row in guard_rows)
+        attention.append({
+            "ts": now,
+            "tone": "danger",
+            "title": f"键鼠接管防护：{len(guard_rows)} 条未结束警示",
+            "detail": (
+                f"{pending} 条等待当场授权，{active} 条接管中或结束状态未确认。"
+                "请到「喵能力任务」查看；没有可信停止确认时不会宣称已停止。"
+            ),
+            "action": None,
         })
 
     if not roots:
@@ -132,6 +158,8 @@ def build_panel_state(
         })
 
     final_reply_mode = str((notifications or {}).get("final_reply_mode") or "off")
+    final_reply_signed = "final_reply_cloud" in authorized_scopes
+    completion_enabled = bool((notifications or {}).get("final_reply_completion"))
     if final_reply_mode == "info" and not api_key_set:
         attention.append({
             "ts": now,
@@ -142,7 +170,7 @@ def build_panel_state(
             "action": None,
         })
     elif (final_reply_mode == "info"
-          and "final_reply_cloud" not in authorized_scopes):
+          and not final_reply_signed):
         attention.append({
             "ts": now,
             "tone": "danger",
@@ -151,6 +179,24 @@ def build_panel_state(
                       "并发送到配置的模型端点；不发送隐藏思维链、工具输出或审批数据。",
             "action": "approval_authorize",
             "action_scopes": "final_reply_cloud",
+        })
+
+    if completion_enabled and (
+            final_reply_mode != "info" or not api_key_set
+            or not final_reply_signed
+            or not bool((notifications or {}).get("boundary_notify", True))):
+        attention.append({
+            "ts": now,
+            "tone": "danger" if not final_reply_signed else "warning",
+            "title": "完成播报摘要已开启但当前不会生效",
+            "detail": "需要信息优先、模型 key、final_reply_cloud 授权与完成播报同时开启；"
+                      "任一条件不满足时继续使用结构化完成播报。",
+            "action": ("approval_authorize"
+                       if final_reply_mode == "info" and not final_reply_signed
+                       else None),
+            "action_scopes": ("final_reply_cloud"
+                              if final_reply_mode == "info" and not final_reply_signed
+                              else None),
         })
 
     # ── 会话列表 ───────────────────────────────────────────────────────────
@@ -327,6 +373,7 @@ def build_panel_state(
         # 自己数而不复用 discovery.summarize：那边吃 AgentProbe 对象，
         # 这边已经转成 dict 了，为了复用再转回去是纯浪费。
         "agent_summary": _count_states(agent_rows),
+        "input_guard": guard_rows,
     }
 
 

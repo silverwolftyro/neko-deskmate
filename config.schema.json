@@ -284,6 +284,20 @@
               "default": "off",
               "enum": ["off", "privacy", "info"]
             },
+            "final_reply_completion": {
+              "type": "boolean",
+              "title": "Use a final-reply summary for completion notices",
+              "description": "Default off. When enabled, completion text and speech use a model summary only in info mode with a model key, final_reply_cloud authorization, and completion notices enabled. Failures fall back to structured completion notices.",
+              "x-title-i18n": {
+                "en": "Use a final-reply summary for completion notices",
+                "zh-CN": "完成播报使用最终回复摘要"
+              },
+              "x-description-i18n": {
+                "en": "Default off. When enabled, completion text and speech use a model summary only in info mode with a model key, final_reply_cloud authorization, and completion notices enabled. Failures fall back to structured completion notices.",
+                "zh-CN": "默认关闭。开启后，完成播报的文字与语音都使用模型摘要；仅在信息优先、有 key、已授权 final_reply_cloud 且完成播报开启时生效。失败时回退结构化完成播报。"
+              },
+              "default": false
+            },
             "closed_user_exit_seconds": {
               "type": "integer",
               "title": "Keep cards after user exit or logout (seconds)",
@@ -331,6 +345,83 @@
               "default": 300,
               "minimum": 0,
               "maximum": 86400
+            },
+            "background_silence_seconds": {
+              "type": "integer",
+              "title": "Mark stale background status after silence (seconds)",
+              "description": "After this long without a Stop background snapshot, Hub marks the status unconfirmed and offers manual confirmation. It never auto-completes the session. 0 disables the stale marker.",
+              "x-title-i18n": {
+                "en": "Mark stale background status after silence (seconds)",
+                "zh-CN": "后台状态静默多久后标记未确认（秒）"
+              },
+              "x-description-i18n": {
+                "en": "After this long without a Stop background snapshot, Hub marks the status unconfirmed and offers manual confirmation. It never auto-completes the session. 0 disables the stale marker.",
+                "zh-CN": "超过此时长未收到 Stop 后台快照后，Hub 标记“后台状态未确认”并提供手动确认；不会自动判定会话结束。0 表示不标记超时。"
+              },
+              "default": 1800,
+              "minimum": 0,
+              "maximum": 86400
+            },
+            "input_guard_enabled": {
+              "type": "boolean",
+              "title": "Enable keyboard/mouse input guard",
+              "description": "Default on. Detects keyboard, mouse, touch and UI-automation calls before execution and requires explicit single-use authorization. No model or API key is used.",
+              "x-title-i18n": {
+                "en": "Enable keyboard/mouse input guard",
+                "zh-CN": "启用键鼠接管防护"
+              },
+              "x-description-i18n": {
+                "en": "Default on. Detects keyboard, mouse, touch and UI-automation calls before execution and requires explicit single-use authorization. No model or API key is used.",
+                "zh-CN": "默认开。在执行前检测键鼠、触控与 UI 自动化调用，并要求用户当场单次授权；不调用模型，也不需要 key。"
+              },
+              "default": true
+            },
+            "input_guard_timeout_seconds": {
+              "type": "integer",
+              "title": "Input authorization timeout (seconds)",
+              "description": "After this long without an explicit decision, the input-control call is denied and the whole turn stops.",
+              "x-title-i18n": {
+                "en": "Input authorization timeout (seconds)",
+                "zh-CN": "键鼠授权等待超时（秒）"
+              },
+              "x-description-i18n": {
+                "en": "After this long without an explicit decision, the input-control call is denied and the whole turn stops.",
+                "zh-CN": "超过此时长仍未明确决定，拒绝本次键鼠操作并停止整轮。"
+              },
+              "default": 120,
+              "minimum": 1,
+              "maximum": 240
+            },
+            "input_guard_active_lease_seconds": {
+              "type": "integer",
+              "title": "Active input lease (seconds)",
+              "description": "If an approved tool call has no host completion signal after this long, Hub marks the end state unconfirmed. It never claims the operation stopped.",
+              "x-title-i18n": {
+                "en": "Active input lease (seconds)",
+                "zh-CN": "已授权键鼠操作时限（秒）"
+              },
+              "x-description-i18n": {
+                "en": "If an approved tool call has no host completion signal after this long, Hub marks the end state unconfirmed. It never claims the operation stopped.",
+                "zh-CN": "已授权调用超过此时长仍未收到宿主结束信号时，Hub 标记“结束状态未确认”，不会宣称操作已停止。"
+              },
+              "default": 600,
+              "minimum": 1,
+              "maximum": 3600
+            },
+            "input_guard_emergency_backend": {
+              "type": "string",
+              "title": "Trusted emergency-stop backend",
+              "description": "Keep off until host security policy approves global hotkey and process cancellation. Off can revoke future authorization only.",
+              "x-title-i18n": {
+                "en": "Trusted emergency-stop backend",
+                "zh-CN": "可信急停后端"
+              },
+              "x-description-i18n": {
+                "en": "Keep off until host security policy approves global hotkey and process cancellation. Off can revoke future authorization only.",
+                "zh-CN": "宿主安全政策批准全局热键与进程取消前保持 off；off 只能撤销后续授权，不能硬停外部进程。"
+              },
+              "default": "off",
+              "enum": ["off"]
             },
             "failure_profile": {
               "type": "string",

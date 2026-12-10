@@ -266,3 +266,29 @@ def test_private_notice_is_blind_and_recent_history_keeps_only_headline() -> Non
     assert _deliver_notice(host, notice, voice_on=True, has_key=True) == "sent"
     assert calls[0]["ai_behavior"] == "blind"
     assert host._recent_notices == ["解读标题"]
+
+
+def test_missing_session_state_discards_finished_interpretation() -> None:
+    manager = FinalReplyManager()
+    tracker = _tracker()
+    _activate(manager, tracker)
+    pool = _Pool()
+    manager.poll(1031.0, tracker, enabled=True, quiet_seconds=30,
+                 connection={}, pool=pool)
+    pool.futures[0].set_result("会话已清理的旧解读")
+    missing = SimpleNamespace(state_of=lambda *_args: None)
+    assert manager.poll(1032.0, missing, enabled=True, quiet_seconds=30,
+                        connection={}, pool=pool) == []
+
+
+@pytest.mark.parametrize("path", [
+    r"D:\Program Files\N.E.K.O\config.json",
+    r"C:\Users\Alice Smith\project\secret.txt",
+    r"\\server\shared folder\private\key.txt",
+])
+def test_windows_paths_with_spaces_are_fully_redacted(path) -> None:
+    redacted = redact_final_reply(f"结果位于 {path}")
+    assert path not in redacted
+    assert "Program Files" not in redacted
+    assert "Alice Smith" not in redacted
+    assert "shared folder" not in redacted

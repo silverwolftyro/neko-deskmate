@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 from plugin.plugins.agent_deskmate import AgentDeskmatePlugin
+from plugin.plugins.agent_deskmate.background import BACKGROUND_ACTIVE
+from plugin.plugins.agent_deskmate.tracker import ProgressTracker
 from plugin.plugins.agent_deskmate.waiting_view import (
     HUB_RESTORE_ACTION,
     HUB_SNOOZE_SECONDS,
@@ -82,11 +84,14 @@ def test_session_cards_filters_closed_card_but_not_new_approval() -> None:
     assert len(visible) == 1 and visible[0].waiting
 
 
-def test_capsule_is_native_disclosure_with_no_visible_default_buttons() -> None:
+def test_capsule_has_transparent_toggle_and_no_visible_default_buttons() -> None:
     card = _card()
     markup = build_waiting_html(WaitingState(cards=(card,), notices=()))
     assert '<details class="session collapsed manage-menu run">' in markup
-    assert markup.index("data-neko-action") > markup.index("</summary>")
+    summary_end = markup.index("</summary>")
+    toggle_id = _card_action_id(card, "toggle")
+    assert f'data-neko-action="{toggle_id}"' in markup[:summary_end]
+    assert f'data-neko-action="{_card_action_id(card, "close")}"' in markup[summary_end:]
     assert "关闭卡片" in markup and "忽视 15 分钟" in markup
 
 
@@ -101,13 +106,55 @@ def test_recovery_is_also_a_capsule_and_has_an_action() -> None:
 def test_manage_actions_are_bound_to_the_card_and_mode() -> None:
     card = _card()
     actions = build_waiting_actions(WaitingState(cards=(card,), notices=()))
-    assert set(actions) == {_card_action_id(card, "close"),
+    assert set(actions) == {_card_action_id(card, "toggle"),
+                            _card_action_id(card, "close"),
                             _card_action_id(card, "snooze")}
+    toggle = actions[_card_action_id(card, "toggle")]
+    assert toggle["entry"] == "hub_toggle_card"
+    assert toggle["args"] == {"agent": card.agent, "session": card.session,
+                              "expanded": False}
     for mode in ("close", "snooze"):
         spec = actions[_card_action_id(card, mode)]
         assert spec["entry"] == "hub_dismiss_card"
         assert spec["args"] == {"agent": card.agent, "session": card.session,
                                 "mode": mode}
+
+
+def test_toggle_action_refreshes_and_preserves_open_state() -> None:
+    host = _host()
+    now = time.time()
+    asyncio.run(host._sync_waiting_view(now))
+    view_id = host._waiting_view_id
+    result = asyncio.run(host.hub_toggle_card(
+        "claude-code", "s1", False, {"view_id": view_id}))
+    assert isinstance(result, Ok)
+    view = host.ctx.get_view(view_id)
+    assert host._hub_card_open[("claude-code", "s1")] is True
+    assert 'class="session expanded manage-menu run" open' in view.updates[-1]["html"]
+    assert view.updates[-1]["actions"][_card_action_id(_card(), "toggle")]["args"]["expanded"] is True
+
+    host._recent_notices = ["新的任务动态"]
+    asyncio.run(host._sync_waiting_view(now + 1))
+    assert 'class="session expanded manage-menu run" open' in view.updates[-1]["html"]
+
+    result = asyncio.run(host.hub_toggle_card(
+        "claude-code", "s1", True, {"view_id": view_id}))
+    assert isinstance(result, Ok)
+    assert host._hub_card_open[("claude-code", "s1")] is False
+    assert '<details class="session collapsed manage-menu run">' in view.updates[-1]["html"]
+
+
+def test_dismiss_action_refreshes_immediately() -> None:
+    host = _host()
+    now = time.time()
+    asyncio.run(host._sync_waiting_view(now))
+    view_id = host._waiting_view_id
+    result = asyncio.run(host.hub_dismiss_card(
+        "claude-code", "s1", "close", {"view_id": view_id}))
+    assert isinstance(result, Ok)
+    view = host.ctx.get_view(view_id)
+    assert "已关闭或忽视 1 张卡片" in view.updates[-1]["html"]
+    assert HUB_RESTORE_ACTION in view.updates[-1]["actions"]
 
 
 class _View:
@@ -160,6 +207,7 @@ def _host(*, approvals=(), doing="Bash"):
     host._waiting_failed_at = 0.0
     host._last_config = {}
     host._hub_dismissals = {}
+    host._hub_card_open = {}
     host.ctx = _Ctx()
     host.ctx.views.append(_View("v1"))
     host.logger = _Logger()
@@ -208,6 +256,21 @@ def test_close_then_restore_updates_the_same_view() -> None:
     assert HUB_RESTORE_ACTION not in view.updates[-1]["actions"]
 
 
+def test_restore_all_accepts_stale_view_and_refreshes() -> None:
+    host = _host()
+    now = time.time()
+    asyncio.run(host._sync_waiting_view(now))
+    view_id = host._waiting_view_id
+    asyncio.run(host.hub_dismiss_card(
+        "claude-code", "s1", "close", {"view_id": view_id}))
+    asyncio.run(host._sync_waiting_view(now + 1))
+    result = asyncio.run(host.hub_restore_cards({"view_id": "stale-view"}))
+    assert isinstance(result, Ok)
+    assert host._hub_dismissals == {}
+    assert "manage-menu" in host.ctx.get_view(view_id).updates[-1]["html"]
+    assert HUB_RESTORE_ACTION not in host.ctx.get_view(view_id).updates[-1]["actions"]
+
+
 def test_snooze_expiry_restores_card() -> None:
     host = _host()
     now = time.time()
@@ -236,3 +299,24 @@ def test_new_activity_retires_close_dismissal() -> None:
     asyncio.run(host._sync_waiting_view(now + 1))
     assert host._hub_dismissals == {}
     assert "manage-menu" in host.ctx.get_view(view_id).updates[-1]["html"]
+
+
+def test_confirm_background_end_requires_stale_card_and_updates_tracker() -> None:
+    host = _host()
+    now = time.time()
+    host._tracker = ProgressTracker()
+    host._tracker.observe_stop("claude-code", "s1", now - 1801,
+                               BACKGROUND_ACTIVE, tasks=1)
+    host._last_config = {"progress": {"background_silence_seconds": 1800}}
+
+    rejected = asyncio.run(host.hub_confirm_background_end(
+        "claude-code", "s1", {"view_id": "wrong"}))
+    assert isinstance(rejected, Err)
+    assert host._tracker.state_of("claude-code", "s1").background_status == BACKGROUND_ACTIVE
+
+    result = asyncio.run(host.hub_confirm_background_end(
+        "claude-code", "s1", {"view_id": "v1"}))
+    assert isinstance(result, Ok)
+    state = host._tracker.state_of("claude-code", "s1")
+    assert state.background_status == "clear"
+    assert state.light == "waiting"

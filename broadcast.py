@@ -36,6 +36,7 @@ from .progress import (
 )
 from .rules import (
     RULE_DELEGATION,
+    RULE_DELETE,
     SEVERITY_CRITICAL,
     SEVERITY_INFO,
     SEVERITY_NOTICE,
@@ -560,8 +561,14 @@ class Broadcaster:
             # 用户那半边**不降级**：blind 那条照旧带原文上屏。
             # 单发一条、把两边都改成无命令版本是更省事的做法，但那等于
             # 让"开猫娘复述"这个选项顺手吞掉用户最需要看的那行。
+            spoken_text = render_text(hit, with_detail=False)
+            if hit.rule == RULE_DELETE:
+                # 规则命中发生在工具调用观测时，不等于已经确认删除成功。
+                # 给复述模型的句式必须保留这个区别，避免 YUI 把"检测到命令"
+                # 说成"已经删了个文件"。
+                spoken_text = spoken_text.replace("删除文件", "检测到删除文件命令", 1)
             spoken = push_text(
-                self._push, render_text(hit, with_detail=False),
+                self._push, spoken_text,
                 source=self._source,
                 priority=priority_for(hit.severity),
                 logger=self._logger,
@@ -854,8 +861,9 @@ def broadcast_notice(push: Callable[..., dict], notice: Notice, *, source: str,
         # ``blind`` 只上文字。没有这一项就分不清"说了"和"写了"。
         logged = (for_log(text, log_commands=True) if log_content
                   else f"<{len(text)} chars>")
+        logged_headline = notice.headline if log_content else "<私密通知>"
         logger.info("已播通知 [{}/{}] {}（{}）", key, ai_behavior,
-                    notice.headline, logged)
+                    logged_headline, logged)
     return outcome
 
 
@@ -945,7 +953,8 @@ def speak(push: Callable[..., dict], text: str, *, source: str, logger: Any,
           priority: int = 5, tag: str = "speak",
           lead: str = _LEAD_FILLER,
           ai_behavior: str = "respond",
-          keep: str | None = None) -> tuple[str, str]:
+          keep: str | None = None,
+          log_content: bool = True) -> tuple[str, str]:
     """让她把 ``text`` 念出来，并发一条静默消息把精确文字留底。
 
     返回 ``(念那条的结果, 留底那条的结果)``，都是 ``sent`` / 拒绝原因，
@@ -961,6 +970,9 @@ def speak(push: Callable[..., dict], text: str, *, source: str, logger: Any,
     2026-11-26 真机：她把整条通知原文念了一遍，路径和会话 UUID 全在
     语音里。用户原话：「他把这句话读出来了，他真就读出来了」
     「特别是直接读路径，那个更不应该」。
+
+    ``log_content=False`` 时，成功与失败日志都不记录台词或留底正文，
+    但推送形状不变；完成摘要仍可语音。
     """
     record = text if keep is None else keep
     if ai_behavior != "respond":
@@ -968,7 +980,7 @@ def speak(push: Callable[..., dict], text: str, *, source: str, logger: Any,
         # 红线 3——零 key 只跑 L0，而 respond 要主模型接一轮。
         kept = push_text(
             push, record, source=source, priority=priority, logger=logger,
-            tag=tag, ai_behavior="blind",
+            tag=tag, ai_behavior="blind", log_content=log_content,
         )
         # **没念也要记**：否则"没 key 所以没出声"和"压根没走到这条路"
         # 在日志里长得一模一样——2026-11-27 真机上「跑完提醒到底响没响」
@@ -989,7 +1001,7 @@ def speak(push: Callable[..., dict], text: str, *, source: str, logger: Any,
         logger.warning("未念 [{}] 台词不合格，只出文字：{}", tag, exc)
         kept = push_text(
             push, record, source=source, priority=priority, logger=logger,
-            tag=tag, ai_behavior="blind",
+            tag=tag, ai_behavior="blind", log_content=log_content,
         )
         return "rejected", kept
 
@@ -1001,6 +1013,7 @@ def speak(push: Callable[..., dict], text: str, *, source: str, logger: Any,
         # 这不是"少上个屏"，是这套手法的必要形状——她收到的整条消息
         # 必须只有「指示+台词」，混进任何事件报告她就会把它当命令文本。
         visibility=[],
+        log_content=log_content,
     )
     # ② 再发留底。精确文字永远靠这条，语音只能算附赠。
     kept = push_text(

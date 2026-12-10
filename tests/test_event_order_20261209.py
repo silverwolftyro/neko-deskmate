@@ -7,6 +7,7 @@ from typing import Any
 from unittest.mock import patch
 
 import plugin.plugins.agent_deskmate as module
+import pytest
 from plugin.plugins.agent_deskmate import AgentDeskmatePlugin
 from plugin.plugins.agent_deskmate.adapters import PollBatch
 from plugin.plugins.agent_deskmate.broadcast import Broadcaster, NoticeMerger
@@ -393,3 +394,89 @@ def test_partial_cached_batch_does_not_duplicate_resolved_items() -> None:
 
     assert len(order) == 0
     assert source.commit_count == 1
+
+
+def test_stale_event_keeps_rule_broadcast_without_mutating_tracker() -> None:
+    event = UnifiedEvent(
+        agent="claude-code", session="sess-1", event=EVENT_TOOL_USE,
+        tool="Bash", command="rm -rf build/output", summary="删除构建产物",
+        ts=_iso(1_000.0), tool_use_id="late-delete", event_id="late-delete",
+        working_directory="D:/demo",
+    )
+    host = _Host(_BatchSource([event]))
+    module._event_order_buffer(host).watermark = 2_000.0
+    fed: list[str] = []
+    host._feed_tracker = lambda item: fed.append(item.event_id) or []
+
+    with patch("time.time", return_value=3_000.0):
+        host._poll_once({})
+
+    assert fed == []
+    assert host._tracker.state_of("claude-code", "sess-1") is None
+    assert any("删除文件" in call["parts"][0]["text"] for call in host.pushed)
+    assert any("规则播报保留" in line and "claude-code" in line
+               for line in host.logger.lines), host.logger.lines
+
+
+@pytest.mark.parametrize("kind", ["stop", "session_end"])
+def test_hook_poison_is_quarantined_and_tick_still_runs(kind) -> None:
+    host = _Host()
+    if kind == "stop":
+        host._stop_queue.put(("claude-code", "sess-1", "clear", 0, 0, 1_000.0))
+        host._tracker.observe_stop = lambda *_args: (_ for _ in ()).throw(
+            RuntimeError("poison"))
+    else:
+        host._session_end_queue.put(("claude-code", "sess-1", "logout", 1_000.0))
+        host._tracker.stop = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("poison"))
+    ticked: list[float] = []
+    host._tracker.tick = lambda now, _blocked: ticked.append(now) or []
+
+    with patch("time.time", return_value=2_000.0):
+        host._poll_once({})
+
+    assert ticked
+    assert len(module._event_order_buffer(host)) == 0
+    assert any("已隔离" in line and "RuntimeError" in line for line in host.logger.lines)
+
+
+@pytest.mark.parametrize("phase", ["release_gate", "tick", "merge", "final_reply"])
+def test_global_phase_poison_does_not_suppress_later_phases(phase, monkeypatch) -> None:
+    host = _Host()
+    called: list[str] = []
+    if phase == "release_gate":
+        host._tracker.release_gate = lambda *_args: (_ for _ in ()).throw(
+            RuntimeError("poison"))
+    else:
+        called.append("release_gate")
+    if phase == "tick":
+        host._tracker.tick = lambda *_args: (_ for _ in ()).throw(RuntimeError("poison"))
+    else:
+        called.append("tick")
+    if phase == "merge":
+        host._merger.offer = lambda *_args: (_ for _ in ()).throw(RuntimeError("poison"))
+    else:
+        called.append("merge")
+    if phase == "final_reply":
+        called.append("final_reply")
+        host._final_reply_manager.poll = lambda **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("poison"))
+    else:
+        called.append("final_reply")
+
+    with patch("time.time", return_value=2_000.0):
+        host._poll_once({})
+
+    assert called[-1] == "final_reply"
+    assert any("本轮继续" in line for line in host.logger.lines)
+
+
+def test_resolved_event_stays_registered_until_batch_is_forgotten() -> None:
+    order = module.EventOrderBuffer(max_items=10, grace_seconds=0.0)
+    batch = object()
+    event = _event("e1", 1_000.0)
+    item = order.add_event(batch, event, "e1")
+    order.resolve(item)
+    assert order.has_event(batch, event)
+    order.forget_batch(batch)
+    assert not order.has_event(batch, event)

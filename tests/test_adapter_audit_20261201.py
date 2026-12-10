@@ -174,3 +174,55 @@ def test_opencode_rows_do_not_contain_prompt_or_tool_output(tmp_path: Path) -> N
     assert poison not in json.dumps(rows)
     assert "Bash" in json.dumps(rows)
     assert "call-1" in json.dumps(rows)
+
+
+def test_projection_to_rollout_fallback_does_not_replay_projected_event(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    rollout = sessions / "rollout-existing.jsonl"
+    rollout.write_text(json.dumps({
+        "type": "event_msg", "timestamp": "2026-12-01T00:00:00Z",
+        "payload": {"type": "task_started", "thread_id": "s"},
+    }) + "\n", encoding="utf-8")
+    adapter = codex.CodexAdapter(sessions)
+    baseline = rollout.stat().st_size
+    adapter._history_db = tmp_path / "fake.db"
+    adapter._history_db.write_bytes(b"fake")
+    projected = codex.UnifiedEvent(
+        agent=codex.AGENT_CODEX, session="s", event=EVENT_TOOL_USE,
+        tool="Bash", tool_use_id="call-1", summary="执行命令",
+        ts="2026-12-01T00:00:01Z", source_type="history",
+    )
+    monkeypatch.setattr(codex, "read_new_history_events",
+                        lambda *_args: ([projected], 1, 0))
+    assert [event.tool_use_id for event in adapter.poll()] == ["call-1"]
+
+    with rollout.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({
+            "type": "response_item", "timestamp": "2026-12-01T00:00:01Z",
+            "payload": {"type": "function_call", "call_id": "call-1",
+                        "name": "Bash", "arguments": "{}"},
+        }) + "\n")
+        handle.write(json.dumps({
+            "type": "response_item", "timestamp": "2026-12-01T00:00:02Z",
+            "payload": {"type": "function_call", "call_id": "call-2",
+                        "name": "Bash", "arguments": "{}"},
+        }) + "\n")
+    monkeypatch.setattr(codex, "read_new_history_events", lambda *_args: ([], 1, 0))
+    assert adapter.poll() == []
+    fallback = adapter.poll()
+    assert adapter._history_broken is True
+    assert rollout.stat().st_size > baseline
+    assert [event.tool_use_id for event in fallback] == ["call-2"]
+
+
+def test_rollout_without_session_does_not_match_idless_projection_by_timestamp() -> None:
+    projected = codex.UnifiedEvent(
+        agent=codex.AGENT_CODEX, session="s", event=EVENT_TOOL_USE,
+        tool="Bash", summary="投影事件", ts="2026-12-01T00:00:01Z",
+        source_type="history",
+    )
+    rollout = projected.model_copy(update={"session": ""})
+    key = codex.CodexAdapter._event_dedup_key(projected)
+    assert not codex.CodexAdapter._was_projected(rollout, {key})

@@ -1741,7 +1741,7 @@ def test_every_card_the_user_can_see_has_no_internal_words() -> None:
             f"授权正文里出现了内部词 {phrase!r}")
     assert scope_text(AUTH_SCOPES) == ("模型建议、低风险时自动放行、"
                                      "让模型先审一次，低风险才放行、"
-                                     "发送脱敏后的最终回复给模型做附加解读")
+                                     "发送脱敏后的最终回复给模型做附加解读或可选完成摘要")
     # 结果卡（三种结局都要查）。第四条用人话版的授权溯源——
     # 它正是 _settle_approval_card 现在传进去的那一种。
     for note in ("已允许，Claude Code 继续执行。",
@@ -2650,3 +2650,20 @@ def test_final_reply_scope_has_independent_cloud_copy_and_preserves_scopes(tmp_p
     assert "隐藏思维链" in only
     assert "不能证明任务仍在运行" in only
     assert AUTHORIZATION_HEADLINE in only
+
+
+def test_non_ascii_relay_token_is_rejected_without_handler_crash(port) -> None:
+    from plugin.plugins.agent_deskmate.approval import _HookHandler
+
+    gateway = _gateway(port, relay_token="secret-token")
+    try:
+        assert _HookHandler.timeout > 0
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{int(port)}/health",
+            headers={"X-Deskmate-Token": "é"}, method="GET",
+        )
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(request, timeout=5)
+        assert excinfo.value.code == 403
+    finally:
+        gateway.stop()

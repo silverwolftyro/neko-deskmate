@@ -797,3 +797,14 @@ def test_stopped_sessions_do_not_push_active_sessions_out_of_the_card() -> None:
         max_sessions=1,
     )
     assert [card.session for card in cards] == ["old"]
+
+
+def test_folded_and_expanded_critical_risk_use_the_same_judgment() -> None:
+    card = _cards(
+        approvals=[_approval("r1", risk="critical", action_class="recoverable")],
+        sessions=[_session()],
+    )[0]
+    folded = _session_html(card, expanded=False)
+    expanded = _session_html(card, expanded=True)
+    assert 'class="badge risk">建议拒绝' in folded
+    assert "风险提示：建议先别执行" in expanded

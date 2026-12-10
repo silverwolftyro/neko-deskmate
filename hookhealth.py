@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .hooksetup import (
+    INPUT_GUARD_MARKER,
     RELAY_INTERPRETER,
     SESSION_END_MARKER,
     STOP_MARKER,
@@ -43,6 +44,8 @@ COMMAND_OUTDATED = "command_outdated"  # 仍是旧 runner / shell fallback 形�
 #: 也刻意不是 "ok"——面板据此渲染绿色「已装配」，那是假状态
 #: （项目自己的原话：「假状态比没有状态更糟」）。
 SERVICE_DOWN = "service_down"
+#: A2619：Claude Code 版本取不到，不能把输入防护写成已确认生效。
+VERSION_UNKNOWN = "version_unknown"
 
 # 需要用户去调 hook_install 才能解决的状态。
 NEEDS_INSTALL = frozenset({
@@ -324,6 +327,128 @@ def _classify_observation_hook(
         title=connected_title, detail=connected_detail,
         action=None, log_method="info",
         log_message="{} hook 已连接（{}）".format(event_name, target),
+        log_args=(target,),
+    )
+
+
+def classify_input_guard_hook(
+    installed: dict[str, Any] | None,
+    *,
+    target: str,
+    expected_port: int,
+    version_supported: bool | None = None,
+    script_current: bool | None = None,
+    skill_installed: dict[str, Any] | None = None,
+    require_skill: bool = False,
+) -> HookHealth:
+    """A2619 guard health; never reports OK when support is unknown/false."""
+
+    if version_supported is False:
+        return HookHealth(
+            state=COMMAND_OUTDATED, tone="danger",
+            title="输入防护需要更新的 Claude Code",
+            detail="当前版本不支持所需的 PreToolUse / PreSkillShellCommand 能力，"
+                   "输入防护不能宣称已生效。请升级 Claude Code 后重新连接。",
+            action="hook_install", log_method="error",
+            log_message="Claude Code 版本过低，A2619 输入防护无法生效（{}）".format(target),
+            log_args=(target,),
+        )
+    if version_supported is None:
+        return HookHealth(
+            state=VERSION_UNKNOWN, tone="warning",
+            title="输入防护版本待确认",
+            detail="无法确认 Claude Code 版本是否支持所需 Hook 能力；"
+                   "请不要把已安装当作已生效，升级后重新连接。",
+            action=None, log_method="warning",
+            log_message="无法确认 Claude Code 版本，A2619 输入防护尚未确认生效（{}）".format(target),
+            log_args=(target,),
+        )
+    if installed is None:
+        return HookHealth(
+            state=MISSING, tone="danger",
+            title="输入防护未连接",
+            detail="键鼠接管阻断尚未装配。点「连接」后重启 Claude Code。",
+            action="hook_install", log_method="error",
+            log_message="Claude Code settings 里没有 A2619 输入防护 hook（{}）".format(target),
+            log_args=(target,),
+        )
+    script = installed.get("script")
+    if not script:
+        return HookHealth(
+            state=NO_SCRIPT, tone="danger",
+            title="输入防护路径不明确",
+            detail="解析不出输入防护中继路径，点「连接」重写。",
+            action="hook_install", log_method="error",
+            log_message="A2619 输入防护 hook 解析不出脚本路径（{}）".format(target),
+            log_args=(target,),
+        )
+    if not Path(script).is_file():
+        return HookHealth(
+            state=SCRIPT_MISSING, tone="danger",
+            title="输入防护中继缺失",
+            detail="输入防护脚本不在，执行类工具可能被宿主锁定。点「连接」恢复。",
+            action="hook_install", log_method="error",
+            log_message="A2619 输入防护中继脚本缺失（{}）".format(script),
+            log_args=(script,),
+        )
+    if script_current is False:
+        return HookHealth(
+            state=OUTDATED, tone="danger",
+            title="输入防护中继过期",
+            detail="数据目录里的输入防护中继与插件版本不一致，点「连接」更新。",
+            action="hook_install", log_method="error",
+            log_message="A2619 输入防护中继副本过期（{}）".format(script),
+            log_args=(script,),
+        )
+    hooked = installed.get("port")
+    if hooked is None:
+        return HookHealth(
+            state=NO_PORT, tone="danger",
+            title="输入防护端口不明确",
+            detail="解析不出输入防护端口，点「连接」重写。",
+            action="hook_install", log_method="error",
+            log_message="A2619 输入防护 hook 解析不出端口（{}）".format(target),
+            log_args=(target,),
+        )
+    if int(hooked) != int(expected_port):
+        return HookHealth(
+            state=PORT_MISMATCH, tone="danger",
+            title="输入防护连接已过期",
+            detail="hook 端口 {} 与插件端口 {} 不一致，点「连接」更新。".format(
+                hooked, expected_port),
+            action="hook_install", log_method="error",
+            log_message="A2619 输入防护端口不一致（{}，应为 {}）".format(
+                hooked, expected_port),
+            log_args=(hooked, expected_port),
+        )
+    if require_skill:
+        if skill_installed is None:
+            return HookHealth(
+                state=MISSING, tone="danger",
+                title="技能命令输入防护未连接",
+                detail="PreSkillShellCommand 阻断未装配，技能注入命令可能绕过防护。点「连接」修复。",
+                action="hook_install", log_method="error",
+                log_message="A2619 缺少 PreSkillShellCommand 输入防护 hook（{}）".format(target),
+                log_args=(target,),
+            )
+        skill_command = str(skill_installed.get("command") or "")
+        if (INPUT_GUARD_MARKER not in skill_command
+                or skill_installed.get("script") != script
+                or skill_installed.get("port") != int(expected_port)):
+            return HookHealth(
+                state=OUTDATED, tone="danger",
+                title="技能命令输入防护已过期",
+                detail="技能注入命令的阻断 Hook 与当前输入防护不一致，点「连接」修复。",
+                action="hook_install", log_method="error",
+                log_message="A2619 PreSkillShellCommand 输入防护 hook 不一致（{}）".format(target),
+                log_args=(target,),
+            )
+    return HookHealth(
+        state=OK, tone="success",
+        title="输入防护已连接",
+        detail="PreToolUse 与技能命令阻断已装配；急停能力仍取决于宿主政策开关。",
+        action=None, log_method="info",
+        log_message="A2619 输入防护 hook 已连接（{}）".format(target),
         log_args=(target,),
     )
 

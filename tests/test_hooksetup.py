@@ -337,7 +337,7 @@ def test_uninstall_removes_only_ours(settings: Path, backups: Path) -> None:
     result = uninstall_hook(settings=settings, backup_dir=backups)
 
     assert result["ok"] is True
-    assert result["removed"] == 3
+    assert result["removed"] == 8
     entries = _entries(settings)
     assert len(entries) == 1
     assert entries[0]["hooks"][0]["command"] == "echo 别人的"
@@ -373,7 +373,7 @@ def test_uninstall_recognises_our_entry_after_the_plugin_moved(
 
     result = uninstall_hook(settings=settings, backup_dir=backups)
 
-    assert result["removed"] == 3
+    assert result["removed"] == 8
     assert _entries(settings) == []
 
 
@@ -1067,3 +1067,26 @@ def test_startup_reports_a_copy_it_cannot_rewrite(settings: Path,
     assert errors, "重写失败却没报错"
     assert "hook_install" in errors[0]
     assert not logger.messages("warning")
+
+
+def test_claude_code_version_resolves_windows_cmd_shim(monkeypatch) -> None:
+    """Windows 上 claude 是无扩展名脚本，必须先解析到 claude.cmd。"""
+    calls = []
+
+    def which(name):
+        return r"C:\Tools\claude.cmd" if name == "claude.cmd" else None
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return types.SimpleNamespace(stdout="2.1.337 (Claude Code)\n")
+
+    monkeypatch.setattr(hooksetup.shutil, "which", which)
+    monkeypatch.setattr(hooksetup.subprocess, "run", run)
+
+    assert hooksetup.claude_code_version() == (2, 1, 337)
+    assert calls == [[r"C:\Tools\claude.cmd", "--version"]]
+
+
+def test_claude_code_version_returns_unknown_without_executable(monkeypatch) -> None:
+    monkeypatch.setattr(hooksetup.shutil, "which", lambda _name: None)
+    assert hooksetup.claude_code_version() is None

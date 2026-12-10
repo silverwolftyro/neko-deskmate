@@ -39,6 +39,7 @@ type HookState = {
   action?: string | null
   session_end?: HookState
   stop?: HookState
+  input_guard?: HookState
 }
 
 type AttentionItem = {
@@ -196,10 +197,16 @@ type DeskmateState = {
     boundary_notify?: boolean
     failure_profile?: string
     final_reply_mode?: string
+    final_reply_completion?: boolean
     voice?: boolean
     closed_user_exit_seconds?: number
     closed_session_clear_seconds?: number
     closed_unknown_seconds?: number
+    background_silence_seconds?: number
+    input_guard_enabled?: boolean
+    input_guard_timeout_seconds?: number
+    input_guard_active_lease_seconds?: number
+    input_guard_emergency_backend?: string
   }
   session_count?: number
   last_broadcast_at?: number
@@ -304,6 +311,22 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     "closed_unknown_draft",
     String(state.notifications?.closed_unknown_seconds ?? 300),
   )
+  const [backgroundSilenceDraft, setBackgroundSilenceDraft] = useLocalState(
+    "background_silence_draft",
+    String(state.notifications?.background_silence_seconds ?? 1800),
+  )
+  const [inputGuardEnabledDraft, setInputGuardEnabledDraft] = useLocalState(
+    "input_guard_enabled_draft",
+    state.notifications?.input_guard_enabled ?? true,
+  )
+  const [inputGuardTimeoutDraft, setInputGuardTimeoutDraft] = useLocalState(
+    "input_guard_timeout_draft",
+    String(state.notifications?.input_guard_timeout_seconds ?? 120),
+  )
+  const [inputGuardLeaseDraft, setInputGuardLeaseDraft] = useLocalState(
+    "input_guard_lease_draft",
+    String(state.notifications?.input_guard_active_lease_seconds ?? 600),
+  )
 
   const hasAction = (id: string): boolean =>
     (props.actions || []).some(
@@ -357,10 +380,18 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     setClosedUserExitDraft(String(state.notifications?.closed_user_exit_seconds ?? 15))
     setClosedSessionClearDraft(String(state.notifications?.closed_session_clear_seconds ?? 60))
     setClosedUnknownDraft(String(state.notifications?.closed_unknown_seconds ?? 300))
+    setBackgroundSilenceDraft(String(state.notifications?.background_silence_seconds ?? 1800))
+    setInputGuardEnabledDraft(state.notifications?.input_guard_enabled ?? true)
+    setInputGuardTimeoutDraft(String(state.notifications?.input_guard_timeout_seconds ?? 120))
+    setInputGuardLeaseDraft(String(state.notifications?.input_guard_active_lease_seconds ?? 600))
   }, [
     state.notifications?.closed_user_exit_seconds,
     state.notifications?.closed_session_clear_seconds,
     state.notifications?.closed_unknown_seconds,
+    state.notifications?.background_silence_seconds,
+    state.notifications?.input_guard_enabled,
+    state.notifications?.input_guard_timeout_seconds,
+    state.notifications?.input_guard_active_lease_seconds,
   ])
 
   const onSendTestCard = async () => {
@@ -635,12 +666,16 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   }
 
   const onSaveHubCards = async () => {
-    const drafts = [closedUserExitDraft, closedSessionClearDraft, closedUnknownDraft]
+    const drafts = [closedUserExitDraft, closedSessionClearDraft, closedUnknownDraft, backgroundSilenceDraft]
     const values = drafts.map((value) => Number(value))
+    const inputTimeout = Number(inputGuardTimeoutDraft)
+    const inputLease = Number(inputGuardLeaseDraft)
     if (drafts.some((value) => value.trim() === "")
-        || values.some((value) => !Number.isInteger(value) || value < 0 || value > 86400)) {
+        || values.some((value) => !Number.isInteger(value) || value < 0 || value > 86400)
+        || !Number.isInteger(inputTimeout) || inputTimeout < 1 || inputTimeout > 240
+        || !Number.isInteger(inputLease) || inputLease < 1 || inputLease > 3600) {
       toast.error(t("panel.settings.hub_cards_invalid", {
-        defaultValue: "请输入 0 到 86400 之间的整数秒。",
+        defaultValue: "任务卡保留 0 到 86400 秒；键鼠授权 1 到 240 秒；操作时限 1 到 3600 秒。",
       }))
       return
     }
@@ -652,6 +687,11 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
           closed_user_exit_seconds: values[0],
           closed_session_clear_seconds: values[1],
           closed_unknown_seconds: values[2],
+          background_silence_seconds: values[3],
+          input_guard_enabled: inputGuardEnabledDraft,
+          input_guard_timeout_seconds: inputTimeout,
+          input_guard_active_lease_seconds: inputLease,
+          input_guard_emergency_backend: "off",
         },
         { userInitiated: true },
       )
@@ -805,6 +845,12 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       label: t("panel.hook.connection.stop", { defaultValue: "后台任务状态" }),
       event: "Stop",
       health: hook.stop,
+    },
+    {
+      key: "input_guard",
+      label: t("panel.hook.connection.input_guard", { defaultValue: "键鼠接管防护" }),
+      event: "PreToolUse",
+      health: hook.input_guard,
     },
   ]
   const claudeHooksNeedAttention = claudeHookRows.some(
@@ -1363,6 +1409,28 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
                   onChange={(value: string) => onSetNotifications({ final_reply_mode: value })}
                 />
               </Field>
+              {state.notifications?.final_reply_mode === "info" && !state.final_reply?.signed && hasAction("approval_authorize") ? (
+                <Button
+                  tone="primary"
+                  disabled={!running || authorizing}
+                  onClick={() => onRequestAuthorization("final_reply_cloud")}
+                >
+                  {authorizing
+                    ? t("panel.settings.saving", { defaultValue: "保存中…" })
+                    : t("panel.settings.final_reply_authorize", { defaultValue: "授权最终回复云端处理" })}
+                </Button>
+              ) : null}
+              <Switch
+                checked={state.notifications?.final_reply_completion ?? false}
+                label={t("panel.settings.final_reply_completion", { defaultValue: "完成播报使用最终回复摘要" })}
+                disabled={!running || savingNotifications}
+                onChange={(value: boolean) => onSetNotifications({ final_reply_completion: value })}
+              />
+              <Text>
+                {t("panel.settings.final_reply_completion_help", {
+                  defaultValue: "默认关闭。开启后，完成播报的文字与语音都用模型摘要；需要信息优先、key 与云端授权。摘要可能出错，失败时回退到结构化完成播报。",
+                })}
+              </Text>
               <Switch
                 checked={state.notifications?.voice ?? true}
                 label={t("panel.settings.voice", { defaultValue: "语音提醒" })}
@@ -1379,7 +1447,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
           <Stack gap="sm">
             <Text>
               {t("panel.settings.hub_cards_help", {
-                defaultValue: "调整已关闭卡片在任务卡 Hub 中保留多久。0 表示下次刷新立即隐藏；待决审批仍会保留卡片。",
+                defaultValue: "调整已关闭卡片在任务卡 Hub 中保留多久，以及后台状态静默多久后标记未确认。0 表示立即隐藏或不标记超时；待决审批仍会保留卡片。",
               })}
             </Text>
             <Field
@@ -1409,6 +1477,49 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
                 onChange={(value: string) => setClosedUnknownDraft(value)}
               />
             </Field>
+            <Field
+              label={t("panel.settings.background_silence_seconds", { defaultValue: "后台状态静默上限（秒）" })}
+            >
+              <Input
+                value={backgroundSilenceDraft}
+                disabled={!running || savingHubCards}
+                onChange={(value: string) => setBackgroundSilenceDraft(value)}
+              />
+            </Field>
+            <Text>
+              {t("panel.settings.background_silence_help", {
+                defaultValue: "超时后只标记“后台状态未确认”并提供手动确认，不会自动结束会话；0 表示不标记超时。",
+              })}
+            </Text>
+            <Switch
+              checked={inputGuardEnabledDraft}
+              label={t("panel.settings.input_guard_enabled", { defaultValue: "启用键鼠接管防护" })}
+              disabled={!running || savingHubCards}
+              onChange={(value: boolean) => setInputGuardEnabledDraft(value)}
+            />
+            <Field
+              label={t("panel.settings.input_guard_timeout_seconds", { defaultValue: "键鼠授权等待超时（秒）" })}
+            >
+              <Input
+                value={inputGuardTimeoutDraft}
+                disabled={!running || savingHubCards}
+                onChange={(value: string) => setInputGuardTimeoutDraft(value)}
+              />
+            </Field>
+            <Field
+              label={t("panel.settings.input_guard_active_lease_seconds", { defaultValue: "已授权键鼠操作时限（秒）" })}
+            >
+              <Input
+                value={inputGuardLeaseDraft}
+                disabled={!running || savingHubCards}
+                onChange={(value: string) => setInputGuardLeaseDraft(value)}
+              />
+            </Field>
+            <Text>
+              {t("panel.settings.input_guard_help", {
+                defaultValue: "命中后在执行前拦截并要求当场单次授权；超时拒绝并停止本轮。可信 F11 急停尚未获政策批准，当前只能撤销后续授权，不能硬停外部进程。",
+              })}
+            </Text>
             <Button
               tone="primary"
               disabled={!running || savingHubCards}

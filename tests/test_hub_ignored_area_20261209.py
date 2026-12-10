@@ -17,7 +17,7 @@ from plugin.plugins.agent_deskmate.waiting_view import (
     build_waiting_html,
     ignored_card,
 )
-from plugin.sdk.plugin import Err, Ok
+from plugin.sdk.plugin import Ok
 
 
 def _card(*, session="s1", status="running", workspace=r"D:\work\proj"):
@@ -133,8 +133,8 @@ def test_sync_lists_only_snoozed_active_cards() -> None:
     host = _host()
     now = time.time()
     asyncio.run(host._sync_waiting_view(now))
-    assert len(host._waiting_signature[-1]) == 1
-    assert host._waiting_signature[-1][0][1] == "running"
+    assert len(host._waiting_signature[-3]) == 1
+    assert host._waiting_signature[-3][0][1] == "running"
     view = host.ctx.get_view(host._waiting_view_id)
     assert not view.closed
     markup = host.ctx.created[-1]["html"]
@@ -154,16 +154,18 @@ def test_restore_one_keeps_other_dismissals() -> None:
     assert ("claude-code", "running") not in host._hub_dismissals
     assert len(host._hub_dismissals) == 2
     asyncio.run(host._sync_waiting_view(now + 1))
-    assert host._waiting_signature[-1] == ()
+    assert host._waiting_signature[-3] == ()
     assert "manage-menu" in host.ctx.get_view(view_id).updates[-1]["html"]
 
 
-def test_restore_one_rejects_wrong_view() -> None:
+def test_restore_one_accepts_stale_view_after_refresh() -> None:
     host = _host()
     result = asyncio.run(host.hub_restore_card(
         "claude-code", "running", {"view_id": "other"}))
-    assert isinstance(result, Err)
-    assert len(host._hub_dismissals) == 3
+    assert isinstance(result, Ok)
+    assert ("claude-code", "running") not in host._hub_dismissals
+    assert len(host._hub_dismissals) == 2
+    assert host._waiting_signature[-3] == ()
 
 
 def test_pending_approval_overrides_snooze_and_leaves_ignored_area() -> None:
@@ -175,7 +177,7 @@ def test_pending_approval_overrides_snooze_and_leaves_ignored_area() -> None:
     }])
     now = time.time()
     asyncio.run(host._sync_waiting_view(now))
-    assert host._waiting_signature[-1] == ()
+    assert host._waiting_signature[-3] == ()
     markup = host.ctx.created[-1]["html"]
     assert "已忽视但仍在运行" not in markup
     assert "允许这一次" in markup

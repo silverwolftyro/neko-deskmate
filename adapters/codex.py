@@ -480,6 +480,9 @@ class CodexAdapter:
         self._history_note = ""
         self._empty_history_polls = 0
         self._last_rollout_signature = self._rollout_signature()
+        # Semantic keys already emitted by the SQLite projection. Rollout
+        # fallback can replay the same calls with different event ids.
+        self._projected_event_keys: set[tuple[str, str, str, str]] = set()
         if self._history_db is not None:
             try:
                 why = probe(self._history_db)
@@ -604,6 +607,29 @@ class CodexAdapter:
         batch.commit()
         return batch.events
 
+    @staticmethod
+    def _event_dedup_key(event: UnifiedEvent) -> tuple[str, str, str, str]:
+        identity = event.tool_use_id or event.ts
+        return (str(event.agent), str(event.session), str(event.event), str(identity))
+
+    @staticmethod
+    def _was_projected(event: UnifiedEvent,
+                       projected: set[tuple[str, str, str, str]]) -> bool:
+        key = CodexAdapter._event_dedup_key(event)
+        if key in projected:
+            return True
+        # A rollout file already present at startup is tailed from its saved
+        # offset, so its session_meta was never loaded into CwdCache. Such
+        # events have an empty session even though the projection knows it.
+        # Tool call ids identify the same semantic call across the two
+        # sources. Id-less events keep the exact-session rule: matching those
+        # by timestamp alone could suppress a different session's event.
+        if not event.session and event.tool_use_id:
+            agent, _session, kind, identity = key
+            return any(item[0] == agent and item[2:] == (kind, identity)
+                       for item in projected)
+        return False
+
     def poll_batch(self, max_files: int = MAX_FILES):
         """读一轮并暂存全部水位/降级状态；``commit()`` 后才生效。"""
         from . import PollBatch
@@ -622,15 +648,24 @@ class CodexAdapter:
             "empty_history_polls": self._empty_history_polls,
             "last_rollout_signature": self._last_rollout_signature,
             "compressed_seen": self._compressed_seen,
+            "projected_event_keys": self._projected_event_keys.copy(),
             "warnings": [],
         }
         events: list[UnifiedEvent] = []
-        events.extend(self._poll_history(state))
-        if events:
+        history_events = self._poll_history(state)
+        events.extend(history_events)
+        if history_events:
+            for event in history_events:
+                key = self._event_dedup_key(event)
+                state["projected_event_keys"].add(key)
+                if len(state["projected_event_keys"]) > 4096:
+                    state["projected_event_keys"].pop(next(iter(state["projected_event_keys"])))
             state["empty_history_polls"] = 0
             state["last_rollout_signature"] = self._rollout_signature()
         elif self._history_db is None or state["history_broken"]:
-            events.extend(self._poll_rollouts(max_files, state))
+            rollout_events = self._poll_rollouts(max_files, state)
+            events.extend(event for event in rollout_events
+                          if not self._was_projected(event, state["projected_event_keys"]))
         else:
             signature = self._rollout_signature()
             if signature != state["last_rollout_signature"]:
@@ -644,7 +679,9 @@ class CodexAdapter:
                 state["history_note"] = (
                     "Codex 历史投影已停滞但 rollout 仍在增长，已改走 rollout tail")
                 state["warnings"].append(state["history_note"])
-                events.extend(self._poll_rollouts(max_files, state))
+                rollout_events = self._poll_rollouts(max_files, state)
+                events.extend(event for event in rollout_events
+                              if not self._was_projected(event, state["projected_event_keys"]))
         self._note_compressed(state)
         filled = state["cwd"].fill(sort_events_chronologically(events))
         committed = False
@@ -666,6 +703,7 @@ class CodexAdapter:
             self._empty_history_polls = state["empty_history_polls"]
             self._last_rollout_signature = state["last_rollout_signature"]
             self._compressed_seen = state["compressed_seen"]
+            self._projected_event_keys = state["projected_event_keys"]
             committed = True
             if self._logger is not None:
                 for warning in state["warnings"]:

@@ -17,6 +17,31 @@ BACKGROUND_STATUSES = frozenset({
     BACKGROUND_UNOBSERVED, BACKGROUND_ACTIVE, BACKGROUND_SCHEDULED,
     BACKGROUND_CLEAR, BACKGROUND_UNKNOWN,
 })
+DEFAULT_BACKGROUND_SILENCE_SECONDS = 1800.0
+MAX_BACKGROUND_SILENCE_SECONDS = 86400.0
+
+
+def normalize_background_silence(value: object) -> float:
+    """后台状态静默上限；0 表示不标记超时，坏值退回 30 分钟。"""
+    try:
+        seconds = float(str(value).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_BACKGROUND_SILENCE_SECONDS
+    if seconds != seconds or seconds in (float("inf"), float("-inf")):
+        return DEFAULT_BACKGROUND_SILENCE_SECONDS
+    return min(MAX_BACKGROUND_SILENCE_SECONDS, max(0.0, seconds))
+
+
+def background_is_stale(status: str, observed_at: float, now: float,
+                        silence_seconds: float) -> bool:
+    """是否超过静默上限；只作展示与手动确认，不改变状态或放行完成。"""
+    timeout = normalize_background_silence(silence_seconds)
+    return bool(
+        timeout > 0 and observed_at > 0 and now >= observed_at
+        and now - observed_at >= timeout
+        and status in {BACKGROUND_ACTIVE, BACKGROUND_SCHEDULED,
+                       BACKGROUND_UNKNOWN}
+    )
 
 
 def background_snapshot(payload: Any) -> tuple[str, int, int]:

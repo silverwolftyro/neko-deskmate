@@ -13,6 +13,7 @@ from .command_types import (
     SAFETY_CREDENTIAL,
     SAFETY_EXFIL,
     SAFETY_FORCE_PUSH,
+    SAFETY_INPUT_CONTROL,
     SAFETY_PROCESS,
     SAFETY_SCRIPT_EXEC,
     SAFETY_SELF_PROTECT,
@@ -31,6 +32,7 @@ from .command_types import (
     _Rule,
 )
 from .dry_run import is_git_clean_dry_run
+from .input_guard import detect_input_control
 from .sensitive_paths import (
     ACCESS_READ,
     ACCESS_WRITE,
@@ -2173,6 +2175,14 @@ def analyze_command(command: str, working_directory: str | None = None) -> Comma
     tier = (delete_tier_for_command(command, working_directory)
             if delete_segments else tier_for_command(command, working_directory))
     actions = list(translate_segments(command, working_directory=working_directory))
+    input_match = detect_input_control("Bash", {"command": command})
+    if input_match is not None:
+        actions.append(_safety_fact(
+            action="控制键盘或鼠标",
+            consequence="用户可能失去对当前桌面的控制，操作后果无法保证撤回",
+            rule=SAFETY_INPUT_CONTROL, severity="critical",
+            targets=(input_match.target,) if input_match.target else (),
+            scope="当前桌面或输入控制工具指定的目标"))
     heredoc_fact = _heredoc_execution_fact(command)
     if heredoc_fact is not None:
         actions.append(heredoc_fact)

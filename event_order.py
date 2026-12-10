@@ -23,7 +23,8 @@ class EventOrderBuffer:
     """Apply events in nondecreasing event-time order.
 
     A short grace period lets slower sources catch up. Once the watermark moves
-    forward, older arrivals are stale and must not mutate the tracker. Invalid
+    forward, older arrivals are stale and must not mutate the tracker; callers
+    may still emit read-only rule broadcasts for those events. Invalid
     timestamps retain arrival order and are released without moving the watermark.
     If the bounded buffer fills, all available items are released together; this
     preserves applied ordering, while later older arrivals become stale.
@@ -98,8 +99,9 @@ class EventOrderBuffer:
                 if not pending:
                     self._batch_pending.pop(id(item.batch), None)
         self._items.pop(item.sequence, None)
-        if item.batch is not None and item.kind == "event":
-            self._batch_events.pop((id(item.batch), id(item.payload[0])), None)
+        # Keep the batch membership marker until commit/forget. A cached,
+        # uncommitted batch is re-read next poll; re-adding resolved events
+        # only inflates stale counters and logs.
 
     def batch_complete(self, batch: Any) -> bool:
         return id(batch) not in self._batch_pending

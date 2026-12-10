@@ -143,6 +143,7 @@ from .dry_run import (
 )
 from .events import AGENT_CLAUDE_CODE
 from .hooksetup import atomic_write_json
+from .input_guard import deny_stop_response
 from .rules import l2_readonly_allowed, match_delete
 from .sensitive_paths import ACCESS_WRITE
 from .warncount import WarningCounter
@@ -348,8 +349,10 @@ AUTHORIZATION_REVIEW_TEXT = (
 
 AUTHORIZATION_FINAL_REPLY_TEXT = (
     "最终回复解读会把脱敏后的用户可见最终回复发送到你配置的模型端点，"
-    "用于生成附加解读；不发送隐藏思维链、工具输出或审批数据。"
-    "解读可能出错，不能代替 Agent 原文，也不能证明任务仍在运行。"
+    "用于生成附加解读；如果你另外开启「完成播报使用最终回复摘要」，"
+    "同一授权也允许生成替换完成文字与语音的简短摘要。"
+    "不发送隐藏思维链、工具输出或审批数据。"
+    "解读与摘要都可能出错，不能代替 Agent 原文，也不能证明任务仍在运行。"
 )
 
 AUTHORIZATION_TITLE = "同桌猫 · 授权确认"
@@ -371,6 +374,14 @@ AUTHORIZATION_FOOTER = (
 HOOK_PATH = "/hook/permission"
 SESSION_END_PATH = "/hook/session-end"
 STOP_PATH = "/hook/stop"
+INPUT_PRE_PATH = "/hook/input-guard/pre"
+INPUT_SKILL_PATH = "/hook/input-guard/skill"
+INPUT_POST_PATH = "/hook/input-guard/post"
+INPUT_PROMPT_PATH = "/hook/input-guard/prompt"
+INPUT_PATHS = frozenset({
+    INPUT_PRE_PATH, INPUT_SKILL_PATH, INPUT_POST_PATH, INPUT_PROMPT_PATH,
+})
+INPUT_MAX_BODY_BYTES = 4 * 1024 * 1024
 # 探活端点。中继转发之前先打这里；插件没起来时中继据此交还原生权限流程。
 HEALTH_PATH = "/health"
 MAX_BODY_BYTES = 256 * 1024
@@ -3138,7 +3149,7 @@ AUTH_SCOPE_TEXT = {
     AUTH_SCOPE_ADVICE: "模型建议",
     AUTH_SCOPE_AUTO: "低风险时自动放行",
     AUTH_SCOPE_REVIEW: "让模型先审一次，低风险才放行",
-    AUTH_SCOPE_FINAL_REPLY_CLOUD: "发送脱敏后的最终回复给模型做附加解读",
+    AUTH_SCOPE_FINAL_REPLY_CLOUD: "发送脱敏后的最终回复给模型做附加解读或可选完成摘要",
 }
 
 
@@ -3380,10 +3391,12 @@ class ApprovalGateway:
                  reviewer: Any = None,
                  relay_token: str | None = None,
                  session_end_handler: Any = None,
-                 stop_handler: Any = None) -> None:
+                 stop_handler: Any = None,
+                 input_guard: Any = None) -> None:
         self._logger = logger
         self._session_end_handler = session_end_handler
         self._stop_handler = stop_handler
+        self._input_guard = input_guard
         self._port = int(port)
         self._timeout_seconds = float(timeout_seconds)
         self._retention_seconds = float(retention_seconds)
@@ -4568,6 +4581,8 @@ class _HookHandler(BaseHTTPRequestHandler):
     """只认 POST /hook/permission。其余一律 404，不猜意图。"""
 
     gateway: ApprovalGateway
+    # 只连不发的客户端不能无限占住处理线程。
+    timeout = 10.0
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         # 基类默认往 stderr 打访问日志；插件的日志走 self.logger，这里静音。
@@ -4589,20 +4604,23 @@ class _HookHandler(BaseHTTPRequestHandler):
         if self.gateway._relay_auth_required:
             supplied = self.headers.get("X-Deskmate-Token", "")
             if (not self.gateway._relay_token
-                    or not hmac.compare_digest(supplied, self.gateway._relay_token)):
+                    or not hmac.compare_digest(supplied.encode("utf-8"),
+                                             self.gateway._relay_token.encode("utf-8"))):
                 self._respond(403, {"ok": False, "reason": "unauthorized"})
                 return
         self._respond(200, {"ok": True, "service": HEALTH_SERVICE})
 
     def do_POST(self) -> None:  # noqa: N802  标准库命名
         path = self.path.split("?", 1)[0]
-        if path not in (HOOK_PATH, SESSION_END_PATH, STOP_PATH):
+        if (path not in (HOOK_PATH, SESSION_END_PATH, STOP_PATH)
+                and path not in INPUT_PATHS):
             self._respond(404, {"ok": False, "reason": "not_found"})
             return
         if self.gateway._relay_auth_required:
             supplied = self.headers.get("X-Deskmate-Token", "")
             if (not self.gateway._relay_token
-                    or not hmac.compare_digest(supplied, self.gateway._relay_token)):
+                    or not hmac.compare_digest(supplied.encode("utf-8"),
+                                             self.gateway._relay_token.encode("utf-8"))):
                 self._respond(403, {"ok": False, "reason": "unauthorized"})
                 return
         if path == SESSION_END_PATH:
@@ -4610,6 +4628,9 @@ class _HookHandler(BaseHTTPRequestHandler):
             return
         if path == STOP_PATH:
             self._handle_stop()
+            return
+        if path in INPUT_PATHS:
+            self._handle_input_guard(path)
             return
         # 挂起数量有上限（见 MAX_INFLIGHT）。拿不到额度就回 503：
         # 中继把 503 当"插件没有决定"，于是交还原生权限流程——
@@ -4623,6 +4644,74 @@ class _HookHandler(BaseHTTPRequestHandler):
             # 必须在 submit 返回之后放：它要阻塞到用户点按钮或到期，
             # 提前放就等于没限流。
             self.gateway.release_slot()
+
+    def _record_input_control_audit(self, **fields: Any) -> None:
+        """Append an A2619 audit row without touching legacy approval stats."""
+
+        record = AuditRecord(
+            kind=str(fields.get("kind") or "input_control"),
+            request_id=str(fields.get("request_id") or ""),
+            session_id=str(fields.get("session_id") or ""),
+            agent=str(fields.get("agent") or AGENT_CLAUDE_CODE),
+            tool_summary=str(fields.get("tool_summary") or ""),
+            decision=fields.get("decision"),
+            decided_by=str(fields.get("decided_by") or "system"),
+            reason=str(fields.get("reason") or ""),
+            rule=str(fields.get("rule") or ""),
+            severity=str(fields.get("severity") or ""),
+            action_class=str(fields.get("action_class") or ""),
+        )
+        with self._lock:
+            # Persist first: failed input-control authorization must not leave
+            # a false in-memory "allowed" record after the guard denies it.
+            self._append_audit_file(audit_row_for_disk(record))
+            self._audit.append(record)
+            if len(self._audit) > AUDIT_MEMORY_LIMIT:
+                self._audit = self._audit[-AUDIT_MEMORY_LIMIT:]
+
+    def _handle_input_guard(self, path: str) -> None:
+        """A2619 endpoints are strict: pre/skill never return an empty allow."""
+
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > INPUT_MAX_BODY_BYTES:
+            if path in {INPUT_PRE_PATH, INPUT_SKILL_PATH}:
+                self._respond(200, deny_stop_response("输入防护请求体无效，已拒绝"))
+            else:
+                self._respond(200, {})
+            return
+        try:
+            payload = json.loads(self.rfile.read(length))
+        except (ValueError, OSError):
+            if path in {INPUT_PRE_PATH, INPUT_SKILL_PATH}:
+                self._respond(200, deny_stop_response("输入防护请求体无效，已拒绝"))
+            else:
+                self._respond(200, {})
+            return
+        if not isinstance(payload, dict):
+            if path in {INPUT_PRE_PATH, INPUT_SKILL_PATH}:
+                self._respond(200, deny_stop_response("输入防护请求体无效，已拒绝"))
+            else:
+                self._respond(200, {})
+            return
+        guard = self._input_guard
+        if path == INPUT_PRE_PATH:
+            result = guard.pre_tool(payload) if guard is not None else deny_stop_response(
+                "输入防护未启动，已拒绝并停止本轮")
+            self._respond(200, result)
+            return
+        if path == INPUT_SKILL_PATH:
+            result = guard.pre_skill(payload) if guard is not None else deny_stop_response(
+                "输入防护未启动，已阻止技能命令")
+            self._respond(200, result)
+            return
+        if path == INPUT_POST_PATH and guard is not None:
+            guard.post_tool(payload)
+        elif path == INPUT_PROMPT_PATH and guard is not None:
+            guard.note_prompt(payload)
+        self._respond(200, {})
 
     def _handle_session_end(self) -> None:
         """接收 Claude SessionEnd；不占审批额度，也不返回审批决定。"""

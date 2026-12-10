@@ -86,12 +86,29 @@ completion_quiet_seconds = 30
 # 且单独确认云端授权后，读取脱敏的用户可见最终回复做附加解读。解读不替换原文、
 # 不改变运行状态；缺 key / 未授权 / 模型失败时不读取、不外发、不假装解读成功。
 final_reply_mode = "off"
+# 完成播报摘要（默认关闭）：仅在 final_reply_mode=info、有 key、已授权
+# final_reply_cloud 且完成播报开启时生效。开启后完成文字与语音都使用摘要；
+# 摘要可能出错，关闭 / 无 key / 未授权 / 失败 / 超时均回退结构化完成播报。
+final_reply_completion = false
 # 已关闭卡片在任务卡 Hub 中的保留时长（秒），0 表示下次刷新立即隐藏。
 # 正常退出 / 登出默认 15 秒；清空会话默认 60 秒；结束原因不明默认 300 秒。
 # 这三个值只影响卡片显示，不结束会话、不影响审批或任何安全判断。
 closed_user_exit_seconds = 15
 closed_session_clear_seconds = 60
 closed_unknown_seconds = 300
+# 后台状态静默多久后，在 Hub 标记“后台状态未确认”并提供手动确认。
+# 只影响显示与手动收尾入口，不会自动结束会话或放行完成判定；0 表示不标记超时。
+background_silence_seconds = 1800
+# A2619 输入控制防护。默认开；只拦截键鼠 / 触控 / 自动化输入，不调用模型。
+# 关闭后插件内放行检测到的调用；已装 hook 在插件失联时仍可能 fail-closed。仅建议在可信环境中关闭。
+input_guard_enabled = true
+# 命中后等待用户当场授权的秒数；超时拒绝并停止本轮。范围 1..240。
+input_guard_timeout_seconds = 120
+# 已授权工具调用超过此时长仍未收到结束信号时，标记“结束状态未确认”。
+# 它不会自动宣称操作已停止；范围 1..3600。
+input_guard_active_lease_seconds = 600
+# 可信急停后端。政策批准前保持 off；off 时只能撤销后续授权，不能硬停外部进程。
+input_guard_emergency_backend = "off"
 # 完成状态播报要不要说。**默认开**（2026-11-26 起）。
 # 契约层原本默认关，理由是"每一轮结束都响，正是训练用户忽略插件的那个"——
 # 但跑完时 Yui 说一声是这个插件的正事，所以产品默认反过来了。

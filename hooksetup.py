@@ -38,11 +38,22 @@ from typing import Any
 EVENT_NAME = "PermissionRequest"
 SESSION_END_EVENT_NAME = "SessionEnd"
 STOP_EVENT_NAME = "Stop"
+PRE_TOOL_EVENT_NAME = "PreToolUse"
+PRE_SKILL_EVENT_NAME = "PreSkillShellCommand"
+POST_TOOL_EVENT_NAME = "PostToolUse"
+POST_TOOL_FAILURE_EVENT_NAME = "PostToolUseFailure"
+USER_PROMPT_EVENT_NAME = "UserPromptSubmit"
 # 我们那条 hook 的标记。卸载与重复装配都靠它识别"这是我的"。
 RELAY_MARKER = "neko-deskmate-approval-relay"
 SESSION_END_MARKER = "neko-deskmate-session-end-relay"
 STOP_MARKER = "neko-deskmate-stop-relay"
+INPUT_GUARD_MARKER = "neko-deskmate-input-guard-relay"
 RELAY_SCRIPT_NAME = "hook_relay.py"
+INPUT_GUARD_SCRIPT_NAME = "input_guard_relay.py"
+INPUT_GUARD_POLICY_NAME = "input_guard.py"
+INPUT_GUARD_MATCHER = "^(Bash|PowerShell|Write|Edit|MultiEdit|NotebookEdit|mcp__.*)$"
+INPUT_GUARD_TIMEOUT_SECONDS = 300
+INPUT_GUARD_POST_TIMEOUT_SECONDS = 5
 RELAY_TOKEN_FILENAME = ".agent_deskmate-relay-token"
 # 老形状（5a 之前）的 http hook：直接挂回环地址 + onFailure:"block"。
 # 真机实测证明那个形状在插件没开时会把该目录下所有权限请求卡死，
@@ -320,7 +331,8 @@ def is_ours(command: Any) -> bool:
     """这条 command hook 是不是我们装的。按标记认，不按端口认——端口会变。"""
     return isinstance(command, str) and (RELAY_MARKER in command
                                          or SESSION_END_MARKER in command
-                                         or STOP_MARKER in command)
+                                         or STOP_MARKER in command
+                                         or INPUT_GUARD_MARKER in command)
 
 
 def is_our_hook(hook: Any) -> bool:
@@ -559,7 +571,11 @@ def _strip_ours(path: Path, backup_dir: Any) -> tuple[int, Path | None, str]:
     if not isinstance(hooks, dict):
         return 0, None, ""
     total = 0
-    for event in (EVENT_NAME, SESSION_END_EVENT_NAME, STOP_EVENT_NAME):
+    for event in (
+        EVENT_NAME, SESSION_END_EVENT_NAME, STOP_EVENT_NAME,
+        PRE_TOOL_EVENT_NAME, PRE_SKILL_EVENT_NAME, POST_TOOL_EVENT_NAME,
+        POST_TOOL_FAILURE_EVENT_NAME, USER_PROMPT_EVENT_NAME,
+    ):
         kept, removed = _strip_our_hooks(_entries_of(data, event))
         total += removed
         if kept:
@@ -578,6 +594,54 @@ def _strip_ours(path: Path, backup_dir: Any) -> tuple[int, Path | None, str]:
     except OSError as exc:
         return 0, backup, f"写不进 {path}（{type(exc).__name__}）：{exc}"
     return total, backup, ""
+
+
+def input_guard_command(interpreter: str, script: str, port: int, event: str) -> str:
+    command = relay_command_for(
+        interpreter, str(Path(script)), int(port), marker=INPUT_GUARD_MARKER)
+    return f"{command} --event {event}"
+
+
+def sync_input_guard(plugin_dir: Any, data_dir: Any) -> tuple[bool, str]:
+    """Copy the standalone detector and fail-closed relay next to the token."""
+
+    root = Path(plugin_dir)
+    target_dir = Path(data_dir)
+    for name in (INPUT_GUARD_POLICY_NAME, INPUT_GUARD_SCRIPT_NAME):
+        ok, why = sync_relay(root / name, target_dir / name)
+        if not ok:
+            return False, why
+    return True, ""
+
+
+def claude_code_version() -> tuple[int, int, int] | None:
+    """Best-effort Claude Code version; None means unknown, not unsupported."""
+
+    # Windows 的 Claude Code 安装通常只提供 POSIX `claude` 脚本与
+    # `claude.cmd`；CreateProcess 不会像 shell 那样自动挑选无扩展名脚本。
+    # 必须先解析成真实可执行路径，否则宿主子进程里会稳定误报版本未知。
+    executable = (
+        shutil.which("claude.cmd")
+        or shutil.which("claude.exe")
+        or shutil.which("claude")
+    )
+    if not executable:
+        return None
+    try:
+        proc = subprocess.run(
+            [executable, "--version"], capture_output=True, text=True,
+            timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", proc.stdout or "")
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+def input_guard_version_supported(version: tuple[int, int, int] | None) -> bool | None:
+    if version is None:
+        return None
+    return version >= (2, 1, 332)
 
 
 def install_hook(plugin_dir: Any, port: int, *, settings: Any = None,
@@ -607,6 +671,16 @@ def install_hook(plugin_dir: Any, port: int, *, settings: Any = None,
                 "reason": why}
     # 自检跑的是**即将装进 hook 的那一份**：副本写坏了也要在这里拦住。
     ok, why = selfcheck(target)
+    if not ok:
+        return {"ok": False, "action": "install", "settings_file": str(path),
+                "reason": why}
+    data_dir = data_dir if data_dir is not None else default_data_dir(path)
+    ok, why = sync_input_guard(plugin_dir, data_dir)
+    if not ok:
+        return {"ok": False, "action": "install", "settings_file": str(path),
+                "reason": why}
+    guard_script = Path(data_dir) / INPUT_GUARD_SCRIPT_NAME
+    ok, why = selfcheck(guard_script)
     if not ok:
         return {"ok": False, "action": "install", "settings_file": str(path),
                 "reason": why}
@@ -650,6 +724,39 @@ def install_hook(plugin_dir: Any, port: int, *, settings: Any = None,
         "timeout": STOP_TIMEOUT_SECONDS,
     }]})
     hooks[STOP_EVENT_NAME] = stop_entries
+
+    def guard_command(event: str) -> str:
+        return input_guard_command(
+            interpreter, str(guard_script), int(port), event)
+
+    pre_entries, _ = _strip_our_hooks(_entries_of(data, PRE_TOOL_EVENT_NAME))
+    pre_entries.append({"matcher": INPUT_GUARD_MATCHER, "hooks": [{
+        "type": HOOK_TYPE, "command": guard_command(PRE_TOOL_EVENT_NAME),
+        "timeout": INPUT_GUARD_TIMEOUT_SECONDS, "onFailure": "block",
+    }]})
+    hooks[PRE_TOOL_EVENT_NAME] = pre_entries
+
+    skill_entries, _ = _strip_our_hooks(_entries_of(data, PRE_SKILL_EVENT_NAME))
+    skill_entries.append({"matcher": "Bash|PowerShell", "hooks": [{
+        "type": HOOK_TYPE, "command": guard_command(PRE_SKILL_EVENT_NAME),
+        "timeout": 10, "onFailure": "block",
+    }]})
+    hooks[PRE_SKILL_EVENT_NAME] = skill_entries
+
+    for event in (POST_TOOL_EVENT_NAME, POST_TOOL_FAILURE_EVENT_NAME):
+        entries, _ = _strip_our_hooks(_entries_of(data, event))
+        entries.append({"matcher": INPUT_GUARD_MATCHER, "hooks": [{
+            "type": HOOK_TYPE, "command": guard_command(event),
+            "timeout": INPUT_GUARD_POST_TIMEOUT_SECONDS,
+        }]})
+        hooks[event] = entries
+
+    prompt_entries, _ = _strip_our_hooks(_entries_of(data, USER_PROMPT_EVENT_NAME))
+    prompt_entries.append({"matcher": "", "hooks": [{
+        "type": HOOK_TYPE, "command": guard_command(USER_PROMPT_EVENT_NAME),
+        "timeout": INPUT_GUARD_POST_TIMEOUT_SECONDS,
+    }]})
+    hooks[USER_PROMPT_EVENT_NAME] = prompt_entries
 
     try:
         _write_atomic(path, data, expected_bytes=original_bytes)
@@ -717,7 +824,11 @@ def uninstall_hook(*, settings: Any = None,
         return {"ok": True, "action": "uninstall", "settings_file": str(path),
                 "removed": 0, "note": "本来就没装，什么都不用做"}
     removed = 0
-    for event in (EVENT_NAME, SESSION_END_EVENT_NAME, STOP_EVENT_NAME):
+    for event in (
+        EVENT_NAME, SESSION_END_EVENT_NAME, STOP_EVENT_NAME,
+        PRE_TOOL_EVENT_NAME, PRE_SKILL_EVENT_NAME, POST_TOOL_EVENT_NAME,
+        POST_TOOL_FAILURE_EVENT_NAME, USER_PROMPT_EVENT_NAME,
+    ):
         kept, count = _strip_our_hooks(_entries_of(data, event))
         removed += count
         if kept:

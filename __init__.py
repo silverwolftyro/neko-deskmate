@@ -118,6 +118,7 @@ from .approval import (
     warning_mode_for_tier,
 )
 from .auto_review import REVIEW_BATCH_MAX, REVIEW_MAX_COMMAND_CHARS, AutoReviewer
+from .background import normalize_background_silence
 from .broadcast import (
     NOTICE_MERGE_SECONDS,
     NOTICE_PRIORITY,
@@ -126,6 +127,7 @@ from .broadcast import (
     _light_key,
     broadcast_notice,
     describe_actor,
+    push_text,
     render_text,
     speak,
 )
@@ -169,17 +171,32 @@ from .gated import (
     MODE_DEGRADED,
     GatedFailureLog,
 )
-from .hookhealth import SERVICE_DOWN, classify_hook, classify_session_end_hook, refine_with_relay
+from .hookhealth import (
+    OUTDATED,
+    SCRIPT_MISSING,
+    SERVICE_DOWN,
+    classify_hook,
+    classify_input_guard_hook,
+    classify_session_end_hook,
+    refine_with_relay,
+)
 from .hooksetup import (
+    INPUT_GUARD_POLICY_NAME,
+    INPUT_GUARD_SCRIPT_NAME,
+    PRE_SKILL_EVENT_NAME,
+    PRE_TOOL_EVENT_NAME,
     SESSION_END_EVENT_NAME,
     STOP_EVENT_NAME,
     atomic_write_json,
+    claude_code_version,
     ensure_relay_token,
+    input_guard_version_supported,
     install_hook,
     installed_hook,
     relay_matches,
     settings_path,
     source_relay_path,
+    sync_input_guard,
     sync_relay,
     uninstall_hook,
 )
@@ -187,6 +204,12 @@ from .hooksetup import (
     selfcheck as relay_selfcheck,
 )
 from .http_transport import validate_http_url
+from .input_control_guard import (
+    DEFAULT_INPUT_GUARD_ACTIVE_LEASE_SECONDS,
+    DEFAULT_INPUT_GUARD_TIMEOUT_SECONDS,
+    InputControlGuard,
+)
+from .input_control_store import InputControlStore
 from .model_advice import (
     STATE_AUTH_FAILED,
     STATE_BAD_RESPONSE,
@@ -210,7 +233,13 @@ from .rules import (
     evaluate_transcript_error,
     merge_multi_delete,
 )
-from .tracker import DEFAULT_CONFIG, Notice, ProgressTracker, TrackerConfig
+from .tracker import (
+    BACKGROUND_CLEAR,
+    DEFAULT_CONFIG,
+    Notice,
+    ProgressTracker,
+    TrackerConfig,
+)
 from .viewcard import (
     ENTRY_VIEW_CLOSE,
     ENTRY_VIEW_DECIDE,
@@ -223,16 +252,21 @@ from .viewcard import (
     new_probe_id,
 )
 from .waiting_view import (
+    HUB_CONFIRM_BACKGROUND_END_ENTRY,
     HUB_DISMISS_ENTRY,
     HUB_RESTORE_ACTION,
     HUB_RESTORE_CARD_ENTRY,
     HUB_SNOOZE_SECONDS,
+    HUB_TOGGLE_ENTRY,
+    INPUT_GUARD_DECIDE_ENTRY,
+    INPUT_GUARD_REVOKE_ENTRY,
     MAX_SESSIONS,
     TITLE,
     WAITING_CSS,
     WAITING_RETRY_SECONDS,
     HubDismissal,
     IgnoredCard,
+    InputGuardRow,
     WaitingState,
     build_waiting_actions,
     build_waiting_html,
@@ -271,6 +305,7 @@ def _speak_notice(push, notice, *, source: str, logger) -> tuple[str, str]:
         priority=NOTICE_PRIORITY.get(_light_key(notice.light), 5),
         tag=_light_key(notice.light),
         keep="\n".join(notice.lines()),
+        log_content=getattr(notice, "log_content", True),
     )
     return said, kept
 
@@ -359,7 +394,6 @@ def _deliver_notice(plugin: Any, notice: Notice, *, voice_on: bool,
     if broadcaster is None:
         return "dropped"
     speakable = (_should_speak(notice) and getattr(notice, "voice_allowed", True)
-                 and getattr(notice, "log_content", True)
                  and has_key and voice_on and broadcaster.speak)
     reservation = previous = 0.0
     if speakable:
@@ -393,18 +427,21 @@ def _deliver_notice(plugin: Any, notice: Notice, *, voice_on: bool,
             if refund is not None:
                 refund(reservation, previous)
     if sent:
-        plugin._recent_notices.append(notice.headline)
-        records = getattr(plugin, "_recent_notice_records", None)
-        if records is not None:
-            key = (str(getattr(notice, "agent", "") or ""),
-                   str(getattr(notice, "session", "") or ""))
-            records.append((key, notice.headline))
+        # 完成摘要正文只留在 tracker 与本次投递链路，不进入 Hub 的最近
+        # 播报记忆；附加解读的 headline 是固定标题，仍按原逻辑保留。
+        if getattr(notice, "kind", "") != "completion_summary":
+            plugin._recent_notices.append(notice.headline)
+            records = getattr(plugin, "_recent_notice_records", None)
+            if records is not None:
+                key = (str(getattr(notice, "agent", "") or ""),
+                       str(getattr(notice, "session", "") or ""))
+                records.append((key, notice.headline))
         return "sent"
     return "dropped"
 
 
 class _NoticeJob:
-    """执行时才决定是否语音；完成通知直接发送确定状态，不调用模型。"""
+    """执行时才决定是否语音；摘要正文只在本次投递链路短暂存在。"""
 
     def __init__(self, plugin: "AgentDeskmatePlugin", notice: Notice, *,
                  created_at: float, voice_on: bool, has_key: bool,
@@ -517,6 +554,7 @@ class NotificationSettingsUpdate(BaseModel):
     boundary_notify: bool | None = Field(default=None, strict=True)
     failure_profile: str | None = Field(default=None, max_length=16)
     final_reply_mode: str | None = Field(default=None, max_length=16)
+    final_reply_completion: bool | None = Field(default=None, strict=True)
     voice: bool | None = Field(default=None, strict=True)
 
 
@@ -529,6 +567,15 @@ class HubCardSettingsUpdate(BaseModel):
         default=None, strict=True, ge=0, le=86400)
     closed_unknown_seconds: int | None = Field(
         default=None, strict=True, ge=0, le=86400)
+    background_silence_seconds: int | None = Field(
+        default=None, strict=True, ge=0, le=86400)
+    input_guard_enabled: bool | None = Field(default=None, strict=True)
+    input_guard_timeout_seconds: int | None = Field(
+        default=None, strict=True, ge=1, le=240)
+    input_guard_active_lease_seconds: int | None = Field(
+        default=None, strict=True, ge=1, le=3600)
+    input_guard_emergency_backend: str | None = Field(
+        default=None, strict=True, max_length=16)
 
 
 class StatusReply(BaseModel):
@@ -655,6 +702,26 @@ def _hub_card_retention(config: dict[str, Any]) -> dict[str, float]:
         "session_clear": section.get("closed_session_clear_seconds"),
         "unknown": section.get("closed_unknown_seconds"),
     })
+
+
+def _background_silence_seconds(config: dict[str, Any]) -> float:
+    """后台状态静默上限；0 表示只在 Hub 展示，不标记超时。"""
+    return normalize_background_silence(
+        _tracker_section(config).get("background_silence_seconds"))
+
+
+def _input_guard_settings(config: dict[str, Any]) -> tuple[bool, float, float]:
+    section = _tracker_section(config)
+    enabled = _to_bool(section.get("input_guard_enabled"), True)
+    timeout = _to_number(
+        section.get("input_guard_timeout_seconds"),
+        DEFAULT_INPUT_GUARD_TIMEOUT_SECONDS,
+    )
+    lease = _to_number(
+        section.get("input_guard_active_lease_seconds"),
+        DEFAULT_INPUT_GUARD_ACTIVE_LEASE_SECONDS,
+    )
+    return enabled, min(240.0, max(1.0, timeout)), min(3600.0, max(1.0, lease))
 
 
 def _to_bool(value: object, default: bool) -> bool:
@@ -1279,6 +1346,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
         self._gateway_adapter: GatewayAdapter | None = None
         self._broadcaster: Broadcaster | None = None
         self._approval: ApprovalGateway | None = None
+        self._input_guard: InputControlGuard | None = None
+        self._input_guard_store: InputControlStore | None = None
         # 「在等你」常驻面板（0.6.25）。``_waiting_signature`` 记上一次刷新的内容指纹，
         # 没变就不动——年龄每秒在变，跟着刷就是每秒一次 host 投递。
         # ``_waiting_view_id`` 是当前那个视图的 id；None 表示没有。
@@ -1286,6 +1355,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         self._waiting_view_id: str | None = None
         # 纯展示层关闭 / 忽视；不写 tracker、不抑制通知，插件重载即清空。
         self._hub_dismissals: dict[tuple[str, str], HubDismissal] = {}
+        self._hub_card_open: dict[tuple[str, str], bool] = {}
         # 最近几条通知，喂 AgentHUD 任务卡的"最近发生"那一块。
         # **只存 Notice**（detail 本来就是类别级、不含命令行），不存命令原文。
         self._recent_notices: deque = deque(maxlen=5)
@@ -1438,7 +1508,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         self._tracker = ProgressTracker()
         self._tracker_cfg: TrackerConfig | None = None
         # 最终回复只在内存中短暂停留；重载 / 配置变更全部丢弃。
-        self._final_reply_manager = FinalReplyManager()
+        self._final_reply_manager = FinalReplyManager(self.logger)
         # SessionEnd 来自 HTTP handler 线程；只在 poll 线程排空，避免跨线程改状态机。
         self._session_end_queue: queue.SimpleQueue = queue.SimpleQueue()
         # Stop 来自 HTTP handler 线程；同样只在 poll 线程排空，避免跨线程改状态机。
@@ -1505,6 +1575,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         self._last_auto_allow_notice_at = 0.0
         self._waiting_signature = None
         self._waiting_failed_at = 0.0
+        getattr(self, "_hub_card_open", {}).clear()
 
     # ── 生命周期 ───────────────────────────────────────────────────────────
     # startup 用 async def、shutdown 用 def，刻意对齐官方 memo_reminder 的写法：
@@ -1538,6 +1609,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
             "stage": STAGE,
         })
 
+    def _on_agent_session_end(self, agent: str, session: str, reason: str) -> None:
+        if getattr(self, "_input_guard", None) is not None:
+            self._input_guard.session_end(agent, session, reason)
+        self._session_end_queue.put((agent, session, reason, time.time()))
+
     def _start_approval_service(self, config: dict[str, Any]) -> None:
         """起审批 HTTP 服务（M0-lite-5 / 5a 门控）。
 
@@ -1568,14 +1644,30 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 "approval.auto_decide 取值不明（{}），按 off 处理", auto_decide,
             )
             auto_decide = AUTO_OFF
+        input_enabled, input_timeout, input_lease = _input_guard_settings(config)
+        self._input_guard_store = InputControlStore(
+            self.data_path("input-control.json"))
+        if self._input_guard_store.load_error:
+            self.logger.warning("输入防护事件快照读取失败（{}），已保留损坏文件副本",
+                                self._input_guard_store.load_error)
+        self._input_guard = InputControlGuard(
+            self._input_guard_store,
+            enabled=input_enabled,
+            timeout_seconds=input_timeout,
+            active_lease_seconds=input_lease,
+            audit_callback=lambda **fields: (
+                self._approval._record_input_control_audit(**fields)  # noqa: SLF001
+                if self._approval is not None else None
+            ),
+        )
         self._approval = ApprovalGateway(
             self.logger,
             port=port,
             relay_token=ensure_relay_token(self.data_path()),
-            session_end_handler=lambda agent, session, reason: self._session_end_queue.put(
-                (agent, session, reason, time.time())),
+            session_end_handler=self._on_agent_session_end,
             stop_handler=lambda agent, session, status, tasks, crons: self._stop_queue.put(
                 (agent, session, status, tasks, crons, time.time())),
+            input_guard=self._input_guard,
             timeout_seconds=max(1.0, timeout),
             retention_seconds=max(60.0, retention),
             ai_judgement=_to_bool(section.get("ai_judgement"), False),
@@ -1601,6 +1693,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
             self._approval = None
             return
         self._check_installed_hook_port(port)
+        self._check_input_guard_hook(port)
         self._check_codex_relay()
         if timeout >= HOOK_TIMEOUT_SECONDS:
             self.logger.error(
@@ -1664,6 +1757,60 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # 用方法名而不是数字级别：测试桩的 logger 只有 info/warning/error。
         getattr(self.logger, health.log_method)(
             health.log_message, *health.log_args)
+
+    def _check_input_guard_hook(self, port: int) -> None:
+        """A2619 hook health; never calls an unknown version connected."""
+
+        target = settings_path()
+        installed = installed_hook(
+            target, self.data_path(), event=PRE_TOOL_EVENT_NAME)
+        skill_installed = installed_hook(
+            target, self.data_path(), event=PRE_SKILL_EVENT_NAME)
+        script = (installed or {}).get("script")
+        current: bool | None = None
+        if script:
+            current = (
+                relay_matches(
+                    self.plugin_dir / INPUT_GUARD_SCRIPT_NAME, script)
+                and relay_matches(
+                    self.plugin_dir / INPUT_GUARD_POLICY_NAME,
+                    Path(script).with_name(INPUT_GUARD_POLICY_NAME))
+            )
+        health = classify_input_guard_hook(
+            installed,
+            target=str(target),
+            expected_port=port,
+            version_supported=input_guard_version_supported(claude_code_version()),
+            script_current=current,
+            skill_installed=skill_installed,
+            require_skill=True,
+        )
+        if installed is not None and health.state in {OUTDATED, SCRIPT_MISSING}:
+            ok, why = sync_input_guard(self.plugin_dir, self.data_path())
+            if ok:
+                current = (
+                    relay_matches(
+                        self.plugin_dir / INPUT_GUARD_SCRIPT_NAME, script)
+                    and relay_matches(
+                        self.plugin_dir / INPUT_GUARD_POLICY_NAME,
+                        Path(script).with_name(INPUT_GUARD_POLICY_NAME))
+                )
+                health = classify_input_guard_hook(
+                    installed,
+                    target=str(target),
+                    expected_port=port,
+                    version_supported=input_guard_version_supported(claude_code_version()),
+                    script_current=current,
+                    skill_installed=skill_installed,
+                    require_skill=True,
+                )
+                if health.state == "ok":
+                    self.logger.warning("输入防护中继与检测器副本已自动修复（{}）", script)
+            else:
+                self.logger.error("输入防护中继与检测器副本修复失败：{}", why)
+        if health.state != "ok":
+            getattr(self.logger, health.log_method)(
+                health.log_message, *health.log_args)
 
     def _check_codex_relay(self) -> None:
         """启动自检 · Codex 那条中继：副本在不在、过不过期。
@@ -2069,9 +2216,16 @@ class AgentDeskmatePlugin(NekoPluginBase):
             return False
         if not _has_model_key(config):
             return False
-        approval = self._approval
+        approval = getattr(self, "_approval", None)
         return (approval is not None
                 and AUTH_SCOPE_FINAL_REPLY_CLOUD in approval.authorized_scopes())
+
+    def _final_reply_completion_enabled(self, config: dict[str, Any]) -> bool:
+        """完成摘要的独立同意开关；不改变附加解读的现有门控。"""
+        section = _tracker_section(config)
+        return (_to_bool(section.get("final_reply_completion"), False)
+                and _to_bool(section.get("boundary_notify"), True)
+                and self._final_reply_capture_enabled(config))
 
     def _feed_tracker(self, event: UnifiedEvent) -> list[Notice]:
         """一个事件 → 零或一条 Signal → 零或多条 Notice。
@@ -2423,31 +2577,52 @@ class AgentDeskmatePlugin(NekoPluginBase):
         elif len(order) < EVENT_ORDER_MAX:
             self._event_order_overflow_logged = False
 
-        queue_blocked = False
         stale_count = 0
+        stale_sources: set[str] = set()
         for item in order.ready(now, force=overflow):
-            if order.is_stale(item):
+            stale = order.is_stale(item)
+            if stale:
                 stale_count += 1
-                if item.kind == "event":
-                    self._final_reply_manager.discard(item.payload[1])
-                    self._remember_event(item.payload[1], EVENT_STATE_DONE)
-                order.resolve(item)
-                continue
+                stale_sources.add(str(item.payload[0].agent)
+                                  if item.kind == "event"
+                                  else str(item.payload[0]))
             if item.kind == "stop":
+                if stale:
+                    order.resolve(item)
+                    continue
                 agent, session, status, tasks, crons, at = item.payload
-                self._tracker.observe_stop(agent, session, at, status, tasks, crons)
-                self._final_reply_manager.invalidate_session(agent, session)
+                try:
+                    self._tracker.observe_stop(agent, session, at, status, tasks, crons)
+                    self._final_reply_manager.invalidate_session(
+                        agent, session,
+                        preserve_completion=status == BACKGROUND_CLEAR)
+                except Exception as exc:  # noqa: BLE001 - hook poison must not stop tick
+                    self.logger.error(
+                        "Stop 观测项处理失败，已隔离（{}）：{} / {}",
+                        type(exc).__name__, agent, session)
                 order.resolve(item)
                 continue
             if item.kind == "session_end":
+                if stale:
+                    order.resolve(item)
+                    continue
                 agent, session, reason, at = item.payload
-                self._tracker.stop(agent, session, at, reason=reason)
-                self._final_reply_manager.invalidate_session(agent, session)
+                try:
+                    self._tracker.stop(agent, session, at, reason=reason)
+                    self._final_reply_manager.invalidate_session(agent, session)
+                except Exception as exc:  # noqa: BLE001 - hook poison must not stop tick
+                    self.logger.error(
+                        "SessionEnd 观测项处理失败，已隔离（{}）：{} / {}",
+                        type(exc).__name__, agent, session)
                 order.resolve(item)
                 continue
 
             event, event_id = item.payload
-            if event.event == EVENT_TOOL_RESULT and self._approval is not None:
+            if stale:
+                # Late events must not mutate tracker state, but read-only rule
+                # broadcasts still carry user-visible safety information.
+                self._final_reply_manager.discard(event_id)
+            elif event.event == EVENT_TOOL_RESULT and self._approval is not None:
                 # 终端批准 Plan 后不一定关闭 hook 连接；转录 tool_result 是
                 # 原生流程已处理的可靠信号，只同步卡片，不替终端做决定。
                 self._approval.note_terminal_outcome(
@@ -2465,13 +2640,14 @@ class AgentDeskmatePlugin(NekoPluginBase):
                     hits = _hits_for_event(event, mine_roots)
                     stage = "feed"
                     notices = (self._feed_tracker(event)
-                               if state != EVENT_STATE_FED else [])
-                    if event.event == EVENT_TURN_END:
+                               if not stale and state != EVENT_STATE_FED else [])
+                    if not stale and event.event == EVENT_TURN_END:
                         quiet = (self._tracker_cfg.completion_quiet_seconds
                                  if self._tracker_cfg is not None
                                  else DEFAULT_CONFIG.completion_quiet_seconds)
                         self._final_reply_manager.activate(
-                            event_id, event, self._tracker, quiet)
+                            event_id, event, self._tracker, quiet,
+                            completion=self._final_reply_completion_enabled(config))
                     # 先保存原始通知并标记状态机已推进，再进合并器。
                     # 合并器抛异常时，重放只续做合并/入队，不重复喂 tracker。
                     outbox[event_id] = {
@@ -2480,7 +2656,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
                         "ready_notices": [],
                         "prepared": False,
                     }
-                    if state != EVENT_STATE_FED:
+                    if not stale and state != EVENT_STATE_FED:
                         self._remember_event(event_id, EVENT_STATE_FED)
                 effects = outbox[event_id]
                 if not effects["prepared"]:
@@ -2510,35 +2686,51 @@ class AgentDeskmatePlugin(NekoPluginBase):
                     self._remember_event(event_id, EVENT_STATE_DONE)
                     order.resolve(item)
                     continue
-                queue_blocked = True
                 break
             failures.pop(event_id, None)
             if not flushed:
-                queue_blocked = True
                 break
             order.resolve(item)
 
         if stale_count:
-            self.logger.info("隔离 %d 条晚于全局事件水位的旧事件", stale_count)
+            self.logger.warning(
+                "隔离 {} 条晚于全局事件水位的旧事件（来源：{}）；"
+                "规则播报保留，状态机不重放",
+                stale_count, ",".join(sorted(stale_sources)) or "unknown")
         global_notices: list[Notice] = []
-        if not queue_blocked:
+        try:
             blocked = self._approval_blocked_sessions() | order.pending_sessions()
+        except Exception as exc:  # noqa: BLE001 - approval snapshot must not suppress tick
+            self.logger.error("审批阻塞快照失败（{}），本轮继续", type(exc).__name__)
+            blocked = order.pending_sessions()
+        try:
             dropped = self._tracker.release_gate(self._released_gate_sessions(blocked))
             for (agent, session), count in sorted(dropped.items()):
                 self.logger.info(
                     "审批结束后作废 {} 个未闭环动作：{} 会话 {}"
                     "（工具没跑成，等不到结果，不报未回包）",
                     count, agent, session or "无")
+        except Exception as exc:  # noqa: BLE001 - one phase must not suppress the rest
+            self.logger.error("审批闸门结算失败（{}），本轮继续", type(exc).__name__)
+        try:
             global_notices = self._tracker.tick(time.time(), blocked)
+        except Exception as exc:  # noqa: BLE001 - tick poison must not stop delivery
+            self.logger.error("进度状态机 tick 失败（{}），本轮继续", type(exc).__name__)
+        try:
             global_notices = self._merger.offer(global_notices, now)
-            quiet = (self._tracker_cfg.completion_quiet_seconds
-                     if self._tracker_cfg is not None
-                     else DEFAULT_CONFIG.completion_quiet_seconds)
+        except Exception as exc:  # noqa: BLE001 - merger poison must not stop delivery
+            self.logger.error("通知合并失败（{}），本轮继续", type(exc).__name__)
+        quiet = (self._tracker_cfg.completion_quiet_seconds
+                 if self._tracker_cfg is not None
+                 else DEFAULT_CONFIG.completion_quiet_seconds)
+        try:
             global_notices.extend(self._final_reply_manager.poll(
                 now, self._tracker, enabled=final_reply_enabled,
                 quiet_seconds=quiet,
                 connection=resolve_model_config(config) if final_reply_enabled else {},
                 pool=self._advice_pool))
+        except Exception as exc:  # noqa: BLE001 - interpretation must never stop polling
+            self.logger.error("最终回复解读轮询失败（{}），本轮继续", type(exc).__name__)
 
         self._pending_pushes = _prune_pending_jobs(self._pending_pushes, now)
         jobs: list[Callable[[], str]] = list(self._pending_pushes)
@@ -2732,6 +2924,14 @@ class AgentDeskmatePlugin(NekoPluginBase):
         面板要拿它记住"这张视图是绑在哪个角色上的"——见
         ``_sync_waiting_view`` 里 ``target_lanlan`` 那段。
         """
+        if getattr(self, "_input_guard", None) is not None:
+            self._input_guard.tick()
+            for notice in self._input_guard.drain_notices():
+                push_text(
+                    self.push_message, notice,
+                    source=SOURCE, priority=10, logger=self.logger,
+                    tag="input_guard", ai_behavior="blind",
+                )
         if self._approval is None:
             return
         try:
@@ -2861,8 +3061,18 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # 不能因为前 5 张之外还有隐藏卡就让“撤销并恢复”消失。
         all_cards = session_cards(
             approvals=approvals, sessions=tracker_sessions, now=now,
-            max_sessions=None, stopped_retention=retention)
+            max_sessions=None, stopped_retention=retention,
+            background_silence_seconds=_background_silence_seconds(
+                getattr(self, "_last_config", {}) or {}))
         cards_by_key = {(card.agent, card.session): card for card in all_cards}
+        card_open = getattr(self, "_hub_card_open", None)
+        if card_open is None:
+            card_open = self._hub_card_open = {}
+        for key in list(card_open):
+            if key not in cards_by_key:
+                card_open.pop(key, None)
+        while len(card_open) > 256:
+            card_open.pop(next(iter(card_open)))
         for key, dismissal in list(dismissals.items()):
             card = cards_by_key.get(key)
             if (dismissal.mode == "close" and card is not None
@@ -2884,11 +3094,37 @@ class AgentDeskmatePlugin(NekoPluginBase):
                     and now < dismissal.until and card.manageable
                     and card.status in {"running", "waiting"}):
                 ignored.append(ignored_card(card, dismissal.until, now))
+        input_guard_rows = tuple(
+            InputGuardRow(
+                incident_id=str(row.get("incident_id") or ""),
+                agent=str(row.get("agent") or "claude-code"),
+                session=str(row.get("session_id") or ""),
+                state=str(row.get("state") or "unconfirmed"),
+                summary=str(row.get("summary") or "检测到键鼠接管操作"),
+                action=str(row.get("action") or "键盘 / 鼠标控制"),
+                target=str(row.get("target") or ""),
+                created_at=float(row.get("created_at") or 0),
+                updated_at=float(row.get("updated_at") or 0),
+                expires_at=float(row.get("expires_at") or 0),
+                input_digest=str(row.get("input_digest") or ""),
+                cancel_result=str(row.get("cancel_result") or ""),
+            )
+            for row in (
+                self._input_guard.snapshot(unresolved_only=True)
+                if getattr(self, "_input_guard", None) is not None else []
+            )
+        )
         state = WaitingState(
             cards=visible[:MAX_SESSIONS],
             notices=tuple(self._recent_notice_lines()),
             hidden_count=hidden_count,
             ignored=tuple(ignored),
+            input_guard=input_guard_rows,
+            open_cards=tuple(
+                (agent, session, opened)
+                for (agent, session), opened in sorted(card_open.items())
+                if (agent, session) in cards_by_key
+            ),
         )
         signature = state.signature()
         if signature == self._waiting_signature:
@@ -2918,7 +3154,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
             #
             # **虚报才是滥用，真活着不是**：这里没有任何"把完成的报成运行中"
             # 的成分，收起的依据始终是"确实没有会话、也没有审批了"。
-            if not state.cards and not state.hidden_count:
+            if not state.cards and not state.hidden_count and not state.input_guard:
                 if self._waiting_view_id is not None:
                     await self.ctx.get_view(
                         self._waiting_view_id,
@@ -3648,6 +3884,85 @@ class AgentDeskmatePlugin(NekoPluginBase):
         self.logger.info("视图探针已关闭 {}（探针 {}）", view_id, probe_id)
         return Ok({"message": "已关掉"})
 
+    @ui.action(id=INPUT_GUARD_DECIDE_ENTRY, label=tr(
+        "entry.input_guard_decide.name", default="决定本次键鼠操作"))
+    @plugin_entry(
+        id=INPUT_GUARD_DECIDE_ENTRY,
+        name=tr("entry.input_guard_decide.name", default="决定本次键鼠操作"),
+        description=tr(
+            "entry.input_guard_decide.description",
+            default="只决定当前这一次键鼠操作；不记住权限、不跨会话复用。",
+        ),
+    )
+    async def input_guard_decide(self, incident_id: str, decision: str,
+                                 input_digest: str, _ctx: dict):
+        if (not isinstance(_ctx, dict) or not self._waiting_view_id
+                or _ctx.get("view_id") != self._waiting_view_id):
+            return Err(SdkError("键鼠授权必须来自当前任务卡视图"))
+        if decision not in {"allow", "deny"}:
+            return Err(SdkError("未知的键鼠授权决定"))
+        if getattr(self, "_input_guard", None) is None:
+            return Err(SdkError("输入防护尚未启动"))
+        if decision == "allow":
+            result = self._input_guard.authorize_once(
+                incident_id, expected_digest=input_digest)
+        else:
+            result = self._input_guard.deny(incident_id)
+        if result in {"unknown", "expired", "audit-failed"} or (
+                decision == "allow" and result != "resolved"):
+            return Err(SdkError("这次键鼠请求未获允许：已失效、摘要不匹配、超时或审计不可用"))
+        await self._sync_waiting_view(time.time(), lanlan=_lanlan_of(_ctx))
+        return Ok({"message": "已允许这一次" if decision == "allow" else "已拒绝并停止本轮"})
+
+    @ui.action(id=INPUT_GUARD_REVOKE_ENTRY, label=tr(
+        "entry.input_guard_revoke.name", default="撤销键鼠授权"))
+    @plugin_entry(
+        id=INPUT_GUARD_REVOKE_ENTRY,
+        name=tr("entry.input_guard_revoke.name", default="撤销键鼠授权"),
+        description=tr(
+            "entry.input_guard_revoke.description",
+            default="撤销后续键鼠授权；没有可信停止确认时不会宣称正在执行的操作已停止。",
+        ),
+    )
+    async def input_guard_revoke(self, incident_id: str, _ctx: dict):
+        if (not isinstance(_ctx, dict) or not self._waiting_view_id
+                or _ctx.get("view_id") != self._waiting_view_id):
+            return Err(SdkError("键鼠收权必须来自当前任务卡视图"))
+        if getattr(self, "_input_guard", None) is None:
+            return Err(SdkError("输入防护尚未启动"))
+        result = self._input_guard.revoke(incident_id, reason="用户从任务卡撤销授权")
+        if result == "unknown":
+            return Err(SdkError("这次键鼠请求已结束"))
+        await self._sync_waiting_view(time.time(), lanlan=_lanlan_of(_ctx))
+        return Ok({"message": "已撤销后续授权；停止状态以可信层确认为准"})
+
+    @ui.action(id=HUB_TOGGLE_ENTRY, label=tr(
+        "entry.hub_toggle_card.name", default="展开或收起任务卡"))
+    @plugin_entry(
+        id=HUB_TOGGLE_ENTRY,
+        name=tr("entry.hub_toggle_card.name", default="展开或收起任务卡"),
+        description=tr(
+            "entry.hub_toggle_card.description",
+            default="切换 Hub 卡片展开状态并立即刷新；不改变会话或通知状态。",
+        ),
+    )
+    async def hub_toggle_card(self, agent: str, session: str,
+                              expanded: bool, _ctx: dict):
+        if not isinstance(expanded, bool):
+            return Err(SdkError("任务卡展开状态无效"))
+        if (not isinstance(agent, str) or not isinstance(session, str)
+                or not agent or not session or len(agent) > 256 or len(session) > 256):
+            return Err(SdkError("任务卡会话标识无效"))
+        card_open = getattr(self, "_hub_card_open", None)
+        if card_open is None:
+            card_open = self._hub_card_open = {}
+        key = (agent, session)
+        card_open[key] = not expanded
+        if len(card_open) > 256:
+            card_open.pop(next(iter(card_open)))
+        await self._sync_waiting_view(time.time(), lanlan=_lanlan_of(_ctx))
+        return Ok({"message": "已展开任务卡" if not expanded else "已收起任务卡"})
+
     @ui.action(id=HUB_DISMISS_ENTRY, label=tr(
         "entry.hub_dismiss_card.name", default="关闭或忽视任务卡"))
     @plugin_entry(
@@ -3674,6 +3989,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
             approvals=self._approval.snapshot() if self._approval else [],
             sessions=tracker_sessions, now=time.time(), max_sessions=None,
             stopped_retention=_hub_card_retention(
+                getattr(self, "_last_config", {}) or {}),
+            background_silence_seconds=_background_silence_seconds(
                 getattr(self, "_last_config", {}) or {}))
         card = next((item for item in cards
                      if item.agent == agent and item.session == session), None)
@@ -3692,7 +4009,48 @@ class AgentDeskmatePlugin(NekoPluginBase):
             until=time.time() + HUB_SNOOZE_SECONDS if mode == "snooze" else 0.0)
         self.logger.info("Hub 卡片已{}（agent={}，session={}）",
                          "关闭" if mode == "close" else "忽视 15 分钟", agent, session)
+        await self._sync_waiting_view(time.time(), lanlan=_lanlan_of(_ctx))
         return Ok({"message": "已隐藏卡片；可点“撤销并恢复”恢复"})
+
+    @ui.action(id=HUB_CONFIRM_BACKGROUND_END_ENTRY, label=tr(
+        "entry.hub_confirm_background_end.name", default="确认后台已结束"))
+    @plugin_entry(
+        id=HUB_CONFIRM_BACKGROUND_END_ENTRY,
+        name=tr("entry.hub_confirm_background_end.name", default="确认后台已结束"),
+        description=tr(
+            "entry.hub_confirm_background_end.description",
+            default="仅确认已超时的后台状态已结束；不终止 Agent，之后按正常完成确认规则收尾。",
+        ),
+    )
+    async def hub_confirm_background_end(self, agent: str, session: str,
+                                         _ctx: dict):
+        """用户确认静默超时的后台状态；只解除完成闸门，不终止会话。"""
+        if (not isinstance(_ctx, dict) or not self._waiting_view_id
+                or _ctx.get("view_id") != self._waiting_view_id):
+            return Err(SdkError("任务卡操作必须来自当前 Hub 视图"))
+        if (not isinstance(agent, str) or not isinstance(session, str)
+                or not agent or not session or len(agent) > 256 or len(session) > 256):
+            return Err(SdkError("任务卡会话标识无效"))
+        if self._tracker is None:
+            return Err(SdkError("进度状态机还没启动"))
+        config = getattr(self, "_last_config", {}) or {}
+        now = time.time()
+        cards = session_cards(
+            approvals=self._approval.snapshot() if self._approval else [],
+            sessions=list(self._tracker.sessions()), now=now, max_sessions=None,
+            stopped_retention=_hub_card_retention(config),
+            background_silence_seconds=_background_silence_seconds(config))
+        card = next((item for item in cards
+                     if item.agent == agent and item.session == session), None)
+        if card is None or not card.manageable or not card.background_stale:
+            return Err(SdkError("这张卡片没有超时的后台状态可确认"))
+        if not self._tracker.confirm_background_clear(
+                agent, session, now, _background_silence_seconds(config)):
+            return Err(SdkError("后台状态已更新，请以当前卡片为准"))
+        self.logger.info("用户确认后台状态已结束（agent={}，session={}）",
+                         agent, session)
+        await self._sync_waiting_view(now, lanlan=_lanlan_of(_ctx))
+        return Ok({"message": "已确认后台结束；若有未完成的回合，将按正常完成确认规则收尾"})
 
     @ui.action(id=HUB_RESTORE_CARD_ENTRY, label=tr(
         "entry.hub_restore_card.name", default="恢复这张任务卡"))
@@ -3705,14 +4063,14 @@ class AgentDeskmatePlugin(NekoPluginBase):
         ),
     )
     async def hub_restore_card(self, agent: str, session: str, _ctx: dict):
-        if (not isinstance(_ctx, dict) or not self._waiting_view_id
-                or _ctx.get("view_id") != self._waiting_view_id):
-            return Err(SdkError("恢复操作必须来自当前 Hub 视图"))
+        # 恢复只改本地隐藏状态，不终止会话、不抑制通知。Hub 刷新或插件重载后，
+        # 旧卡片可能仍携带上一轮 view_id；不能用它否决用户的恢复意图。
         if (not isinstance(agent, str) or not isinstance(session, str)
                 or not agent or not session or len(agent) > 256 or len(session) > 256):
             return Err(SdkError("任务卡会话标识无效"))
         dismissals = getattr(self, "_hub_dismissals", None)
         restored = bool(dismissals and dismissals.pop((agent, session), None))
+        await self._sync_waiting_view(time.time(), lanlan=_lanlan_of(_ctx))
         return Ok({"message": "已恢复这张卡片" if restored else "这张卡片已经恢复"})
 
     @ui.action(id=HUB_RESTORE_ACTION, label=tr(
@@ -3726,13 +4084,12 @@ class AgentDeskmatePlugin(NekoPluginBase):
         ),
     )
     async def hub_restore_cards(self, _ctx: dict):
-        if (not isinstance(_ctx, dict) or not self._waiting_view_id
-                or _ctx.get("view_id") != self._waiting_view_id):
-            return Err(SdkError("恢复操作必须来自当前 Hub 视图"))
+        # 与单张恢复相同：允许重载 / 刷新前的旧 Hub 卡片完成恢复。
         dismissals = getattr(self, "_hub_dismissals", None)
         restored = len(dismissals) if dismissals else 0
         if dismissals is not None:
             dismissals.clear()
+        await self._sync_waiting_view(time.time(), lanlan=_lanlan_of(_ctx))
         return Ok({"message": f"已恢复 {restored} 张隐藏卡片"})
 
     @ui.action(id="approval_decide", label=tr("entry.approval_decide.name", default="审批决定"))
@@ -4076,6 +4433,30 @@ class AgentDeskmatePlugin(NekoPluginBase):
             plugin_dir=self.plugin_dir, feature="后台任务",
         )
         hook_health["stop"] = stop_health.as_dict()
+        guard_installed = installed_hook(
+            settings_path(), self.data_path(), event=PRE_TOOL_EVENT_NAME)
+        skill_installed = installed_hook(
+            settings_path(), self.data_path(), event=PRE_SKILL_EVENT_NAME)
+        guard_script = (guard_installed or {}).get("script")
+        guard_current: bool | None = None
+        if guard_script:
+            guard_current = (
+                relay_matches(
+                    self.plugin_dir / INPUT_GUARD_SCRIPT_NAME, guard_script)
+                and relay_matches(
+                    self.plugin_dir / INPUT_GUARD_POLICY_NAME,
+                    Path(guard_script).with_name(INPUT_GUARD_POLICY_NAME))
+            )
+        guard_health = classify_input_guard_hook(
+            guard_installed,
+            target=str(settings_path()),
+            expected_port=approval.port,
+            version_supported=input_guard_version_supported(claude_code_version()),
+            script_current=guard_current,
+            skill_installed=skill_installed,
+            require_skill=True,
+        )
+        hook_health["input_guard"] = guard_health.as_dict()
         return hook_health
 
     def _panel_agent_snapshot(self, config: dict[str, Any]) -> tuple[list[dict[str, object]], dict[str, list[dict[str, object]]]]:
@@ -4217,10 +4598,19 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 "failure_profile": str(progress_cfg.get("failure_profile") or "light"),
                 "final_reply_mode": final_reply_mode(
                     progress_cfg.get("final_reply_mode")),
+                "final_reply_completion": _to_bool(
+                    progress_cfg.get("final_reply_completion"), False),
                 "voice": _to_bool(progress_cfg.get("voice"), True),
                 "closed_user_exit_seconds": card_retention["user_exit"],
                 "closed_session_clear_seconds": card_retention["session_clear"],
                 "closed_unknown_seconds": card_retention["unknown"],
+                "background_silence_seconds": _background_silence_seconds(config),
+                "input_guard_enabled": _to_bool(
+                    progress_cfg.get("input_guard_enabled"), True),
+                "input_guard_timeout_seconds": int(_input_guard_settings(config)[1]),
+                "input_guard_active_lease_seconds": int(_input_guard_settings(config)[2]),
+                "input_guard_emergency_backend": str(
+                    progress_cfg.get("input_guard_emergency_backend") or "off"),
             },
             auto_review_enabled=_to_bool(review_cfg.get("enabled"), False),
             broadcast_review_stats={
@@ -4243,6 +4633,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
             now=time.time(),
             agents=agents,
             agent_sessions=agent_sessions,
+            input_guard=(
+                self._input_guard.snapshot(unresolved_only=True)
+                if getattr(self, "_input_guard", None) is not None else []
+            ),
         )
 
     @ui.action(id="settings_set_model_connection",
@@ -4512,7 +4906,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         name=tr("entry.settings_set_notifications.name", default="保存通知设置"),
         description=tr(
             "entry.settings_set_notifications.description",
-            default="完成播报、失败档位、最终回复解读与语音提醒。",
+            default="完成播报、失败档位、最终回复解读、完成摘要与语音提醒。",
         ),
         params=NotificationSettingsUpdate,
     )
@@ -4527,17 +4921,43 @@ class AgentDeskmatePlugin(NekoPluginBase):
             mode = final_reply_mode(params.final_reply_mode)
             if mode != str(params.final_reply_mode).strip().lower():
                 return Err(SdkError("最终回复解读只能是 off / privacy / info"))
-        if params.voice is True:
+        config = None
+        if params.voice is True or params.final_reply_completion is True:
             config = await self._plugin_config()
+        if params.voice is True:
             if not _has_model_key(config):
                 return Err(SdkError("没配 API key，不能让猫娘念——那需要主模型接一轮。"
                                     "先在「AI 解释（可选）」里填 key。"))
+        if params.final_reply_completion is True:
+            progress = _tracker_section(config)
+            effective_mode = final_reply_mode(
+                params.final_reply_mode
+                if params.final_reply_mode is not None
+                else progress.get("final_reply_mode"))
+            if effective_mode != MODE_INFO:
+                return Err(SdkError(
+                    "请先把「最终回复解读」切到「信息优先」，再开启完成播报摘要。"))
+            if not _has_model_key(config):
+                return Err(SdkError(
+                    "请先在「AI 解释（可选）」里配置模型 key，再开启完成播报摘要。"))
+            approval = getattr(self, "_approval", None)
+            if (approval is None
+                    or AUTH_SCOPE_FINAL_REPLY_CLOUD not in approval.authorized_scopes()):
+                return Err(SdkError(
+                    "尚未确认最终回复云端授权，请先点击「授权最终回复云端处理」并完成授权。"))
+            effective_boundary = _to_bool(
+                params.boundary_notify
+                if params.boundary_notify is not None
+                else progress.get("boundary_notify"), True)
+            if not effective_boundary:
+                return Err(SdkError("请先开启「完成播报」，再开启完成播报摘要。"))
         updates = {
             "boundary_notify": params.boundary_notify,
             "failure_profile": (str(params.failure_profile).strip().lower()
                                 if params.failure_profile is not None else None),
             "final_reply_mode": (final_reply_mode(params.final_reply_mode)
                                  if params.final_reply_mode is not None else None),
+            "final_reply_completion": params.final_reply_completion,
             "voice": params.voice,
         }
         try:
@@ -4558,7 +4978,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 progress[name] = value
         self._last_config = config
         if final_reply_mode(progress.get("final_reply_mode")) != MODE_INFO:
-            self._final_reply_manager.clear()
+            self._final_reply_manager.clear(getattr(self, "_tracker", None))
+        elif (not _to_bool(progress.get("final_reply_completion"), False)
+              or not _to_bool(progress.get("boundary_notify"), True)):
+            self._final_reply_manager.clear_completion(getattr(self, "_tracker", None))
         self._sync_tracker_config(config)
         self.logger.info("通知设置已保存")
         return Ok({"message": "已保存，下一次播报生效。"})
@@ -4570,17 +4993,24 @@ class AgentDeskmatePlugin(NekoPluginBase):
         name=tr("entry.settings_set_hub_cards.name", default="保存任务卡设置"),
         description=tr(
             "entry.settings_set_hub_cards.description",
-            default="调整已关闭会话卡片在任务卡 Hub 中的保留时长。",
+            default="调整已关闭卡片保留时长、后台状态静默上限与键鼠接管防护。",
         ),
         params=HubCardSettingsUpdate,
     )
     async def settings_set_hub_cards(
             self, params: HubCardSettingsUpdate, _ctx: dict | None = None):
-        """保存关闭卡片保留时长；不重建 tracker，不丢已有会话状态。"""
+        """保存关闭卡片保留时长与输入防护；不重建 tracker，不丢已有会话状态。"""
+        if params.input_guard_emergency_backend not in (None, "off"):
+            return Err(SdkError("可信急停后端尚未获政策批准，只能保持 off"))
         updates = {
             "closed_user_exit_seconds": params.closed_user_exit_seconds,
             "closed_session_clear_seconds": params.closed_session_clear_seconds,
             "closed_unknown_seconds": params.closed_unknown_seconds,
+            "background_silence_seconds": params.background_silence_seconds,
+            "input_guard_enabled": params.input_guard_enabled,
+            "input_guard_timeout_seconds": params.input_guard_timeout_seconds,
+            "input_guard_active_lease_seconds": params.input_guard_active_lease_seconds,
+            "input_guard_emergency_backend": params.input_guard_emergency_backend,
         }
         try:
             for name, value in updates.items():
@@ -4602,7 +5032,12 @@ class AgentDeskmatePlugin(NekoPluginBase):
             if value is not None:
                 progress[name] = value
         self._last_config = config
-        self.logger.info("任务卡保留时长已保存")
+        if getattr(self, "_input_guard", None) is not None:
+            enabled, timeout_seconds, lease_seconds = _input_guard_settings(config)
+            self._input_guard.enabled = enabled
+            self._input_guard.timeout_seconds = timeout_seconds
+            self._input_guard.active_lease_seconds = lease_seconds
+        self.logger.info("任务卡保留时长与输入防护设置已保存")
         return Ok({"message": "已保存，下一次任务卡刷新生效。"})
 
     @ui.action(id="settings_set_explain_context",
@@ -4803,8 +5238,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
         name=tr("entry.hook_install.name", default="连接 Claude Code"),
         description=tr(
             "entry.hook_install.description",
-            default="把同桌猫接到 Claude Code 的审批请求、会话关闭状态与后台任务状态上。"
-                    "同桌猫没启动时会自动交还给 Claude Code 原生弹窗，不会卡住你。",
+            default="把同桌猫接到 Claude Code 的审批请求、会话关闭状态、后台任务状态与键鼠接管防护上。"
+                    "审批失联时交还原生弹窗；键鼠操作命中防护后失联会拒绝执行。",
         ),
     )
     async def hook_install(self, **_):
@@ -4818,7 +5253,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
         权限请求都看一次报错，比不装更糟。
         """
         if self._approval is None:
-            return Err(SdkError("审批服务没启动，先启动同桌猫再连接 Codex。"))
+            return Err(SdkError("审批服务没启动，先启动同桌猫再连接 Claude Code。"))
+        version_supported = input_guard_version_supported(claude_code_version())
+        if version_supported is False:
+            return Err(SdkError("当前 Claude Code 版本过低；请升级到 2.1.332 或更高版本后重新连接输入防护。"))
         port = self._approval.port
         result = await asyncio.to_thread(
             install_hook, self.plugin_dir, port,
@@ -4840,8 +5278,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
             "port": port,
             "command": result["command"],
             "relay_file": result.get("relay_file"),
-            "message": ("已连接审批、关闭状态与后台任务状态提醒。重启 Claude Code 后生效；"
-                        "同桌猫没启动时会交还给 Claude Code 原生弹窗。"),
+            "input_guard_version_confirmed": version_supported is True,
+            "message": ("已写入审批、关闭状态、后台任务状态与键鼠接管防护 Hook。重启 Claude Code 后生效；"
+                        "审批失联会交还原生弹窗，键鼠防护失联会拒绝执行。"
+                        + ("当前无法确认 Claude Code 版本，请在设置页确认输入防护状态。"
+                           if version_supported is None else "")),
         })
 
     @plugin_entry(
@@ -4849,7 +5290,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         name=tr("entry.hook_uninstall.name", default="断开 Claude Code"),
         description=tr(
             "entry.hook_uninstall.description",
-            default="只移除同桌猫接到 Claude Code 的审批、关闭状态与后台任务连接，不改其他配置。",
+            default="只移除同桌猫接到 Claude Code 的审批、关闭状态、后台任务与键鼠防护连接，不改其他配置。",
         ),
     )
     async def hook_uninstall(self, **_):

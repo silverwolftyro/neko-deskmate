@@ -31,6 +31,7 @@ from .background import (
     BACKGROUND_SCHEDULED,
     BACKGROUND_UNKNOWN,
     BACKGROUND_UNOBSERVED,
+    normalize_background_silence,
 )
 from .progress import (
     Light,
@@ -287,6 +288,10 @@ class SessionState:
     retry_reported: set[tuple[tuple[str, str], int]] = field(default_factory=set)
     # 显式回合结束后的完成确认与交互等待状态。
     completion_due_at: float | None = None
+    # 可选最终回复摘要：只存内存，不进入 pending-completions 或日志。
+    completion_event_id: str | None = None
+    completion_summary_deadline: float | None = None
+    completion_summary: str = ""
     # 本轮第一个 action 的时刻；只用于完成通知显示客观耗时。
     round_started_at: float | None = None
     waiting_kind: str = ""
@@ -296,6 +301,8 @@ class SessionState:
     background_status: str = BACKGROUND_UNOBSERVED
     background_tasks: int = 0
     background_crons: int = 0
+    # 最近一次 Stop 后台快照时刻；超时只改变展示，不自动放行完成。
+    background_observed_at: float = 0.0
 
     def key(self) -> tuple[str, str]:
         return (self.agent, self.session)
@@ -359,6 +366,78 @@ class ProgressTracker:
     def state_of(self, agent: str, session: str) -> SessionState | None:
         return self._sessions.get((agent, session))
 
+    @staticmethod
+    def _clear_completion_summary(state: SessionState) -> None:
+        state.completion_event_id = None
+        state.completion_summary_deadline = None
+        state.completion_summary = ""
+
+    def expect_completion_summary(self, agent: str, session: str,
+                                  event_id: str, deadline: float) -> bool:
+        """为一个真实完成候选设置有界等待；不改变原完成 due 时间。"""
+        state = self._sessions.get((str(agent), str(session)))
+        if (state is None or not event_id or state.last_round is None
+                or state.completion_due_at is None
+                or state.light is not Light.WAITING
+                or state.waiting_kind != "input"
+                or state.background_status in {
+                    BACKGROUND_ACTIVE, BACKGROUND_SCHEDULED,
+                    BACKGROUND_UNKNOWN,
+                }):
+            return False
+        state.completion_event_id = event_id
+        state.completion_summary_deadline = max(
+            float(deadline), state.completion_summary_deadline or 0.0)
+        return True
+
+    def cancel_completion_summary(self, agent: str, session: str,
+                                  event_id: str = "") -> bool:
+        """撤销完成摘要等待，保留原本的结构化完成时间。"""
+        state = self._sessions.get((str(agent), str(session)))
+        if (state is None or state.completion_event_id is None
+                or (event_id and state.completion_event_id != event_id)):
+            return False
+        self._clear_completion_summary(state)
+        return True
+
+    def resolve_completion_summary(self, agent: str, session: str,
+                                   event_id: str, summary: Any,
+                                   now: float) -> bool:
+        """接受清洗后的完成摘要；失败 / 跨回合 / 竞态时请求结构化回退。"""
+        state = self._sessions.get((str(agent), str(session)))
+        if (state is None or not event_id
+                or state.completion_event_id != event_id
+                or state.last_round is None or state.completion_due_at is None):
+            return False
+        ended_at = float(state.last_round[3])
+        clear_stop = (state.background_status == BACKGROUND_CLEAR
+                      and state.background_observed_at > 0
+                      and abs(state.last_event_at
+                              - state.background_observed_at) <= 0.001)
+        valid = (
+            state.light is not Light.STOPPED
+            and state.light is not Light.ERROR
+            and state.waiting_kind not in {"approval", "plan_review", "question"}
+            and state.background_status not in {
+                BACKGROUND_ACTIVE, BACKGROUND_SCHEDULED,
+                BACKGROUND_UNKNOWN,
+            }
+            and (state.last_event_at <= ended_at + 1.0 or clear_stop)
+            and state.last_activity_at <= ended_at + 1.0
+        )
+        if not valid:
+            self._clear_completion_summary(state)
+            return False
+        text = " ".join(str(summary or "").split())
+        if text and len(text) <= 600:
+            state.completion_summary = text
+            state.completion_summary_deadline = None
+            state.completion_due_at = float(now)
+            return True
+        self._clear_completion_summary(state)
+        state.completion_due_at = float(now)
+        return False
+
     def counts(self) -> dict[str, int]:
         """几个在跑 / 几个在等你 / 几个出事。`status` 入口用，永不推送。"""
         result = {"running": 0, "waiting": 0, "error": 0, "idle": 0,
@@ -394,7 +473,10 @@ class ProgressTracker:
                 "ranked": list(ranked),
                 "started_at": state.round_started_at,
                 "ended_at": ended_at,
-                "due_at": state.completion_due_at,
+                "due_at": max(
+                    state.completion_due_at,
+                    state.completion_summary_deadline or 0.0,
+                ),
             })
         return items
 
@@ -465,6 +547,7 @@ class ProgressTracker:
         state.actions = max(state.actions, actions)
         state.last_round = (rounds, actions, tuple(ranked), ended_at)
         state.round_started_at = started_at
+        self._clear_completion_summary(state)
         state.completion_due_at = due_at
         state.light = Light.WAITING
         state.waiting_kind = "input"
@@ -578,6 +661,7 @@ class ProgressTracker:
         state.background_status = status
         state.background_tasks = max(0, int(tasks))
         state.background_crons = max(0, int(crons))
+        state.background_observed_at = at
         if status == BACKGROUND_CLEAR:
             # 不覆盖计划 / 问题 / 审批等待；这些状态本来就禁止完成确认。
             if (state.light in (Light.ERROR, Light.STOPPED)
@@ -600,6 +684,7 @@ class ProgressTracker:
         if state.waiting_kind in {"plan_review", "question", "approval"}:
             return True
         state.completion_due_at = None
+        self._clear_completion_summary(state)
         state.waiting_episode = None
         state.waiting_escalated = False
         state.waiting_action_id = None
@@ -609,6 +694,44 @@ class ProgressTracker:
         else:
             state.light = Light.WAITING
             state.waiting_kind = "background"
+        return True
+
+    def confirm_background_clear(self, agent: str, session: str, at: float,
+                                 silence_seconds: float) -> bool:
+        """用户确认超时后台状态已结束；不终止 Agent，只解除完成闸门。
+
+        只有超过静默上限的 active / scheduled / unknown 才能确认。确认后
+        沿用 Stop clear 的收尾规则；没有完整轮次时不凭空生成完成播报。
+        """
+        state = self._sessions.get((agent, session))
+        if state is None or state.light is Light.STOPPED:
+            return False
+        if state.background_status not in {
+            BACKGROUND_ACTIVE, BACKGROUND_SCHEDULED, BACKGROUND_UNKNOWN,
+        }:
+            return False
+        observed_at = state.background_observed_at
+        timeout = normalize_background_silence(silence_seconds)
+        if (timeout <= 0 or observed_at <= 0 or at < observed_at
+                or at - observed_at < timeout):
+            return False
+        state.background_status = BACKGROUND_CLEAR
+        state.background_tasks = 0
+        state.background_crons = 0
+        state.background_observed_at = at
+        if (state.light in (Light.ERROR, Light.STOPPED)
+                or state.waiting_kind in {
+                    "plan_review", "question", "approval",
+                }):
+            return True
+        state.light = Light.WAITING
+        state.waiting_kind = "input"
+        state.waiting_action_id = None
+        state.waiting_episode = None
+        state.waiting_escalated = False
+        state.completion_due_at = (
+            at + self._config.completion_quiet_seconds
+            if state.last_round is not None else None)
         return True
 
     def stop(self, agent: str, session: str, at: float,
@@ -637,12 +760,14 @@ class ProgressTracker:
         state.reported_incidents.clear()
         state.completion_due_at = None
         state.last_round = None
+        self._clear_completion_summary(state)
         state.waiting_episode = None
         state.waiting_kind = ""
         state.waiting_action_id = None
         state.background_status = BACKGROUND_CLEAR
         state.background_tasks = 0
         state.background_crons = 0
+        state.background_observed_at = at
         return True
 
     def release_gate(self, keys: Container[tuple[str, str]]) -> dict[tuple[str, str], int]:
@@ -782,30 +907,46 @@ class ProgressTracker:
             if state.light is not Light.RUNNING or state.last_activity_at <= 0:
                 return []
             due = state.last_activity_at + self._config.boundary_round_seconds
+        due = max(due, state.completion_summary_deadline or 0.0)
         if now < due:
             return []
 
         started_at = state.round_started_at
         duration = (max(0.0, ended_at - started_at)
                     if started_at is not None else None)
+        summary = state.completion_summary
+        who = self._who(state)
+        subject = who if who == state.agent else f"{who} · {state.agent}"
         state.last_round = None
         state.completion_due_at = None
         state.round_started_at = None
         state.waiting_kind = ""
         state.waiting_action_id = None
         state.light = Light.IDLE
+        self._clear_completion_summary(state)
 
-        detail = f"跑了 {_elapsed(duration)}" if duration is not None else ""
-        who = self._who(state)
-        subject = who if who == state.agent else f"{who} · {state.agent}"
-        notice = self._emit(
-            state, now,
-            role=Role.BOUNDARY, light=Light.IDLE,
-            fingerprint=f"round|{state.agent}|{state.session}|{rounds}",
-            headline=f"{subject} 停下来了，等你继续",
-            detail=detail,
-            spoken=_spoken_line(state.agent),
-        )
+        if summary:
+            notice = self._emit(
+                state, now,
+                role=Role.BOUNDARY, light=Light.IDLE,
+                fingerprint=f"round|{state.agent}|{state.session}|{rounds}",
+                headline=summary,
+                detail="",
+                spoken=summary,
+                kind="completion_summary",
+                voice_allowed=True,
+                log_content=False,
+            )
+        else:
+            detail = f"跑了 {_elapsed(duration)}" if duration is not None else ""
+            notice = self._emit(
+                state, now,
+                role=Role.BOUNDARY, light=Light.IDLE,
+                fingerprint=f"round|{state.agent}|{state.session}|{rounds}",
+                headline=f"{subject} 停下来了，等你继续",
+                detail=detail,
+                spoken=_spoken_line(state.agent),
+            )
         return [notice] if notice is not None else []
 
     def _on_action(self, state: SessionState, signal: Signal) -> list[Notice]:
@@ -834,6 +975,7 @@ class ProgressTracker:
         if state.completion_due_at is not None:
             state.last_round = None
         state.completion_due_at = None
+        self._clear_completion_summary(state)
         if state.light is not Light.ERROR:
             state.light = Light.RUNNING
         # action 默认不播（见 progress.NOTIFY_DEFAULTS）。留这条分支
@@ -864,6 +1006,7 @@ class ProgressTracker:
         if state.completion_due_at is not None:
             state.last_round = None
         state.completion_due_at = None
+        self._clear_completion_summary(state)
 
         ok = bool(signal.ok)
         if ok:
@@ -1011,6 +1154,7 @@ class ProgressTracker:
             BACKGROUND_ACTIVE, BACKGROUND_SCHEDULED, BACKGROUND_UNKNOWN,
         }:
             state.completion_due_at = None
+            self._clear_completion_summary(state)
             state.waiting_action_id = None
             state.waiting_episode = None
             state.waiting_escalated = False
@@ -1048,6 +1192,7 @@ class ProgressTracker:
             # 子代理也写 end_turn，但它不代表父会话在等用户输入。
             state.subagent_seen[signal.subagent_id] = signal.at
             return []
+        self._clear_completion_summary(state)
         # 「间隔不够就不说」那道闸**不在这里**，在 ``_settle_finished_round``
         # （按 ``last_event_at`` 安静多久判）。理由不变：低于
         # ``boundary_round_seconds`` 的"跑完了"是噪音，不是进度。
@@ -1118,6 +1263,7 @@ class ProgressTracker:
         state.waiting_kind = kind
         state.waiting_action_id = signal.waiting_action_id
         state.completion_due_at = None
+        self._clear_completion_summary(state)
         state.light = Light.WAITING
         if kind in CARD_ONLY_WAITING_KINDS:
             return []
@@ -1168,7 +1314,8 @@ class ProgressTracker:
     def _emit(self, state: SessionState, at: float, *, role: Role,
               light: Light, fingerprint: str, headline: str, detail: str,
               kind: str = "", window: float | None = None,
-              spoken: str = "", voice_allowed: bool = True) -> Notice | None:
+              spoken: str = "", voice_allowed: bool = True,
+              log_content: bool = True) -> Notice | None:
         """构造一条通知，过三道闸：默认开关、指纹去重。
 
         返回 None 表示"这条不该开口"。**三道闸任何一道挡住都返回 None**，
@@ -1195,6 +1342,7 @@ class ProgressTracker:
             headline=headline, detail=detail,
             at=at, fingerprint=fingerprint, kind=kind,
             spoken=spoken, voice_allowed=voice_allowed,
+            log_content=log_content,
         )
 
 

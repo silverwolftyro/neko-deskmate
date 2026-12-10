@@ -992,10 +992,13 @@ def test_the_respond_variant_drops_the_command_text():
 
     assert "』" not in model_text, model_text
     assert "系统提示词" not in model_text, model_text
-    # 她那条还认得出来是什么事——不是一句空话
+    # 她那条还认得出来是什么事——不是一句空话；但必须说"检测到命令"，
+    # 不能把工具调用观测说成已经确认删除成功。
+    assert "检测到删除文件命令" in model_text
     assert "删除文件" in model_text
     assert "claude-code" in model_text
-    # 用户那条**照旧带原文**：不因为开了猫娘复述就吞掉最该看的那行
+    # 用户那条**照旧带原文**：不因为开了猫娘复述就吞掉最该看的那一行
+    assert "删除文件：" in user_text
     assert "』" in user_text
     assert injected in user_text
 

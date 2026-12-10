@@ -24,7 +24,10 @@ from plugin.plugins.agent_deskmate.background import (
     BACKGROUND_SCHEDULED,
     BACKGROUND_UNKNOWN,
     BACKGROUND_UNOBSERVED,
+    DEFAULT_BACKGROUND_SILENCE_SECONDS,
+    background_is_stale,
     background_snapshot,
+    normalize_background_silence,
 )
 from plugin.plugins.agent_deskmate.hook_relay import (
     HEALTH_TOKEN_HEADER,
@@ -51,7 +54,9 @@ from plugin.plugins.agent_deskmate.tracker import (
     TrackerConfig,
 )
 from plugin.plugins.agent_deskmate.waiting_view import (
+    HUB_CONFIRM_BACKGROUND_END_ENTRY,
     WaitingState,
+    build_waiting_actions,
     build_waiting_html,
     session_cards,
 )
@@ -335,6 +340,34 @@ class TestTrackerObserveStop:
         assert state.waiting_escalated is False
         assert state.background_status == BACKGROUND_ACTIVE
 
+    def test_confirmation_requires_silence_timeout_and_never_terminates_session(self) -> None:
+        tracker = _tracker()
+        tracker.feed(_action(T0))
+        tracker.feed(_boundary(T0 + 1))
+        tracker.observe_stop("claude-code", "s1", T0 + 2,
+                             BACKGROUND_ACTIVE, tasks=1)
+        state = tracker.state_of("claude-code", "s1")
+        assert state is not None
+        assert state.background_observed_at == T0 + 2
+        assert not tracker.confirm_background_clear(
+            "claude-code", "s1", T0 + 1801, 1800)
+        assert state.background_status == BACKGROUND_ACTIVE
+        assert tracker.confirm_background_clear(
+            "claude-code", "s1", T0 + 1802, 1800)
+        assert state.background_status == BACKGROUND_CLEAR
+        assert state.light is Light.WAITING
+        assert state.waiting_kind == "input"
+        assert state.completion_due_at == T0 + 1802 + 30
+        assert not tracker.confirm_background_clear(
+            "claude-code", "s1", T0 + 3602, 1800)
+
+    def test_zero_silence_timeout_disables_manual_confirmation(self) -> None:
+        tracker = _tracker()
+        tracker.observe_stop("claude-code", "s1", T0,
+                             BACKGROUND_UNKNOWN, tasks=0)
+        assert not tracker.confirm_background_clear(
+            "claude-code", "s1", T0 + 99999, 0)
+
     def test_stop_on_already_stopped_session_returns_false(self) -> None:
         tracker = _tracker()
         tracker.stop("claude-code", "s1", T0)
@@ -528,11 +561,15 @@ class TestHubBackgroundStatus:
 
     def _make_state(self, background_status: str = BACKGROUND_UNOBSERVED,
                     light: str = "running", rounds: int = 1,
-                    waiting_kind: str = "", elapsed: float = 10.0) -> SimpleNamespace:
+                    waiting_kind: str = "", elapsed: float = 10.0,
+                    background_observed_at: float | None = None) -> SimpleNamespace:
         return SimpleNamespace(
             agent="claude-code", session="s1", workspace=WD,
             light=light, last_event_at=T0 + 10 - elapsed,
             background_status=background_status,
+            background_observed_at=(T0 + 10 - elapsed
+                                    if background_observed_at is None
+                                    else background_observed_at),
             open_actions={}, rounds=rounds,
             round_kinds={}, waiting_kind=waiting_kind,
             waiting_action_id=None, close_cause="unknown",
@@ -631,6 +668,66 @@ class TestHubBackgroundStatus:
             approvals=[], sessions=[state], now=T0 + 350,
         )
         assert len(cards) == 1
+
+    @pytest.mark.parametrize("status", [
+        BACKGROUND_ACTIVE, BACKGROUND_SCHEDULED, BACKGROUND_UNKNOWN,
+    ])
+    def test_silent_background_state_is_marked_without_auto_completion(
+        self, status: str,
+    ) -> None:
+        state = self._make_state(
+            background_status=status, light="running",
+            background_observed_at=T0 - 1800)
+        cards = session_cards(
+            approvals=[], sessions=[state], now=T0,
+            background_silence_seconds=1800)
+        assert len(cards) == 1
+        assert cards[0].background_stale is True
+        assert state.background_status == status
+        markup = build_waiting_html(WaitingState(cards=cards, notices=()))
+        assert "后台状态未确认" in markup
+        assert "不会自动判定结束" in markup
+        assert "确认后台已结束" in markup
+        actions = build_waiting_actions(WaitingState(cards=cards, notices=()))
+        assert any(spec["entry"] == HUB_CONFIRM_BACKGROUND_END_ENTRY
+                   for spec in actions.values())
+
+    def test_zero_silence_limit_does_not_mark_stale(self) -> None:
+        state = self._make_state(
+            background_status=BACKGROUND_ACTIVE, light="running",
+            background_observed_at=T0 - 99999)
+        cards = session_cards(
+            approvals=[], sessions=[state], now=T0,
+            background_silence_seconds=0)
+        assert len(cards) == 1
+        assert cards[0].background_stale is False
+        assert "确认后台已结束" not in build_waiting_html(
+            WaitingState(cards=cards, notices=()))
+
+    def test_stale_transition_changes_signature_but_not_close_activity(self) -> None:
+        state = self._make_state(
+            background_status=BACKGROUND_ACTIVE, light="running",
+            background_observed_at=T0 - 1799)
+        before = session_cards(
+            approvals=[], sessions=[state], now=T0,
+            background_silence_seconds=1800)[0]
+        after = session_cards(
+            approvals=[], sessions=[state], now=T0 + 1,
+            background_silence_seconds=1800)[0]
+        assert before.background_stale is False
+        assert after.background_stale is True
+        assert before.signature() != after.signature()
+        assert before.activity_signature() == after.activity_signature()
+
+    def test_background_silence_configuration_is_bounded(self) -> None:
+        assert DEFAULT_BACKGROUND_SILENCE_SECONDS == 1800
+        assert normalize_background_silence(None) == 1800
+        assert normalize_background_silence("bad") == 1800
+        assert normalize_background_silence(-1) == 0
+        assert normalize_background_silence(99999) == 86400
+        assert background_is_stale(BACKGROUND_ACTIVE, 100, 1900, 1800)
+        assert not background_is_stale(BACKGROUND_ACTIVE, 100, 1899, 1800)
+        assert not background_is_stale(BACKGROUND_CLEAR, 100, 9999, 1800)
 
     def test_signature_changes_on_background_status(self) -> None:
         """background_status 变化触发卡片签名变化。"""

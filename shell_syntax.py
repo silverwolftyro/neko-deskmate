@@ -293,8 +293,102 @@ PRINT_ONLY_COMMANDS = frozenset({
 _SEPARATORS = re.compile(r"[\s;|&()<>]+")
 
 
+def _split_case_clauses(text: str) -> str:
+    """Keep ``case`` patterns out of the command body that follows them.
+
+    Hook payloads sometimes flatten a multiline script onto one line.  The
+    generic separator splitter then produces a fragment such as
+    ``case "$ROOT" in /tmp/demo.*) rm -rf "$ROOT/repo"``; the pattern used to
+    become a delete target and could turn a temporary cleanup into critical.
+
+    This is a lexical boundary pass, not a shell interpreter.  It only tracks
+    unquoted ``case`` / ``in`` / ``)`` / ``;;`` / ``esac`` tokens and leaves
+    the existing quote, substitution and heredoc handling in charge.
+    """
+    out: list[str] = []
+    word: list[str] = []
+    quote = ""
+    # header = waiting for `in`; pattern = waiting for `)`; body = commands.
+    cases: list[str] = []
+    command_position = True
+
+    def flush_word() -> None:
+        nonlocal command_position
+        if not word:
+            return
+        raw = "".join(word)
+        norm = raw.lower()
+        if cases:
+            state = cases[-1]
+            if state == "header" and norm == "in":
+                cases[-1] = "pattern"
+            elif state == "body" and command_position and norm == "esac":
+                cases.pop()
+        if command_position and norm == "case":
+            cases.append("header")
+        if norm not in _SHELL_CONTROL_PREFIXES:
+            command_position = False
+        out.append(raw)
+        word.clear()
+
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            word.append(char)
+            if char == "\\" and quote != "'" and index + 1 < len(text):
+                word.append(text[index + 1])
+                index += 2
+                continue
+            if char == quote:
+                quote = ""
+            index += 1
+            continue
+        if char == "\\" and index + 1 < len(text):
+            word.append(char)
+            word.append(text[index + 1])
+            index += 2
+            continue
+        if char in "'\"`":
+            quote = char
+            word.append(char)
+            index += 1
+            continue
+        if char == ";" and index + 1 < len(text) and text[index + 1] == ";":
+            flush_word()
+            out.append(";;")
+            if cases and cases[-1] == "body":
+                cases[-1] = "pattern"
+            command_position = True
+            index += 2
+            continue
+        if char == ")" and cases and cases[-1] == "pattern":
+            flush_word()
+            out.append(")\n")
+            cases[-1] = "body"
+            command_position = True
+            index += 1
+            continue
+        if char in ";|&\n":
+            flush_word()
+            out.append(char)
+            command_position = True
+            index += 1
+            continue
+        if char.isspace():
+            flush_word()
+            out.append(char)
+            index += 1
+            continue
+        word.append(char)
+        index += 1
+    flush_word()
+    return "".join(out)
+
+
 def _split_simple_commands(text: str) -> list[str]:
     """按 shell 分隔符切段，但引号/转义里的分隔符是数据。"""
+    text = _split_case_clauses(text)
     parts: list[str] = []
     current: list[str] = []
     quote = ""

@@ -189,6 +189,7 @@ class _Host:
     _sync_tracker_config = AgentDeskmatePlugin._sync_tracker_config
     _sync_merge_window = AgentDeskmatePlugin._sync_merge_window
     _final_reply_capture_enabled = AgentDeskmatePlugin._final_reply_capture_enabled
+    _final_reply_completion_enabled = AgentDeskmatePlugin._final_reply_completion_enabled
     _feed_tracker = AgentDeskmatePlugin._feed_tracker
     _approval_blocked_sessions = AgentDeskmatePlugin._approval_blocked_sessions
     _released_gate_sessions = AgentDeskmatePlugin._released_gate_sessions
@@ -1506,3 +1507,21 @@ def test_final_reply_capture_requires_mode_key_and_independent_scope(
                  model={"api_key": "k"} if key else None)
     host._approval = _FakeApproval([], scopes)
     assert host._final_reply_capture_enabled(host.config()) is expected
+
+
+def test_turn_end_passes_completion_opt_in_to_final_reply_manager() -> None:
+    at = _now() - 1400
+    host = _Host(
+        [_action_step(at, action_id="tu_1"), _boundary(at + 700)],
+        progress={"final_reply_mode": "info", "final_reply_completion": True},
+        model={"api_key": "k"},
+    )
+    host._approval = _FakeApproval([], ("final_reply_cloud",))
+    calls: list[bool] = []
+
+    def activate(_event_id, _event, _tracker, _quiet, *, completion=False):
+        calls.append(completion)
+
+    host._final_reply_manager.activate = activate
+    host.poll()
+    assert calls == [True]

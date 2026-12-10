@@ -84,11 +84,12 @@ def test_hub_card_settings_action_exists_in_panel() -> None:
     assert "settings_set_hub_cards" in panel
 
 
-def test_hub_card_three_input_fields_exist() -> None:
+def test_hub_card_four_input_fields_exist() -> None:
     panel = (ROOT / "ui/panel.tsx").read_text(encoding="utf-8")
     assert "closedUserExitDraft" in panel
     assert "closedSessionClearDraft" in panel
     assert "closedUnknownDraft" in panel
+    assert "backgroundSilenceDraft" in panel
 
 
 def test_hub_card_i18n_keys_exist_in_both_locales() -> None:
@@ -98,6 +99,8 @@ def test_hub_card_i18n_keys_exist_in_both_locales() -> None:
         "panel.settings.closed_user_exit_seconds",
         "panel.settings.closed_session_clear_seconds",
         "panel.settings.closed_unknown_seconds",
+        "panel.settings.background_silence_seconds",
+        "panel.settings.background_silence_help",
         "panel.settings.hub_cards_invalid",
         "panel.settings.save_hub_cards",
         "entry.settings_set_hub_cards.name",
@@ -255,8 +258,10 @@ def test_settings_set_hub_cards_does_not_rebuild_tracker() -> None:
         closed_user_exit_seconds=30,
         closed_session_clear_seconds=120,
         closed_unknown_seconds=600,
+        background_silence_seconds=900,
     )))
     assert "已保存" in str(result)
+    assert host.config.values["agent_deskmate.progress.background_silence_seconds"] == 900
     assert synced == [], "_sync_tracker_config must NOT be called for hub card settings"
 
 
@@ -265,11 +270,21 @@ def test_final_reply_selector_and_locales() -> None:
     english = (ROOT / "ui/panel.en.tsx").read_text(encoding="utf-8")
     assert "panel.settings.final_reply_mode" in panel
     assert "final_reply_mode: value" in panel
+    assert 'onRequestAuthorization("final_reply_cloud")' in panel
+    assert "watchingFinalReplyAuth" not in panel
+    assert "setTimeout(refresh, 2000)" not in panel
+    switch = panel[panel.index("checked={state.notifications?.final_reply_completion"):]
+    switch = switch[:switch.index("/>")]
+    assert "disabled={!running || savingNotifications}" in switch
+    assert "!state.final_reply?.signed" not in switch
+    assert panel.index("panel.settings.final_reply_authorize") < panel.index(
+        "panel.settings.final_reply_completion\",")
     assert english.endswith(panel)
     for locale in ("zh-CN.json", "en.json"):
         data = json.loads((ROOT / "i18n" / locale).read_text(encoding="utf-8"))
         for suffix in ("", "_help", ".off", ".privacy", ".info"):
             assert data.get("panel.settings.final_reply_mode" + suffix)
+        assert data.get("panel.settings.final_reply_authorize")
 
 
 def test_final_reply_panel_state_exposes_independent_authorization() -> None:

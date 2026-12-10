@@ -55,6 +55,7 @@ from __future__ import annotations
 import hashlib
 import html
 import math
+import time
 from dataclasses import dataclass
 
 from .approval import IRREVERSIBLE_CLASSES, compact_path
@@ -65,6 +66,8 @@ from .background import (
     BACKGROUND_STATUSES,
     BACKGROUND_UNKNOWN,
     BACKGROUND_UNOBSERVED,
+    DEFAULT_BACKGROUND_SILENCE_SECONDS,
+    background_is_stale,
 )
 from .broadcast import SEVERITY_LABEL
 from .commands import COMMAND_DISPLAY_MAX
@@ -90,6 +93,10 @@ HUB_SNOOZE_SECONDS = 15 * 60
 HUB_RESTORE_ACTION = "hub_restore_cards"
 HUB_RESTORE_CARD_ENTRY = "hub_restore_card"
 HUB_DISMISS_ENTRY = "hub_dismiss_card"
+HUB_TOGGLE_ENTRY = "hub_toggle_card"
+HUB_CONFIRM_BACKGROUND_END_ENTRY = "hub_confirm_background_end"
+INPUT_GUARD_DECIDE_ENTRY = "input_guard_decide"
+INPUT_GUARD_REVOKE_ENTRY = "input_guard_revoke"
 
 
 def normalize_stopped_retention(values: object) -> dict[str, float]:
@@ -149,7 +156,9 @@ section { padding: 8px; font-size: 13px; line-height: 1.4; max-width: 100%;
 .session.collapsed .meta { margin: 0; flex: 1 1 120px; min-width: 0;
                            text-align: right; overflow: hidden;
                            text-overflow: ellipsis; white-space: nowrap; }
-.manage-menu > summary { cursor: pointer; list-style: none; }
+.manage-menu > summary { cursor: pointer; list-style: none; position: relative; }
+.capsule-toggle { position: absolute; inset: 0; width: 100%; height: 100%;
+                  padding: 0; border: 0; background: transparent; cursor: pointer; }
 .manage-menu > summary::-webkit-details-marker { display: none; }
 .manage-menu > summary::marker { content: ""; }
 .manage-menu[open] > summary { margin-bottom: 4px; }
@@ -250,6 +259,28 @@ section { padding: 8px; font-size: 13px; line-height: 1.4; max-width: 100%;
 .ignored-item:first-of-type { border-top: 0; }
 .ignored-item .who { font-size: 12px; }
 .ignored-item .meta { margin-bottom: 2px; }
+.input-guard {
+  position: sticky; top: 0; z-index: 20;
+  border: 2px solid var(--neko-popup-error, #dc2626);
+  border-radius: 10px; padding: 9px 10px; margin: 0 0 8px;
+  background: var(--neko-popup-error-bg, #fee2e2);
+  color: var(--neko-popup-error, #991b1b);
+  max-width: 100%; box-sizing: border-box;
+  overflow-wrap: anywhere; word-break: break-word;
+  box-shadow: 0 6px 18px rgba(127,29,29,.18);
+}
+.input-guard .guard-title { font-weight: 800; font-size: 14px; margin: 0 0 4px; }
+.input-guard .guard-meta { font-size: 11px; margin: 0 0 4px; }
+.input-guard .guard-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.input-guard .guard-actions button {
+  font-size: 12px; padding: 4px 10px; cursor: pointer;
+  border-radius: 6px; border: 1px solid currentColor;
+  background: var(--neko-popup-bg, #fff); color: inherit;
+}
+.input-guard .guard-actions button.once {
+  background: var(--neko-popup-error, #dc2626); color: #fff;
+}
+.input-guard.unconfirmed { border-style: dashed; }
 @media (max-width: 420px) {
   section { padding: 6px; }
   .session.collapsed:not(details), .session.collapsed > summary { flex-wrap: wrap; }
@@ -396,6 +427,7 @@ class SessionCard:
     waiting_kind: str = ""
     close_cause: str = "unknown"
     background_status: str = BACKGROUND_UNOBSERVED
+    background_stale: bool = False
 
     @property
     def waiting(self) -> bool:
@@ -416,7 +448,8 @@ class SessionCard:
     def signature(self) -> tuple:
         # 年龄按分钟取整——每秒变的话就是每秒一次投递，而这个面板
         # 挂在审批 tick 上（见 ``_sync_waiting_view``）。
-        return (self.activity_signature(), _age_bucket(self.elapsed),
+        return (self.activity_signature(), self.background_stale,
+                _age_bucket(self.elapsed),
                 tuple(_age_bucket(a.wait_age) for a in self.approvals))
 
     @property
@@ -434,6 +467,32 @@ def _has_high_risk(card: SessionCard) -> bool:
 
 
 @dataclass(frozen=True)
+class InputGuardRow:
+    """One persistent A2619 security banner; never dismissible by Hub actions."""
+
+    incident_id: str
+    agent: str
+    session: str
+    state: str
+    summary: str
+    action: str
+    target: str
+    created_at: float
+    updated_at: float
+    expires_at: float = 0.0
+    input_digest: str = ""
+    cancel_result: str = ""
+
+    def signature(self) -> tuple:
+        return (
+            self.incident_id, self.agent, self.session, self.state,
+            self.summary, self.action, self.target,
+            _age_bucket(self.created_at), _age_bucket(self.updated_at),
+            _age_bucket(self.expires_at), self.input_digest, self.cancel_result,
+        )
+
+
+@dataclass(frozen=True)
 class WaitingState:
     """面板的一次快照。纯数据，便于单测。"""
 
@@ -441,6 +500,9 @@ class WaitingState:
     notices: tuple[str, ...]
     hidden_count: int = 0
     ignored: tuple[IgnoredCard, ...] = ()
+    input_guard: tuple[InputGuardRow, ...] = ()
+    # 用户显式展开 / 收起的卡片；刷新后保留，不重新折回。
+    open_cards: tuple[tuple[str, str, bool], ...] = ()
 
     @property
     def count(self) -> int:
@@ -464,9 +526,12 @@ class WaitingState:
         （加了条流水、徽标换了、分钟数跳了）只 update，不重建——
         每分钟重建一次就是每分钟亮一次圆点。
         """
-        return (self.count, tuple(c.signature() for c in self.cards),
+        return (self.count + len(self.input_guard),
+                tuple(c.signature() for c in self.cards),
                 self.notices, self.hidden_count,
-                tuple(card.signature() for card in self.ignored))
+                tuple(card.signature() for card in self.ignored),
+                tuple(row.signature() for row in self.input_guard),
+                self.open_cards)
 
 
 @dataclass(frozen=True)
@@ -542,6 +607,7 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
                   max_sessions: int | None = MAX_SESSIONS,
                   stopped_retention: dict[str, float] | None = None,
                   dismissals: dict[tuple[str, str], HubDismissal] | None = None,
+                  background_silence_seconds: float = DEFAULT_BACKGROUND_SILENCE_SECONDS,
 ) -> tuple[SessionCard, ...]:
     """审批快照 + tracker 会话状态 → 分组后的面板卡。
 
@@ -600,6 +666,14 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
             getattr(state, "background_status", "") or BACKGROUND_UNOBSERVED)
         if background_status not in BACKGROUND_STATUSES:
             background_status = BACKGROUND_UNKNOWN
+        background_stale = background_is_stale(
+            background_status,
+            float(getattr(state, "background_observed_at", 0) or 0),
+            now, background_silence_seconds)
+        if getattr(state, "waiting_kind", "") in {
+            "plan_review", "question", "approval",
+        }:
+            background_stale = False
         elapsed = max(0.0, now - float(getattr(state, "last_event_at", 0) or 0))
         light = str(getattr(getattr(state, "light", ""), "value",
                             getattr(state, "light", "")) or "idle")
@@ -657,6 +731,7 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
             waiting_kind=str(getattr(state, "waiting_kind", "") or ""),
             close_cause=close_cause,
             background_status=background_status,
+            background_stale=background_stale,
         ))
 
     hidden = 0
@@ -797,32 +872,92 @@ def _elapsed(seconds: float) -> str:
 
 # ── 渲染 ──────────────────────────────────────────────────────────────
 
+def _input_guard_html(row: InputGuardRow, now: float) -> str:
+    labels = {
+        "pending": "等待你当场授权",
+        "active": "正在接管你的键鼠",
+        "revoked": "已收权 · 停止状态未确认",
+        "unconfirmed": "结束状态未确认",
+        "expired": "授权已超时 · 未执行",
+    }
+    title = labels.get(row.state, "键鼠接管防护")
+    if row.state == "revoked" and row.cancel_result == "not_started":
+        title = "已拒绝 · 未执行"
+    remaining = max(0, int(row.expires_at - now)) if row.expires_at else 0
+    meta = [row.agent, row.action]
+    if row.target:
+        meta.append(row.target)
+    if row.state == "pending" and remaining:
+        meta.append(f"{remaining} 秒后拒绝")
+    if row.state in {"revoked", "unconfirmed"}:
+        meta.append("未收到可信停止确认，不会宣称已停止")
+    incident = html.escape(row.incident_id)
+    digest = html.escape(row.input_digest)
+    actions = ""
+    if row.state == "pending":
+        allow_id = f"input_guard_allow_{incident}"
+        deny_id = f"input_guard_deny_{incident}"
+        actions = (
+            '<div class="guard-actions">'
+            f'<button class="once" data-neko-action="{allow_id}">允许这一次</button>'
+            f'<button data-neko-action="{deny_id}">拒绝并停止本轮</button>'
+            '</div>'
+        )
+    elif row.state in {"active", "unconfirmed"}:
+        revoke_id = f"input_guard_revoke_{incident}"
+        actions = (
+            '<div class="guard-actions">'
+            f'<button data-neko-action="{revoke_id}">撤销后续授权</button>'
+            '</div>'
+        )
+    css = "input-guard unconfirmed" if row.state in {"revoked", "unconfirmed"} else "input-guard"
+    return (
+        f'<aside class="{css}" role="alert" data-incident-id="{incident}" '
+        f'data-input-digest="{digest}">'
+        f'<p class="guard-title">{html.escape(title)}</p>'
+        f'<p class="guard-meta">{html.escape(" · ".join(meta))}</p>'
+        f'<p class="guard-meta">{html.escape(row.summary)}</p>'
+        f'{actions}</aside>'
+    )
+
+
 def build_waiting_html(state: WaitingState) -> str:
     """面板正文。**动态内容全部转义**：工具摘要里有命令原文。"""
-    if not state.cards and not state.hidden_count:
+    now = time.time()
+    if not state.cards and not state.hidden_count and not state.input_guard:
         return ("<section><p class=\"meta\">"
                 "现在没有在跑的编码 Agent 会话。</p></section>")
+    guard_html = "".join(_input_guard_html(row, now) for row in state.input_guard)
     head = (f"{state.count} 个审批在等你"
             if state.count else "会话动态" if state.cards else "任务卡")
     if state.count and state.oldest_age:
         head += f" · 最久的已等 {_elapsed(state.oldest_age)}"
-    # 一次只展开第一张待审批卡（风险最高 / 最旧），其余折成一行。
-    # SDK 视图没有 JavaScript 运行时，所以不做"点开"假交互——
-    # 展开哪张由后端按风险与等待时间决定，用户看这一张就够。
-    first = state.cards[0] if state.cards else None
-    expanded = bool(first and (first.waiting or (
-        first.status == "waiting"
-        and first.waiting_kind in {"plan_review", "question"})))
+    open_states = _card_open_states(state)
     body = "".join(
-        _session_html(card, expanded=(expanded and index == 0))
-        for index, card in enumerate(state.cards)
+        _session_html(card, expanded=open_states[(card.agent, card.session)])
+        for card in state.cards
     )
     log = _log_html(state.notices)
     other_hidden = max(0, state.hidden_count - len(state.ignored))
     recovery = _recovery_html(other_hidden) if other_hidden else ""
     ignored = _ignored_html(state.ignored) if state.ignored else ""
     return (f"<section><p class=\"head\">{html.escape(head)}</p>"
-            f"{body}{log}{recovery}{ignored}</section>")
+            f"{guard_html}{body}{log}{recovery}{ignored}</section>")
+
+
+def _card_open_states(state: WaitingState) -> dict[tuple[str, str], bool]:
+    """默认展开第一张待审批卡；用户显式开关优先，并跨刷新保留。"""
+    first = state.cards[0] if state.cards else None
+    default_open = bool(first and (first.waiting or (
+        first.status == "waiting"
+        and first.waiting_kind in {"plan_review", "question"})))
+    overrides = {(agent, session): opened
+                 for agent, session, opened in state.open_cards}
+    return {
+        (card.agent, card.session): overrides.get(
+            (card.agent, card.session), default_open and index == 0)
+        for index, card in enumerate(state.cards)
+    }
 
 
 def _cwd_html(path: str) -> str:
@@ -853,7 +988,9 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
                  "question": "等你回答"}.get(card.waiting_kind, label)
     if (not card.approvals and card.status not in {"error", "stopped"}
             and card.waiting_kind not in {"plan_review", "question", "approval"}):
-        if card.background_status == BACKGROUND_ACTIVE:
+        if card.background_stale:
+            label, css = "后台状态未确认", "wait"
+        elif card.background_status == BACKGROUND_ACTIVE:
             label, css = "运行中", "run"
         elif card.background_status == BACKGROUND_SCHEDULED:
             label, css = "定时唤醒中", "wait"
@@ -868,7 +1005,7 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
         # 折叠行：会话 + 状态 + 待审批数 + 一句概括。没有假“点开”按钮——
         # SDK 视图没有 JS 运行时，展开哪张由后端按风险决定。
         pending = f" · {len(card.approvals)} 个待审批" if card.approvals else ""
-        real_high_risk = _has_irreversible(card)
+        real_high_risk = _has_high_risk(card)
         all_dry = bool(card.approvals) and all(row.dry_run for row in card.approvals)
         all_missing = bool(card.approvals) and all(row.target_missing for row in card.approvals)
         if real_high_risk:
@@ -884,7 +1021,12 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
         else:
             risk_badge = ""
         detail = card.doing or card.summary
-        if (not card.approvals and card.background_status == BACKGROUND_ACTIVE
+        if (not card.approvals and card.background_stale
+                and card.waiting_kind not in {
+                    "plan_review", "question", "approval",
+                }):
+            detail = "超过静默时限，后台状态未确认；不会自动判定结束"
+        elif (not card.approvals and card.background_status == BACKGROUND_ACTIVE
                 and card.waiting_kind not in {
                     "plan_review", "question", "approval",
                 }):
@@ -913,7 +1055,7 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
         )
         if card.manageable:
             return (f'<details class="session collapsed manage-menu {css}">'
-                    f'<summary>{content}</summary>{_manage_html(card)}</details>')
+                    f'{_card_summary(card, content)}{_manage_html(card)}</details>')
         return f'<div class="session collapsed {css}">{content}</div>'
 
     meta = []
@@ -923,7 +1065,9 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
         meta.append(card.summary)
     if (not card.approvals
             and card.waiting_kind not in {"plan_review", "question", "approval"}):
-        if card.background_status == BACKGROUND_ACTIVE:
+        if card.background_stale:
+            meta.append("超过静默时限，后台状态未确认；不会自动判定结束")
+        elif card.background_status == BACKGROUND_ACTIVE:
             meta.append("后台任务仍在运行")
         elif card.background_status == BACKGROUND_SCHEDULED:
             meta.append("会话正在等待定时唤醒")
@@ -976,9 +1120,20 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
     content = (f"{risk_html}{doing_html}{guidance_html}{meta_html}{where_html}"
                f"{diagnostics_html}{asks}")
     if card.manageable:
-        return (f'<details class="session expanded manage-menu {css}">'
-                f'<summary>{header}</summary>{content}{_manage_html(card)}</details>')
+        return (f'<details class="session expanded manage-menu {css}" open>'
+                f'{_card_summary(card, header)}{content}{_manage_html(card)}</details>')
     return f'<div class="session expanded {css}">{header}{content}</div>'
+
+
+def _card_summary(card: SessionCard, content: str) -> str:
+    if not card.manageable:
+        return f"<summary>{content}</summary>"
+    toggle_id = _card_action_id(card, "toggle")
+    return (
+        f'<summary>{content}<button type="button" class="capsule-toggle" '
+        f'data-neko-action="{toggle_id}" aria-label="展开或收起任务卡"></button>'
+        '</summary>'
+    )
 
 
 def _manage_html(card: SessionCard) -> str:
@@ -986,11 +1141,18 @@ def _manage_html(card: SessionCard) -> str:
         return ""
     close_id = _card_action_id(card, "close")
     snooze_id = _card_action_id(card, "snooze")
+    confirm_html = (
+        f'<button data-neko-action="{_card_action_id(card, "confirm_background_end")}">'
+        '确认后台已结束</button>'
+    ) if card.background_stale else ""
+    note = ("确认只解除完成闸门；关闭 / 忽视只隐藏显示"
+            if card.background_stale else "仅隐藏显示，不终止会话或抑制通知")
     return (
         '<div class="row manage">'
+        f'{confirm_html}'
         f'<button data-neko-action="{close_id}">关闭卡片</button>'
         f'<button data-neko-action="{snooze_id}">忽视 {HUB_SNOOZE_SECONDS // 60} 分钟</button>'
-        '<span class="pending">仅隐藏显示，不终止会话或抑制通知</span></div>'
+        f'<span class="pending">{note}</span></div>'
     )
 
 
@@ -1063,6 +1225,27 @@ def _log_html(notices: tuple[str, ...]) -> str:
 def build_waiting_actions(state: WaitingState) -> dict[str, dict[str, object]]:
     """整个面板的按钮映射。**每个按钮带各自那条的 request_id。**"""
     out: dict[str, dict[str, object]] = {}
+    for row in state.input_guard:
+        incident = row.incident_id
+        if row.state == "pending":
+            out[f"input_guard_allow_{incident}"] = {
+                "entry": INPUT_GUARD_DECIDE_ENTRY,
+                "args": {"incident_id": incident, "decision": "allow",
+                         "input_digest": row.input_digest},
+                "label": "允许这一次",
+            }
+            out[f"input_guard_deny_{incident}"] = {
+                "entry": INPUT_GUARD_DECIDE_ENTRY,
+                "args": {"incident_id": incident, "decision": "deny",
+                         "input_digest": row.input_digest},
+                "label": "拒绝并停止本轮",
+            }
+        elif row.state in {"active", "unconfirmed"}:
+            out[f"input_guard_revoke_{incident}"] = {
+                "entry": INPUT_GUARD_REVOKE_ENTRY,
+                "args": {"incident_id": incident},
+                "label": "撤销后续授权",
+            }
     if state.hidden_count:
         out[HUB_RESTORE_ACTION] = {
             "entry": HUB_RESTORE_ACTION, "args": {}, "label": "撤销并恢复",
@@ -1073,9 +1256,23 @@ def build_waiting_actions(state: WaitingState) -> dict[str, dict[str, object]]:
             "args": {"agent": card.agent, "session": card.session},
             "label": "恢复这张",
         }
+    open_states = _card_open_states(state)
     for card in state.cards:
         if not card.manageable:
             continue
+        toggle_id = _card_action_id(card, "toggle")
+        out[toggle_id] = {
+            "entry": HUB_TOGGLE_ENTRY,
+            "args": {"agent": card.agent, "session": card.session,
+                     "expanded": open_states[(card.agent, card.session)]},
+            "label": "展开或收起任务卡",
+        }
+        if card.background_stale:
+            out[_card_action_id(card, "confirm_background_end")] = {
+                "entry": HUB_CONFIRM_BACKGROUND_END_ENTRY,
+                "args": {"agent": card.agent, "session": card.session},
+                "label": "确认后台已结束",
+            }
         for mode in ("close", "snooze"):
             out[_card_action_id(card, mode)] = {
                 "entry": HUB_DISMISS_ENTRY,
@@ -1090,6 +1287,8 @@ def build_waiting_actions(state: WaitingState) -> dict[str, dict[str, object]]:
 
 def build_waiting_summary(state: WaitingState) -> str:
     """复制/导出用的那一行。"""
+    if state.input_guard:
+        return f"键鼠接管防护：{len(state.input_guard)} 条未结束警示"
     if state.count:
         return (f"{state.count} 个审批在等你 · 最久的已等 "
                 f"{_elapsed(state.oldest_age)}")

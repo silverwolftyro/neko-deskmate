@@ -271,7 +271,7 @@ def test_plan_waiting_card_renders_resume_without_approval_buttons() -> None:
     assert "计划待审阅" in html
     assert "claude --resume s1" in html
     actions = build_waiting_actions(WaitingState(cards=cards, notices=()))
-    assert actions and all(spec["entry"] == "hub_dismiss_card"
+    assert actions and all(spec["entry"] in {"hub_toggle_card", "hub_dismiss_card"}
                            for spec in actions.values())
 
 
@@ -289,7 +289,7 @@ def test_session_end_hook_install_and_uninstall_are_paired(tmp_path: Path) -> No
     assert STOP_MARKER in data["hooks"][STOP_EVENT_NAME][0]["hooks"][0]["command"]
     removed = uninstall_hook(settings=settings, backup_dir=tmp_path / "backups")
     assert removed["ok"] is True
-    assert removed["removed"] == 3
+    assert removed["removed"] == 8
     data, error = read_settings(settings)
     assert error == ""
     assert "hooks" not in data
