@@ -19,6 +19,7 @@ NOTE: _emit 用 os.write(1, ...) 绕过 Python stdout，测试通过 mock os.wri
 
 from __future__ import annotations
 
+import importlib
 import json
 import sys
 import threading
@@ -36,31 +37,26 @@ _PLUGIN_ROOT = str(
 if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
 
-# input guard gateway constants - E402 intentional: sys.path must be set first
-from plugin.plugins.agent_deskmate.approval import (  # noqa: E402
-    INPUT_MAX_BODY_BYTES,
-)
-from plugin.plugins.agent_deskmate.approval import (  # noqa: E402
-    INPUT_PRE_PATH as GW_INPUT_PRE_PATH,
-)
-from plugin.plugins.agent_deskmate.approval import (  # noqa: E402
-    INPUT_SKILL_PATH as GW_INPUT_SKILL_PATH,
-)
+# CI runs Ruff with --ignore-noqa, so load path-dependent modules explicitly
+# instead of placing from-imports after the sys.path mutation.
+_approval = importlib.import_module("plugin.plugins.agent_deskmate.approval")
+INPUT_MAX_BODY_BYTES = _approval.INPUT_MAX_BODY_BYTES
+GW_INPUT_PRE_PATH = _approval.INPUT_PRE_PATH
+GW_INPUT_SKILL_PATH = _approval.INPUT_SKILL_PATH
 
-from input_guard_relay import (  # noqa: E402
-    HEALTH_PATH,
-    HEALTH_SERVICE,
-    INPUT_PRE_PATH,
-    INPUT_SKILL_PATH,
-    MAX_BODY_BYTES,
-    _alive,
-    _fallback_deny,
-    _post,
-    _read_stdin,
-    _route,
-    _valid_pre_response,
-    main,
-)
+_relay = importlib.import_module("input_guard_relay")
+HEALTH_PATH = _relay.HEALTH_PATH
+HEALTH_SERVICE = _relay.HEALTH_SERVICE
+INPUT_PRE_PATH = _relay.INPUT_PRE_PATH
+INPUT_SKILL_PATH = _relay.INPUT_SKILL_PATH
+MAX_BODY_BYTES = _relay.MAX_BODY_BYTES
+_alive = _relay._alive
+_fallback_deny = _relay._fallback_deny
+_post = _relay._post
+_read_stdin = _relay._read_stdin
+_route = _relay._route
+_valid_pre_response = _relay._valid_pre_response
+main = _relay.main
 
 BASE_PAYLOAD = {
     "hook_event_name": "PreToolUse",
