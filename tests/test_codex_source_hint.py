@@ -198,6 +198,7 @@ class _RelayHost(_Host):
     # 自动发现那条要真走一遍装配，所以把 _ensure_watchers 也借过来
     # （本项目的老规矩：插件加方法，测试桩要跟着加）。
     _ensure_watchers = AgentDeskmatePlugin._ensure_watchers
+    _detail_card_for_hit = AgentDeskmatePlugin._detail_card_for_hit
 
     def __init__(self, plugin_dir: Path | None = None) -> None:
         super().__init__(plugin_dir)

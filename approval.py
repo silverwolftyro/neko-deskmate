@@ -1766,6 +1766,31 @@ class ApprovalGateway:
                     record.card_id = card_id
                     return
 
+    def pending_card_for(self, *, agent: str, session: str,
+                         tool_use_id: str, command: str) -> str | None:
+        """Return the sole matching live approval card, never a guess.
+
+        The caller uses this only to decide whether exact details already have
+        a card carrier. Missing/ambiguous/expired/settled/auto records all
+        return None so the broadcaster can keep the full blind text.
+        """
+        if not (agent and session and tool_use_id and command):
+            return None
+        with self._lock:
+            self._prune_locked()
+            now = time.time()
+            matches: list[str] = []
+            for record in self._records.values():
+                request = record.request
+                if (not record.card_id or not record.is_pending() or record.auto
+                        or now - request.received_at >= self._timeout_seconds):
+                    continue
+                if (request.agent == agent and request.session_id == session
+                        and request.tool_use_id == tool_use_id
+                        and request.full_command == command):
+                    matches.append(record.card_id)
+            return matches[0] if len(matches) == 1 else None
+
     def settle_pending_cards(self) -> list[PendingApproval]:
         """已建卡且已了结、但还没在卡片上显示的记录。"""
         with self._lock:

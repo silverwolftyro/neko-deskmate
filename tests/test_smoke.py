@@ -132,6 +132,24 @@ def test_events_registered() -> None:
     assert registered["approval"].event_type == "timer"
 
 
+
+def test_manifest_declares_all_plugin_entries_for_host_fallback() -> None:
+    """运行时 profiles 改变源码指纹后，宿主回退到 manifest 也必须保留全部入口。"""
+    module = __import__("plugin.plugins.agent_deskmate", fromlist=["*"])
+    cls = module.AgentDeskmatePlugin
+    runtime = {
+        meta.id
+        for name in dir(cls)
+        if (meta := getattr(getattr(cls, name, None), "__neko_event_meta__", None))
+        and meta.event_type == "plugin_entry"
+    }
+    declared = {entry["id"] for entry in _manifest().get("entries", [])}
+    assert runtime <= declared, sorted(runtime - declared)
+    assert {
+        "hub_toggle_card", "hub_dismiss_card", "hub_restore_card",
+        "hub_restore_cards", "hub_confirm_background_end",
+    } <= declared
+
 def test_settings_actions_are_exposed_to_hosted_ui() -> None:
     """设置页按钮必须同时是 UI action；只有 plugin_entry 会变成「点了没反应」。"""
     module = __import__("plugin.plugins.agent_deskmate", fromlist=["*"])

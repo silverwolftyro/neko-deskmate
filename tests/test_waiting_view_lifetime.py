@@ -211,17 +211,17 @@ def test_a_pending_approval_still_keeps_the_view_open() -> None:
     assert host.ctx.views[0].closed is False
 
 
-def test_a_done_session_inside_the_grace_window_keeps_the_view_open() -> None:
-    """刚跑完（grace 期内）也要留着——那 300 秒就是"完成后还看得见一会儿"。"""
+def test_a_done_session_past_the_grace_window_keeps_the_view_open() -> None:
+    """已停下来卡保留到用户手动关闭，避免宿主留下不可操作旧视图。"""
     host = _host(sessions=[_session(light="idle", rounds=2,
-                                    age=IDLE_AFTER_SECONDS - 30)])
+                                    age=IDLE_AFTER_SECONDS + 30)])
     asyncio.run(host._sync_waiting_view(NOW))  # noqa: SLF001
     assert host.ctx.views[0].closed is False
 
 
-def test_a_session_stale_past_the_grace_window_lets_the_view_close() -> None:
-    """grace 过了就收——保活靠的是"真活着"，不是"水住不关"。"""
-    host = _host(sessions=[_session(light="idle", rounds=2,
+def test_an_idle_session_stale_past_the_grace_window_lets_the_view_close() -> None:
+    """从没跑过的空闲会话仍在 grace 期后收起。"""
+    host = _host(sessions=[_session(light="idle", rounds=0,
                                     age=IDLE_AFTER_SECONDS + 30)])
     asyncio.run(host._sync_waiting_view(NOW))  # noqa: SLF001
     assert host.ctx.views[0].closed is True

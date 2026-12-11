@@ -180,6 +180,7 @@ class _CompletionRetry:
     event: Any
     retry_at: float
     quiet_seconds: float
+    deadline: float
 
 
 class FinalReplyManager:
@@ -248,16 +249,22 @@ class FinalReplyManager:
     def activate(self, event_id: str, event: Any, tracker: ProgressTracker,
                  quiet_seconds: float, *, completion: bool = False,
                  _retry: bool = True) -> None:
+        if completion and (getattr(event, "sidechain", False)
+                           or getattr(event, "subagent_id", "")):
+            return
         staged = self._staged.pop(event_id, None)
         if staged is None or event.event != EVENT_TURN_END:
             if completion and event.event == EVENT_TURN_END:
                 key = (str(event.agent), str(event.session))
                 if _retry and str(event_id).startswith("claude-code:"):
+                    at = float(event_timestamp(event) or time.time())
+                    state = tracker.state_of(*key)
+                    due = float(getattr(state, "completion_due_at", 0) or 0)
                     self._completion_retries[key] = _CompletionRetry(
                         event_id=event_id, event=event,
-                        retry_at=(float(event_timestamp(event) or time.time())
-                                  + FINAL_REPLY_RETRY_SECONDS),
+                        retry_at=at + FINAL_REPLY_RETRY_SECONDS,
                         quiet_seconds=float(quiet_seconds),
+                        deadline=max(at + max(0.0, float(quiet_seconds)), due),
                     )
                     while len(self._completion_retries) > MAX_COMPLETION_RETRIES:
                         old_key = next(iter(self._completion_retries))
@@ -354,16 +361,20 @@ class FinalReplyManager:
         for key, retry in list(self._completion_retries.items()):
             if now < retry.retry_at:
                 continue
-            self._completion_retries.pop(key, None)
             if retry.event_id in self._staged:
+                self._completion_retries.pop(key, None)
                 self.activate(
                     retry.event_id, retry.event, tracker, retry.quiet_seconds,
                     completion=True, _retry=False)
+            elif now < retry.deadline:
+                # 最终回复 sidecar 可能晚于 turn_end 落盘。整个完成静默窗
+                # 都是恢复窗口，不再在第一次 3 秒重试后提前放弃。
+                retry.retry_at = now + FINAL_REPLY_RETRY_SECONDS
             else:
+                self._completion_retries.pop(key, None)
                 tracker.mark_completion_summary_missed(
                     key[0], key[1], retry.event_id)
-                self._log("完成摘要最终回复重试仍未识别 event_id={}",
-                          retry.event_id)
+                self._log("完成摘要最终回复重试仍未识别 event_id={}", retry.event_id)
         for event_id, (_text, staged_at) in list(self._staged.items()):
             if now - staged_at > SIDECAR_TTL_SECONDS:
                 self._staged.pop(event_id, None)

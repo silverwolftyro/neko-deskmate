@@ -630,6 +630,10 @@ class ProgressTracker:
 
         if state.light is Light.STOPPED:
             return []
+        if signal.role in (Role.BOUNDARY, Role.WAITING) and signal.subagent_id:
+            # 子代理交接只记可观测事实，不能推进父会话完成判定所用的时钟。
+            state.subagent_seen[signal.subagent_id] = signal.at
+            return []
         if signal.workspace and not state.workspace:
             state.workspace = signal.workspace
         state.last_event_at = max(state.last_event_at, signal.at)
@@ -958,8 +962,8 @@ class ProgressTracker:
             BACKGROUND_ACTIVE, BACKGROUND_SCHEDULED, BACKGROUND_UNKNOWN,
         }:
             return []
-        # The final-reply manager gets its one retry later in the same poll.
-        # Never let tracker.tick emit the generic template before that retry.
+        # The final-reply manager keeps retrying through the quiet window.
+        # Never emit a fallback before that recovery window has expired.
         if state.completion_summary_status == "retrying":
             return []
         if state.light in (Light.IDLE, Light.ERROR, Light.STOPPED):
@@ -1009,14 +1013,23 @@ class ProgressTracker:
                 voice_allowed=True,
                 log_content=False,
             )
-        elif summary_status == "failed" or summary_expected:
+        elif summary_status in {"failed", "missed"} or summary_expected:
+            if summary_status == "missed":
+                headline = f"{subject} 本轮结束，但最终回复未捕获"
+                detail = "完成静默窗口内未读到最终回复；请查看 Agent 原始回复"
+                spoken = (f"{state.agent} 这轮结束了，但最终回复没读到，"
+                          "你看一下原始回复。")
+            else:
+                headline = f"{subject} 本轮结束，但摘要生成失败"
+                detail = "未能生成完成摘要；请查看 Agent 原始回复"
+                spoken = f"{state.agent} 这轮结束了，但摘要没生成出来，你看一下原始回复。"
             notice = self._emit(
                 state, now,
                 role=Role.BOUNDARY, light=Light.IDLE,
                 fingerprint=f"round|{state.agent}|{state.session}|{rounds}",
-                headline=f"{subject} 本轮结束，但摘要生成失败",
-                detail="未能生成完成摘要；请查看 Agent 原始回复",
-                spoken=f"{state.agent} 这轮结束了，但摘要没生成出来，你看一下原始回复。",
+                headline=headline,
+                detail=detail,
+                spoken=spoken,
             )
         else:
             detail = f"跑了 {_elapsed(duration)}" if duration is not None else ""

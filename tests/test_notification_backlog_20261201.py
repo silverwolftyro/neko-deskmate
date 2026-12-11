@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import plugin.plugins.agent_deskmate as module
 import pytest
-from plugin.plugins.agent_deskmate import AgentDeskmatePlugin, _NoticeJob, _PushJob
+from plugin.plugins.agent_deskmate import AgentDeskmatePlugin, _NoticeJob, _PushJob, delivery
 
 
 class _Logger:
@@ -45,8 +45,8 @@ def test_event_jobs_do_not_expire_before_delivery() -> None:
 
 
 def test_notice_is_recorded_in_hub_only_after_success(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(module, "_should_speak", lambda _notice: False)
-    monkeypatch.setattr(module, "broadcast_notice", lambda *_a, **_k: "sent")
+    monkeypatch.setattr(delivery, "_should_speak", lambda _notice: False)
+    monkeypatch.setattr(delivery, "broadcast_notice", lambda *_a, **_k: "sent")
     broadcaster = SimpleNamespace(speak=False, resolve_ai_behavior=lambda **_k: "blind", mark_respond_sent=lambda: None)
     plugin = SimpleNamespace(_broadcaster=broadcaster, push_message=lambda **_k: None,
                              logger=_Logger(), _recent_notices=deque(maxlen=5))
@@ -55,15 +55,15 @@ def test_notice_is_recorded_in_hub_only_after_success(monkeypatch: pytest.Monkey
                       voice_on=False, has_key=False)() == "sent"
     assert list(plugin._recent_notices) == ["跑完了"]
 
-    monkeypatch.setattr(module, "broadcast_notice", lambda *_a, **_k: "dropped")
+    monkeypatch.setattr(delivery, "broadcast_notice", lambda *_a, **_k: "dropped")
     assert _NoticeJob(plugin, notice, created_at=time.time(),
                       voice_on=False, has_key=False)() == "dropped"
     assert list(plugin._recent_notices) == ["跑完了"]
 
 
 def test_notice_audio_sent_marks_cooldown_even_if_text_failed(monkeypatch) -> None:
-    monkeypatch.setattr(module, "_should_speak", lambda _notice: True)
-    monkeypatch.setattr(module, "_speak_notice", lambda *_a, **_k: ("sent", "dropped"))
+    monkeypatch.setattr(delivery, "_should_speak", lambda _notice: True)
+    monkeypatch.setattr(delivery, "_speak_notice", lambda *_a, **_k: ("sent", "dropped"))
     marked: list[int] = []
     broadcaster = SimpleNamespace(
         speak=True, resolve_ai_behavior=lambda **_k: "respond",
@@ -94,7 +94,7 @@ def test_recent_notice_lines_keep_only_latest_per_session() -> None:
 
 
 def test_voice_decision_is_made_at_execution_time(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(module, "_should_speak", lambda _notice: True)
+    monkeypatch.setattr(delivery, "_should_speak", lambda _notice: True)
     spoken: list[str] = []
     blind: list[str] = []
 
@@ -106,8 +106,8 @@ def test_voice_decision_is_made_at_execution_time(monkeypatch: pytest.MonkeyPatc
         blind.append("blind")
         return "sent"
 
-    monkeypatch.setattr(module, "_speak_notice", speak)
-    monkeypatch.setattr(module, "broadcast_notice", blind_notice)
+    monkeypatch.setattr(delivery, "_speak_notice", speak)
+    monkeypatch.setattr(delivery, "broadcast_notice", blind_notice)
     behaviors = iter(["respond", "blind"])
     marked: list[int] = []
     broadcaster = SimpleNamespace(

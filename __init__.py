@@ -30,7 +30,6 @@ import subprocess
 import time
 from collections import OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -121,11 +120,8 @@ from .auto_review import REVIEW_BATCH_MAX, REVIEW_MAX_COMMAND_CHARS, AutoReviewe
 from .background import normalize_background_silence
 from .broadcast import (
     NOTICE_MERGE_SECONDS,
-    NOTICE_PRIORITY,
     Broadcaster,
     NoticeMerger,
-    _light_key,
-    broadcast_notice,
     describe_actor,
     push_text,
     render_text,
@@ -156,17 +152,43 @@ from .commands import (
     opacity_is_the_only_reason,
     parse_uncertainty,
 )
+from .delivery import (
+    MAX_PENDING_PUSHES,
+    _NoticeJob,
+    _prune_pending_jobs,
+    _PushJob,
+    job_sort_key,
+    trim_pending_overflow,
+)
+from .delivery import (
+    PUSH_JOB_TTL_SECONDS as PUSH_JOB_TTL_SECONDS,
+)
+from .delivery import (
+    SOURCE as SOURCE,
+)
+from .delivery import (
+    SPOKEN_ROLES as SPOKEN_ROLES,
+)
+from .delivery import (
+    _deliver_notice as _deliver_notice,
+)
+from .delivery import (
+    _should_speak as _should_speak,
+)
+from .delivery import (
+    _speak_notice as _speak_notice,
+)
 from .event_order import EventOrderBuffer
 from .events import (
     AGENT_CLAUDE_CODE,
     EVENT_TOOL_RESULT,
-    EVENT_TURN_END,
     UnifiedEvent,
     attribute,
     delegated_server,
 )
+from .events import EVENT_TURN_END as EVENT_TURN_END
+from .final_reply import FINAL_REPLY_RETRY_SECONDS as FINAL_REPLY_RETRY_SECONDS
 from .final_reply import (
-    FINAL_REPLY_RETRY_SECONDS,
     MODE_INFO,
     FinalReplyManager,
     final_reply_mode,
@@ -228,9 +250,11 @@ from .model_advice import (
     STATE_UNAUTHORIZED,
     ModelAdvisor,
 )
+from .observation_pipeline import ObservationDeps, run_observation_pipeline
 from .panel_state import build_panel_state
-from .progress import ROLE_BOUNDARY, ROLE_OUTCOME, ROLE_WAITING, Light, signal_from_event
+from .progress import ROLE_BOUNDARY, ROLE_WAITING, signal_from_event
 from .rules import (
+    RULE_DELETE,
     Coalescer,
     RuleHit,
     evaluate_delegation,
@@ -244,8 +268,8 @@ from .security_alert import (
     SecurityAlertManager,
     SecurityAlertStore,
 )
+from .tracker import BACKGROUND_CLEAR as BACKGROUND_CLEAR
 from .tracker import (
-    BACKGROUND_CLEAR,
     DEFAULT_CONFIG,
     Notice,
     ProgressTracker,
@@ -291,40 +315,6 @@ from .waiting_view import (
 )
 from .warncount import COUNTS_FILENAME
 
-
-def _speak_notice(push, notice, *, source: str, logger) -> tuple[str, str]:
-    """把一条通知**让她念出来**（0.6.14 起：口播与聊天留底分离）。
-
-    为什么不能给 ``broadcast_notice`` 传 ``ai_behavior="respond"`` 了事：
-    那个函数把原文推上 chat（``visibility=["chat"]``）**同时**打 respond，
-    形状是"让她评论一段已经显示出来的文字"——原文和她的回复各出现一次。
-    ``speak()`` 才是"让她把这段念出来"：respond 指示配 ``visibility=[]``
-    （指令不上屏），另发一条 blind 留底把精确文字留下。
-
-    返回 ``sent`` / 留底那条的结果，**永不抛异常**（``speak`` 自己兜住）。
-
-    **念的与留底的是两句不同的话**（2026-11-26 真机逼出来的）：
-
-    - 念的用 ``notice.spoken``——短、能念、**没有路径没有 UUID**。
-      她把整条原文念出来的那次，用户原话是「他把这句话读出来了，
-      他真就读出来了」「特别是直接读路径，那个更不应该」。
-    - 留底的用 ``notice.lines()``——完整精确记录，给人复制粘贴查的。
-      语音只能算附赠，精确文字永远靠这条。
-    """
-    spoken = notice.spoken or notice.headline
-    said, kept = speak(
-        push, spoken,
-        source=source, logger=logger,
-        priority=NOTICE_PRIORITY.get(_light_key(notice.light), 5),
-        tag=_light_key(notice.light),
-        keep="\n".join(notice.lines()),
-        log_content=getattr(notice, "log_content", True),
-    )
-    return said, kept
-
-
-# 聊天里显示的来源标签。红线 1：source 必须显式传，不能用默认空串。
-SOURCE = "agent_deskmate"
 PENDING_COMPLETIONS_FILENAME = "pending-completions.json"
 
 # 当前阶段标记，原样出现在 status 入口的 ``stage`` 字段里。
@@ -366,111 +356,10 @@ MAX_CARD_TASKS_PER_TICK = 8
 # 这个入口是调试用的，不是让她念课文。
 SPEAK_TEST_MAX = 80
 
-# 积压队列的硬顶。第一道防线是 Coalescer（把 100 条相似删除合成一两条），
-# 这个队列只是兜持续洪水的。超顶时丢**最旧**的——正在发生的动作比
-# 30 秒前发生过的更值得被看见，而两边都还在审计里可查。
-MAX_PENDING_PUSHES = 50
-
-# 积压任务超过这个年龄直接丢弃：恢复/重载时不应该把几分钟前的旧播报
-# 一次性倒出来。审计仍保留事实，Hub 只显示真正发成功的通知。
-PUSH_JOB_TTL_SECONDS = 15.0
 # 自动放行通知的最低间隔；同一批只播一条，其余去审计看。
 AUTO_ALLOW_NOTICE_INTERVAL = 5.0
 
 
-def _prune_pending_jobs(jobs: list[Callable[[], str]], now: float) -> list[Callable[[], str]]:
-    """丢掉超过 TTL 的旧任务，避免恢复时集中释放。"""
-    return [
-        job for job in jobs
-        if getattr(job, "persistent", False)
-        or getattr(job, "event_id", "")
-        or now - float(getattr(job, "created_at", now)) <= PUSH_JOB_TTL_SECONDS
-    ]
-
-
-@dataclass
-class _PushJob:
-    """带创建时间的推送任务；旧任务在恢复时直接过期。"""
-
-    fn: Callable[[], str]
-    created_at: float
-    event_id: str = ""
-
-    def __call__(self) -> str:
-        return self.fn()
-
-
-def _deliver_notice(plugin: Any, notice: Notice, *, voice_on: bool,
-                    has_key: bool) -> str:
-    """执行时才决定是否语音，并在真正发送成功后记入 Hub。"""
-    broadcaster = plugin._broadcaster
-    if broadcaster is None:
-        return "dropped"
-    speakable = (_should_speak(notice) and getattr(notice, "voice_allowed", True)
-                 and has_key and voice_on and broadcaster.speak)
-    reservation = previous = 0.0
-    if speakable:
-        reserve = getattr(broadcaster, "reserve_ai_behavior", None)
-        if reserve is not None:
-            behavior, reservation, previous = reserve()
-        else:
-            behavior = broadcaster.resolve_ai_behavior()
-    else:
-        behavior = "blind"
-    if speakable and behavior == "respond":
-        result = _speak_notice(
-            plugin.push_message, notice,
-            source=SOURCE, logger=plugin.logger)
-        sent = (isinstance(result, tuple) and len(result) == 2
-                and result[1] == "sent")
-    else:
-        result = broadcast_notice(
-            plugin.push_message, notice,
-            source=SOURCE, logger=plugin.logger,
-            ai_behavior=behavior,
-            log_content=getattr(notice, "log_content", True))
-        sent = result == "sent"
-    if behavior == "respond":
-        audio_sent = (isinstance(result, tuple) and len(result) == 2
-                      and result[0] == "sent")
-        if audio_sent:
-            broadcaster.mark_respond_sent()
-        else:
-            refund = getattr(broadcaster, "refund_respond_reservation", None)
-            if refund is not None:
-                refund(reservation, previous)
-    if sent:
-        # 完成摘要正文只留在 tracker 与本次投递链路，不进入 Hub 的最近
-        # 播报记忆；附加解读的 headline 是固定标题，仍按原逻辑保留。
-        if getattr(notice, "kind", "") != "completion_summary":
-            plugin._recent_notices.append(notice.headline)
-            records = getattr(plugin, "_recent_notice_records", None)
-            if records is not None:
-                key = (str(getattr(notice, "agent", "") or ""),
-                       str(getattr(notice, "session", "") or ""))
-                records.append((key, notice.headline))
-        return "sent"
-    return "dropped"
-
-
-class _NoticeJob:
-    """执行时才决定是否语音；摘要正文只在本次投递链路短暂存在。"""
-
-    def __init__(self, plugin: "AgentDeskmatePlugin", notice: Notice, *,
-                 created_at: float, voice_on: bool, has_key: bool,
-                 event_id: str = "") -> None:
-        self.plugin = plugin
-        self.notice = notice
-        self.created_at = created_at
-        self.voice_on = voice_on
-        self.has_key = has_key
-        self.event_id = event_id
-        self.persistent = notice.role in {ROLE_BOUNDARY, ROLE_WAITING}
-
-    def __call__(self) -> str:
-        return _deliver_notice(
-            self.plugin, self.notice,
-            voice_on=self.voice_on, has_key=self.has_key)
 
 
 # 单个观测源连续失败时，日志最短间隔多少秒（B4）。
@@ -857,38 +746,6 @@ def _tracker_config(section: dict[str, Any]) -> TrackerConfig:
     )
 
 
-def _should_speak(notice: Notice) -> bool:
-    """这条通知值不值得让 Yui 开口念一遍。纯函数，单测直接打表。
-
-    2026-11-27 按 `06-随手笔记/待处理命题.md` §2 那张**已经定稿**的表落地。
-    那张表的原则是「按值不值得打断人分，不按事件多少分」，只给三类：
-
-    - **项目出节点**——这一轮跑完了（boundary）、出事了（outcome 失败）。
-      问卷两条核心痛点「不知道进度」「出错发现晚」的直接兑现。
-    - **要你动手**——它停下来等你了（waiting）。
-
-    非审批等待已有事件源：``progress._ROLE_FOR_EVENT`` 映射
-    ``waiting_input`` / ``waiting``，并区分 input 与 question 等等待原因。
-    审批 / 计划审核由 tracker 在源头抑制 Notice，只保留卡片 / Hub / HUD
-    状态；这里保留 WAITING 角色不会把审批等待带进聊天或语音。
-
-    ``action`` **刻意不在里面**：每一步工具调用都念一句就是滴答式播报，
-      问卷补充槽原话「被 review / CI 反复唤醒烧钱」。语音比卡片侵入性高
-      一个量级，所以宁可漏一念，不可多一念。
-
-    outcome 额外挡一道灯：今天 outcome 的通知**全是**失败（成功的 outcome
-    不产通知，见 ``tracker._on_outcome``），但不靠这个隐含前提——哪天加了
-    "成功也播一条"，它不该自动开始念。
-    """
-    if notice.role not in SPOKEN_ROLES:
-        return False
-    if notice.role == ROLE_OUTCOME and notice.light is not Light.ERROR:
-        return False
-    return True
-
-
-#: 要让 Yui 念出来的角色。见 ``_should_speak``。
-SPOKEN_ROLES = frozenset({ROLE_BOUNDARY, ROLE_OUTCOME, ROLE_WAITING})
 
 
 # 「调用结果码 → 卡片展示状态」的显式映射。
@@ -2049,6 +1906,23 @@ class AgentDeskmatePlugin(NekoPluginBase):
 
     # ── 观测轮询（M0-lite-4 的常驻部分） ──────────────────────────────────
 
+    def _detail_card_for_hit(self, hit: RuleHit) -> str | None:
+        """Only a precisely matched live approval card can replace blind details."""
+        if hit.rule != RULE_DELETE or not hit.tool_use_id:
+            return None
+        approval = getattr(self, "_approval", None)
+        if approval is None:
+            return None
+        try:
+            return approval.pending_card_for(
+                agent=hit.agent, session=hit.session,
+                tool_use_id=hit.tool_use_id, command=hit.command,
+            )
+        except Exception as exc:  # noqa: BLE001 - keep full broadcast on any failure
+            self.logger.warning("规则详情卡查询失败（%s）", type(exc).__name__)
+            return None
+
+
     def _ensure_watchers(self, config: dict[str, Any]) -> Broadcaster | None:
         """按当前配置建好适配器与播报器。配置没给路径就返回 None（不猜默认值）。"""
         if self._broadcaster is not None:
@@ -2162,6 +2036,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
             log_commands=_to_bool(config.get("log_commands"), False),
             # 「让猫娘说一说」。默认关——见 Broadcaster.__init__ 的理由。
             speak=_to_bool(_approval_section(config).get("broadcast_speak"), False),
+            detail_card_resolver=self._detail_card_for_hit,
         )
         self.logger.info(
             "观测适配器就绪 transcript={} gateway={} codex={} opencode={} "
@@ -2508,311 +2383,34 @@ class AgentDeskmatePlugin(NekoPluginBase):
         return True
 
     def _job_sort_key(self, job: Callable[[], str]) -> tuple[int, int]:
-        if isinstance(job, _NoticeJob):
-            return (1, 0 if job.notice.role in {ROLE_BOUNDARY, ROLE_WAITING} else 1)
-        return (0, 0)
+        return job_sort_key(job)
 
     def _trim_pending_overflow(self, jobs: list[Callable[[], str]]) -> list[Callable[[], str]]:
-        """硬顶仍然有效；但带 event_id 的任务不丢，优先淘汰无归属的旧任务。"""
-        if len(jobs) <= MAX_PENDING_PUSHES:
-            return jobs
-        event_jobs = [job for job in jobs if getattr(job, "event_id", "")]
-        other_jobs = [job for job in jobs if not getattr(job, "event_id", "")]
-        keep_other = max(0, MAX_PENDING_PUSHES - len(event_jobs))
-        dropped = other_jobs[:max(0, len(other_jobs) - keep_other)]
-        keep = {id(job) for job in event_jobs}
-        keep.update(id(job) for job in other_jobs[-keep_other:] if keep_other)
-        kept = [job for job in jobs if id(job) in keep]
-        self.logger.warning(
-            "积压推送 %d 条超过硬顶 %d 条，丢弃最旧的 %d 条（事件任务保留）",
-            len(jobs), MAX_PENDING_PUSHES, len(dropped))
-        return kept
+        return trim_pending_overflow(jobs, logger=self.logger)
 
     def _poll_once(self, config: dict[str, Any]) -> list[str]:
         """扫观测源 → 全局重排 → 规则/状态机 → 入队 → 提交水位。"""
-        broadcaster = self._ensure_watchers(config)
-        if broadcaster is None:
-            return []
-
-        mine_roots = _mine_roots(config)
-        has_key = _has_model_key(config)
-        final_reply_enabled = self._final_reply_capture_enabled(config)
-        if self._transcript_adapter is not None:
-            self._transcript_adapter.capture_final_text = final_reply_enabled
-        voice_on = _to_bool(_tracker_section(config).get("voice"), True)
-        self._waiting_view_on = _to_bool(
-            _tracker_section(config).get("waiting_view"), True)
-
-        order = _event_order_buffer(self)
-        self._drain_stop_events()
-        self._drain_session_ends()
-        pending_batches = getattr(self, "_pending_source_batches", None)
-        if pending_batches is None:
-            pending_batches = self._pending_source_batches = {}
-
-        def read_batch(name: str, adapter: Any) -> PollBatch:
-            batch = pending_batches.get(name)
-            if batch is None:
-                # Once the reorder buffer is saturated, do not pull more source
-                # history until the existing backlog has drained.
-                if len(order) >= EVENT_ORDER_MAX:
-                    return PollBatch([], lambda: None)
-                batch = self._poll_source(name, adapter)
-                pending_batches[name] = batch
-            sidecar = getattr(batch, "final_replies", None)
-            if sidecar:
-                if final_reply_enabled:
-                    for event_id, text in sidecar.items():
-                        self._final_reply_manager.stage(event_id, text, time.time())
-                sidecar.clear()
-            for event in batch.events:
-                if not order.has_event(batch, event):
-                    order.add_event(batch, event, self._event_key(event))
-            return batch
-
-        batches: list[tuple[str, PollBatch]] = []
-        if self._transcript_adapter is not None:
-            batches.append(("转录", read_batch("转录", self._transcript_adapter)))
-        if self._gateway_adapter is not None:
-            batches.append(("网关", read_batch("网关", self._gateway_adapter)))
-        if self._codex_adapter is not None:
-            batches.append(("Codex", read_batch("Codex", self._codex_adapter)))
-            note = self._codex_adapter.unreadable_note()
-            if note:
-                self._source_state["codex_rollout"] = "format_unreadable"
-        if self._opencode_adapter is not None:
-            batches.append(("opencode", read_batch("opencode", self._opencode_adapter)))
-            if self._opencode_adapter.unreadable_note():
-                self._source_state["opencode_db"] = "tool_calls_missing"
-
-        self._sync_tracker_config(config)
-        self._restore_pending_completions(config)
-        self._record_gate_stopped()
-
-        if getattr(self, "_event_ledger", None) is None:
-            self._event_ledger = OrderedDict()
-        if getattr(self, "_event_outbox", None) is None:
-            self._event_outbox = {}
-        ledger = self._event_ledger
-        outbox = self._event_outbox
-        failures = getattr(self, "_event_failures", None)
-        if failures is None:
-            failures = self._event_failures = OrderedDict()
-        reviewer = _broadcast_reviewer(config)
-        now = time.time()
-
-        overflow = len(order) >= EVENT_ORDER_MAX
-        if overflow and not getattr(self, "_event_order_overflow_logged", False):
-            self.logger.warning(
-                "全局事件重排缓冲达到上限 {} 条，提前释放并推进水位；"
-                "更晚到达的旧事件将按迟到隔离", EVENT_ORDER_MAX)
-            self._event_order_overflow_logged = True
-        elif len(order) < EVENT_ORDER_MAX:
-            self._event_order_overflow_logged = False
-
-        stale_count = 0
-        stale_sources: set[str] = set()
-        for item in order.ready(now, force=overflow):
-            stale = order.is_stale(item)
-            if stale:
-                stale_count += 1
-                stale_sources.add(str(item.payload[0].agent)
-                                  if item.kind == "event"
-                                  else str(item.payload[0]))
-            if item.kind == "stop":
-                if stale:
-                    order.resolve(item)
-                    continue
-                agent, session, status, tasks, crons, at = item.payload
-                try:
-                    self._tracker.observe_stop(agent, session, at, status, tasks, crons)
-                    self._final_reply_manager.invalidate_session(
-                        agent, session,
-                        preserve_completion=status == BACKGROUND_CLEAR)
-                except Exception as exc:  # noqa: BLE001 - hook poison must not stop tick
-                    self.logger.error(
-                        "Stop 观测项处理失败，已隔离（{}）：{} / {}",
-                        type(exc).__name__, agent, session)
-                order.resolve(item)
-                continue
-            if item.kind == "session_end":
-                if stale:
-                    order.resolve(item)
-                    continue
-                agent, session, reason, at = item.payload
-                try:
-                    self._tracker.stop(agent, session, at, reason=reason)
-                    self._final_reply_manager.invalidate_session(agent, session)
-                except Exception as exc:  # noqa: BLE001 - hook poison must not stop tick
-                    self.logger.error(
-                        "SessionEnd 观测项处理失败，已隔离（{}）：{} / {}",
-                        type(exc).__name__, agent, session)
-                order.resolve(item)
-                continue
-
-            event, event_id = item.payload
-            if stale:
-                # Late events must not mutate tracker state, but read-only rule
-                # broadcasts still carry user-visible safety information.
-                self._final_reply_manager.discard(event_id)
-            elif event.event == EVENT_TOOL_RESULT and self._approval is not None:
-                # 终端批准 Plan 后不一定关闭 hook 连接；转录 tool_result 是
-                # 原生流程已处理的可靠信号，只同步卡片，不替终端做决定。
-                self._approval.note_terminal_outcome(
-                    event.tool_use_id or "", agent=event.agent,
-                    session=event.session)
-            state = ledger.get(event_id, 0)
-            if state == EVENT_STATE_DONE:
-                self._final_reply_manager.discard(event_id)
-                order.resolve(item)
-                continue
-            stage = "prepare"
-            try:
-                if event_id not in outbox:
-                    stage = "hits"
-                    hits = _hits_for_event(event, mine_roots)
-                    stage = "feed"
-                    notices = (self._feed_tracker(event)
-                               if not stale and state != EVENT_STATE_FED else [])
-                    if not stale and event.event == EVENT_TURN_END:
-                        quiet = (self._tracker_cfg.completion_quiet_seconds
-                                 if self._tracker_cfg is not None
-                                 else DEFAULT_CONFIG.completion_quiet_seconds)
-                        completion_enabled = self._final_reply_completion_enabled(config)
-                        if completion_enabled and str(event_id).startswith("claude-code:"):
-                            self._tracker.mark_completion_summary_retry(
-                                event.agent, event.session, event_id,
-                                now + FINAL_REPLY_RETRY_SECONDS)
-                        self._final_reply_manager.activate(
-                            event_id, event, self._tracker, quiet,
-                            completion=completion_enabled)
-                    # 先保存原始通知并标记状态机已推进，再进合并器。
-                    # 合并器抛异常时，重放只续做合并/入队，不重复喂 tracker。
-                    outbox[event_id] = {
-                        "hits": hits,
-                        "notices": notices,
-                        "ready_notices": [],
-                        "prepared": False,
-                    }
-                    if not stale and state != EVENT_STATE_FED:
-                        self._remember_event(event_id, EVENT_STATE_FED)
-                effects = outbox[event_id]
-                if not effects["prepared"]:
-                    stage = "merge"
-                    notices = list(effects["notices"])
-                    effects["ready_notices"] = (
-                        self._merger.offer(notices, now) if notices else [])
-                    effects["prepared"] = True
-                stage = "flush"
-                flushed = self._flush_event_outbox(
-                    event_id, reviewer=reviewer, broadcaster=broadcaster,
-                    now=now, voice_on=voice_on, has_key=has_key)
-            except Exception as exc:
-                # 单事件确定性异常不能卡住整条轮询，也不能静默丢事件。
-                # 前两次保留批次重试；第三次隔离该事件并继续后续事件。
-                count = failures.get(event_id, 0) + 1
-                failures[event_id] = count
-                failures.move_to_end(event_id)
-                while len(failures) > EVENT_DEDUP_MAX:
-                    failures.popitem(last=False)
-                self.logger.error(
-                    "观测事件处理失败（{} 阶段，第 {}/3 次，{}）：{}",
-                    stage, count, type(exc).__name__, event_id)
-                if count >= 3:
-                    failures.pop(event_id, None)
-                    outbox.pop(event_id, None)
-                    self._remember_event(event_id, EVENT_STATE_DONE)
-                    order.resolve(item)
-                    continue
-                break
-            failures.pop(event_id, None)
-            if not flushed:
-                break
-            order.resolve(item)
-
-        if stale_count:
-            self.logger.warning(
-                "隔离 {} 条晚于全局事件水位的旧事件（来源：{}）；"
-                "规则播报保留，状态机不重放",
-                stale_count, ",".join(sorted(stale_sources)) or "unknown")
-        global_notices: list[Notice] = []
-        try:
-            blocked = self._approval_blocked_sessions() | order.pending_sessions()
-        except Exception as exc:  # noqa: BLE001 - approval snapshot must not suppress tick
-            self.logger.error("审批阻塞快照失败（{}），本轮继续", type(exc).__name__)
-            blocked = order.pending_sessions()
-        try:
-            dropped = self._tracker.release_gate(self._released_gate_sessions(blocked))
-            for (agent, session), count in sorted(dropped.items()):
-                self.logger.info(
-                    "审批结束后作废 {} 个未闭环动作：{} 会话 {}"
-                    "（工具没跑成，等不到结果，不报未回包）",
-                    count, agent, session or "无")
-        except Exception as exc:  # noqa: BLE001 - one phase must not suppress the rest
-            self.logger.error("审批闸门结算失败（{}），本轮继续", type(exc).__name__)
-        quiet = (self._tracker_cfg.completion_quiet_seconds
-                 if self._tracker_cfg is not None
-                 else DEFAULT_CONFIG.completion_quiet_seconds)
-        # 摘要必须先于 tracker.tick：到 due / deadline 时，manager 要么提交模型，
-        # 要么把状态落成 failed；否则 tick 会先发通用保底，摘要失败说明永远赶不上。
-        try:
-            global_notices.extend(self._final_reply_manager.poll(
-                now, self._tracker, enabled=final_reply_enabled,
-                quiet_seconds=quiet,
-                connection=resolve_model_config(config) if final_reply_enabled else {},
-                pool=self._advice_pool))
-        except Exception as exc:  # noqa: BLE001 - interpretation must never stop polling
-            self.logger.error("最终回复解读轮询失败（{}），本轮继续", type(exc).__name__)
-        try:
-            global_notices.extend(self._tracker.tick(time.time(), blocked))
-        except Exception as exc:  # noqa: BLE001 - tick poison must not stop delivery
-            self.logger.error("进度状态机 tick 失败（{}），本轮继续", type(exc).__name__)
-        try:
-            global_notices = self._merger.offer(global_notices, now)
-        except Exception as exc:  # noqa: BLE001 - merger poison must not stop delivery
-            self.logger.error("通知合并失败（{}），本轮继续", type(exc).__name__)
-
-        self._pending_pushes = _prune_pending_jobs(self._pending_pushes, now)
-        jobs: list[Callable[[], str]] = list(self._pending_pushes)
-        self._pending_pushes = []
-        for hit in self._drain_review_survivors():
-            jobs.append(_PushJob(
-                partial(broadcaster.broadcast, hit, already_coalesced=True), now))
-        global_notices.sort(key=lambda notice: 0 if notice.role in {
-            ROLE_BOUNDARY, ROLE_WAITING} else 1)
-        for notice in global_notices:
-            jobs.append(_NoticeJob(
-                self, notice, created_at=now, voice_on=voice_on, has_key=has_key))
-        jobs.sort(key=self._job_sort_key)
-
-        # 下游规则、状态机与播报队列都已完成；此刻才提交各源水位。
-        for name, batch in batches:
-            if not order.batch_complete(batch):
-                continue
-            try:
-                batch.commit()
-            except Exception as exc:
-                self.logger.warning(
-                    "观测源水位提交失败（{}），下轮允许重放：{}",
-                    type(exc).__name__, exc)
-            else:
-                pending_batches.pop(name, None)
-                order.forget_batch(batch)
-
-        outcomes: list[str] = []
-        for job in jobs:
-            if len(outcomes) >= MAX_BROADCAST_PER_TICK:
-                break
-            outcomes.append(job())
-
-        overflow_jobs = jobs[len(outcomes):]
-        if overflow_jobs:
-            self._pending_pushes = self._trim_pending_overflow(overflow_jobs)
-            self.logger.info("本轮推送已达上限 {} 条，余下 {} 条下一轮接着发",
-                             MAX_BROADCAST_PER_TICK, len(self._pending_pushes))
-
-        self._maybe_submit_review(reviewer)
-        return outcomes
+        return run_observation_pipeline(
+            self, config,
+            ObservationDeps(
+                mine_roots=_mine_roots,
+                has_model_key=_has_model_key,
+                tracker_section=_tracker_section,
+                to_bool=_to_bool,
+                event_order_buffer=_event_order_buffer,
+                hits_for_event=_hits_for_event,
+                broadcast_reviewer=_broadcast_reviewer,
+                resolve_model_config=resolve_model_config,
+                time=time,
+                event_order_max=EVENT_ORDER_MAX,
+                event_order_grace_seconds=EVENT_ORDER_GRACE_SECONDS,
+                event_dedup_max=EVENT_DEDUP_MAX,
+                event_state_fed=EVENT_STATE_FED,
+                event_state_done=EVENT_STATE_DONE,
+                max_broadcast_per_tick=MAX_BROADCAST_PER_TICK,
+                max_pending_pushes=MAX_PENDING_PUSHES,
+            ),
+        )
 
     # ── B11：播报压制审查 ─────────────────────────────────────────────────
 
@@ -3216,9 +2814,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
             # 一个空的面孔。而「替你看着 Agent」要回答的正是"现在什么在跑"。
             #
             # 新判据下，**会话活着就不收**：``session_cards`` 会把在跑的会话
-            # 排进来，跑完的靠 ``IDLE_AFTER_SECONDS``（300s）做grace 期，
-            # 那之后自然掉出卡片、视图才收。所以"完成后保留 5 分钟"不需要
-            # 另造一套计时器——那个常量本来就是干这个的。
+            # 排进来；已停下来（done）保留到用户手动关闭，从没跑过的空闲
+            # 会话才靠 ``IDLE_AFTER_SECONDS``（300s）收起。
             #
             # **虚报才是滥用，真活着不是**：这里没有任何"把完成的报成运行中"
             # 的成分，收起的依据始终是"确实没有会话、也没有审批了"。
@@ -4053,9 +3650,13 @@ class AgentDeskmatePlugin(NekoPluginBase):
         if card_open is None:
             card_open = self._hub_card_open = {}
         key = (agent, session)
+        previous = card_open.get(key)
         card_open[key] = not expanded
         if len(card_open) > 256:
             card_open.pop(next(iter(card_open)))
+        self.logger.info(
+            "Hub 卡片切换：agent={} session={} 请求 expanded={} 原状态={} 新状态={}",
+            agent, session, expanded, previous, card_open[key])
         await self._sync_waiting_view(time.time(), lanlan=_lanlan_of(_ctx))
         return Ok({"message": "已展开任务卡" if not expanded else "已收起任务卡"})
 

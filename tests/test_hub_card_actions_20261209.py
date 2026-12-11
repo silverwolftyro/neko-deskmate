@@ -12,6 +12,8 @@ from plugin.plugins.agent_deskmate.tracker import ProgressTracker
 from plugin.plugins.agent_deskmate.waiting_view import (
     HUB_RESTORE_ACTION,
     HUB_SNOOZE_SECONDS,
+    IDLE_AFTER_SECONDS,
+    WAITING_CSS,
     ApprovalRow,
     HubDismissal,
     SessionCard,
@@ -32,10 +34,10 @@ def _card(*, status="running", doing="", approvals=(), elapsed=10.0):
     )
 
 
-def _session(*, now, doing="Bash"):
+def _session(*, now, doing="Bash", light="running", rounds=1):
     return SimpleNamespace(
-        agent="claude-code", session="s1", light="running",
-        last_event_at=now - 10, rounds=1, workspace=r"D:\work\proj",
+        agent="claude-code", session="s1", light=light,
+        last_event_at=now - 10, rounds=rounds, workspace=r"D:\work\proj",
         open_actions={doing: (doing, now)} if doing else {},
     )
 
@@ -87,12 +89,38 @@ def test_session_cards_filters_closed_card_but_not_new_approval() -> None:
 def test_capsule_has_transparent_toggle_and_no_visible_default_buttons() -> None:
     card = _card()
     markup = build_waiting_html(WaitingState(cards=(card,), notices=()))
-    assert '<details class="session collapsed manage-menu run">' in markup
-    summary_end = markup.index("</summary>")
+    assert '<div class="session collapsed manage-menu run">' in markup
+    assert '<details class="session' not in markup
+    summary_end = markup.index('<div class="row manage">')
     toggle_id = _card_action_id(card, "toggle")
     assert f'data-neko-action="{toggle_id}"' in markup[:summary_end]
+    assert '<span class="capsule-chevron" aria-hidden="true">⌄</span>' in markup[:summary_end]
+    assert ">展开<" not in markup[:summary_end]
+    assert ">收起<" not in markup[:summary_end]
     assert f'data-neko-action="{_card_action_id(card, "close")}"' in markup[summary_end:]
     assert "关闭卡片" in markup and "忽视 15 分钟" in markup
+
+
+def test_capsule_uses_three_lines_and_keeps_activity_visible() -> None:
+    card = _card(doing="正在执行命令")
+    markup = build_waiting_html(WaitingState(cards=(card,), notices=()))
+    assert '<p class="who">claude-code</p>' in markup
+    assert ('<p class="status-line"><span class="badge run">运行中</span>'
+            '<span class="activity">正在执行命令</span></p>') in markup
+    assert '<p class="meta">' not in markup
+    assert "最近动静" not in markup
+    capsule_css = WAITING_CSS.split(".manage-menu > .capsule", 1)[1].split(
+        ".session.waiting", 1)[0]
+    assert "text-overflow: ellipsis" not in capsule_css
+    assert "top: 1px; right: 3px" in capsule_css
+    assert "flex-direction: column" in capsule_css
+
+
+def test_done_capsule_shows_recent_activity_instead_of_running_time() -> None:
+    card = _card(status="done", elapsed=42.0)
+    markup = build_waiting_html(WaitingState(cards=(card,), notices=()))
+    assert '<p class="meta">最近动静 不到 1 分钟前</p>' in markup
+    assert "正在处理当前任务" not in markup
 
 
 def test_recovery_is_also_a_capsule_and_has_an_action() -> None:
@@ -125,23 +153,43 @@ def test_toggle_action_refreshes_and_preserves_open_state() -> None:
     now = time.time()
     asyncio.run(host._sync_waiting_view(now))
     view_id = host._waiting_view_id
+    view = host.ctx.get_view(view_id)
     result = asyncio.run(host.hub_toggle_card(
         "claude-code", "s1", False, {"view_id": view_id}))
     assert isinstance(result, Ok)
-    view = host.ctx.get_view(view_id)
+    assert not view.closed
+    assert host._waiting_view_id == view_id
     assert host._hub_card_open[("claude-code", "s1")] is True
-    assert 'class="session expanded manage-menu run" open' in view.updates[-1]["html"]
+    assert 'class="session expanded manage-menu run"' in view.updates[-1]["html"]
+    assert '<span class="capsule-chevron" aria-hidden="true">⌃</span>' in view.updates[-1]["html"]
     assert view.updates[-1]["actions"][_card_action_id(_card(), "toggle")]["args"]["expanded"] is True
 
     host._recent_notices = ["新的任务动态"]
     asyncio.run(host._sync_waiting_view(now + 1))
-    assert 'class="session expanded manage-menu run" open' in view.updates[-1]["html"]
+    assert 'class="session expanded manage-menu run"' in view.updates[-1]["html"]
 
     result = asyncio.run(host.hub_toggle_card(
         "claude-code", "s1", True, {"view_id": view_id}))
     assert isinstance(result, Ok)
     assert host._hub_card_open[("claude-code", "s1")] is False
-    assert '<details class="session collapsed manage-menu run">' in view.updates[-1]["html"]
+    assert '<div class="session collapsed manage-menu run">' in view.updates[-1]["html"]
+
+
+def test_done_card_past_grace_window_can_still_be_expanded() -> None:
+    host = _host()
+    old_now = time.time() - IDLE_AFTER_SECONDS - 60
+    host._tracker = SimpleNamespace(
+        sessions=lambda: [_session(now=old_now, doing="", light="idle", rounds=2)])
+    asyncio.run(host._sync_waiting_view(time.time()))
+    view_id = host._waiting_view_id
+    view = host.ctx.get_view(view_id)
+    assert 'class="session collapsed manage-menu done"' in view.created["html"]
+
+    result = asyncio.run(host.hub_toggle_card(
+        "claude-code", "s1", False, {"view_id": view_id}))
+    assert isinstance(result, Ok)
+    assert host._hub_card_open[("claude-code", "s1")] is True
+    assert 'class="session expanded manage-menu done"' in view.updates[-1]["html"]
 
 
 def test_dismiss_action_refreshes_immediately() -> None:
@@ -158,9 +206,10 @@ def test_dismiss_action_refreshes_immediately() -> None:
 
 
 class _View:
-    def __init__(self, view_id: str) -> None:
+    def __init__(self, view_id: str, fields: dict | None = None) -> None:
         self.id = view_id
         self.closed = False
+        self.created = fields or {}
         self.updates: list[dict] = []
 
     async def close(self) -> None:
@@ -175,7 +224,7 @@ class _Ctx:
         self.views: list[_View] = []
 
     async def create_view(self, **_fields) -> _View:
-        view = _View(f"v{len(self.views) + 1}")
+        view = _View(f"v{len(self.views) + 1}", _fields)
         self.views.append(view)
         return view
 

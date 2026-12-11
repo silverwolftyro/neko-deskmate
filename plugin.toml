@@ -2,7 +2,7 @@
 id = "agent_deskmate"
 name = "同桌猫"
 description = "替你看着本机的编码 Agent：在需要审批、完成、出错、卡住时按你可调的强度播报与解释，并在 N.E.K.O 里完成同意/拒绝，不必切进 Agent 界面。当前直接观测 Claude Code 与 Codex，网关侧可见走 cc-switch 的 Agent；面板「本机 Agent」会逐个说明其余的是看得见、有条件、还是暂无数据源。"
-version = "0.6.172"
+version = "0.6.182"
 type = "plugin"
 entry = "plugin.plugins.agent_deskmate:AgentDeskmatePlugin"
 
@@ -46,3 +46,812 @@ entry = "ui/panel.tsx"
 mode = "hosted-tsx"
 context = "deskmate"
 permissions = ["state:read", "config:read", "action:call"]
+
+# 静态入口声明：宿主在运行时配置文件改变源码指纹、回退到 manifest 时，
+# 仍须保留完整的 UI action 入口预览与路由。
+
+[[entries]]
+id = "approval_authorize"
+
+[entries.name]
+"$i18n" = "entry.approval_authorize.name"
+default = "授权确认"
+
+[entries.description]
+"$i18n" = "entry.approval_authorize.description"
+default = "授权入口：弹出授权文案让用户确认（含「模型判断可能出错，决定由你授权并承担后果」）。用户点「确认授权」后才写入授权记录并审计。插件永不会自行调用它。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties.confirm]
+default = false
+type = "boolean"
+
+[entries.input_schema.properties.scopes]
+default = ""
+type = "string"
+
+[[entries]]
+id = "approval_decide"
+
+[entries.name]
+"$i18n" = "entry.approval_decide.name"
+default = "审批决定"
+
+[entries.description]
+"$i18n" = "entry.approval_decide.description"
+default = "审批卡片的按钮落点：把用户点的「允许 / 拒绝」回填给正在等待的 Agent。正常不会手动调用它。"
+
+[entries.input_schema]
+required = [
+    "request_id",
+    "decision",
+]
+type = "object"
+
+[entries.input_schema.properties.decision]
+type = "string"
+
+[entries.input_schema.properties.option]
+default = ""
+type = "string"
+
+[entries.input_schema.properties.request_id]
+type = "string"
+
+[entries.input_schema.properties.scope]
+default = "once"
+type = "string"
+
+[[entries]]
+id = "approval_explain"
+
+[entries.name]
+"$i18n" = "entry.approval_explain.name"
+default = "这是什么"
+
+[entries.description]
+"$i18n" = "entry.approval_explain.description"
+default = "在审批卡旁边追加一张说明卡：讲清这次请求是什么、后果与影响范围、会话与工作目录、超时后会怎样。已配 key 并授权时，点按会做一次语义复核，给出具体结论、任务依据、必要性、建议、理由与替代做法，但不代你决定。Claude Code 与 Codex 均支持默认关闭的任务上下文；无上下文时隐藏任务相关字段。原审批卡不会被替换，三个按钮始终可点。"
+
+[entries.input_schema]
+required = [
+    "request_id",
+]
+type = "object"
+
+[entries.input_schema.properties.request_id]
+type = "string"
+
+[[entries]]
+id = "audit_list"
+
+[entries.name]
+"$i18n" = "entry.audit_list.name"
+default = "审批审计"
+
+[entries.description]
+"$i18n" = "entry.audit_list.description"
+default = "返回每次审批决定的审计：时间、命令、决定、decided_by（user/ai/expired）、模型、理由。附带纯文本便于导出。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties.limit]
+default = 100
+type = "integer"
+
+[[entries]]
+id = "codex_hook_install"
+
+[entries.name]
+"$i18n" = "entry.codex_hook_install.name"
+default = "装配并授信 Codex 审批 hook"
+
+[entries.description]
+"$i18n" = "entry.codex_hook_install.description"
+default = "把审批中继合并进 Codex 的 ~/.codex/hooks.json（保留其他 hook，写之前先备份），同步中继脚本，并把这条 hook 写入 ~/.codex/config.toml 的授信记录。用户点一次「装配并授信」即可，不需要去 Codex 里按 t。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties]
+
+[[entries]]
+id = "codex_hook_status"
+
+[entries.name]
+"$i18n" = "entry.codex_hook_status.name"
+default = "Codex 审批 hook 状态"
+
+[entries.description]
+"$i18n" = "entry.codex_hook_status.description"
+default = "只看不写：Codex 的审批 hook 装没装、中继脚本在不在、版本一致不一致。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties]
+
+[[entries]]
+id = "codex_hook_uninstall"
+
+[entries.name]
+"$i18n" = "entry.codex_hook_uninstall.name"
+default = "卸载 Codex 审批 hook"
+
+[entries.description]
+"$i18n" = "entry.codex_hook_uninstall.description"
+default = "从 Codex 的 ~/.codex/hooks.json 摘掉同桌猫的审批中继，并清理对应授信记录；其他 hook 与配置不动，写入前先备份。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties]
+
+[[entries]]
+id = "dump_events"
+
+[entries.name]
+"$i18n" = "entry.dump_events.name"
+default = "导出最近事件"
+
+[entries.description]
+"$i18n" = "entry.dump_events.description"
+default = "读一次观测源，返回最近 N 条统一事件，用于确认解析是否正确。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties.count]
+default = 10
+type = "integer"
+
+[[entries]]
+id = "hook_install"
+
+[entries.name]
+"$i18n" = "entry.hook_install.name"
+default = "连接 Claude Code"
+
+[entries.description]
+"$i18n" = "entry.hook_install.description"
+default = "把同桌猫接到 Claude Code 的审批请求、会话关闭状态、后台任务状态与键鼠接管防护上。审批失联时交还原生弹窗；键鼠操作命中防护后失联会拒绝执行。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties]
+
+[[entries]]
+id = "hook_uninstall"
+
+[entries.name]
+"$i18n" = "entry.hook_uninstall.name"
+default = "断开 Claude Code"
+
+[entries.description]
+"$i18n" = "entry.hook_uninstall.description"
+default = "只移除同桌猫接到 Claude Code 的审批、关闭状态、后台任务与键鼠防护连接，不改其他配置。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties]
+
+[[entries]]
+id = "hub_confirm_background_end"
+
+[entries.name]
+"$i18n" = "entry.hub_confirm_background_end.name"
+default = "确认后台已结束"
+
+[entries.description]
+"$i18n" = "entry.hub_confirm_background_end.description"
+default = "仅确认已超时的后台状态已结束；不终止 Agent，之后按正常完成确认规则收尾。"
+
+[entries.input_schema]
+required = [
+    "agent",
+    "session",
+]
+type = "object"
+
+[entries.input_schema.properties.agent]
+type = "string"
+
+[entries.input_schema.properties.session]
+type = "string"
+
+[[entries]]
+id = "hub_dismiss_card"
+
+[entries.name]
+"$i18n" = "entry.hub_dismiss_card.name"
+default = "关闭或忽视任务卡"
+
+[entries.description]
+"$i18n" = "entry.hub_dismiss_card.description"
+default = "只隐藏 Hub 卡片，不终止会话、不抑制通知；待决审批与错误卡不可隐藏。"
+
+[entries.input_schema]
+required = [
+    "agent",
+    "session",
+    "mode",
+]
+type = "object"
+
+[entries.input_schema.properties.agent]
+type = "string"
+
+[entries.input_schema.properties.mode]
+type = "string"
+
+[entries.input_schema.properties.session]
+type = "string"
+
+[[entries]]
+id = "hub_restore_card"
+
+[entries.name]
+"$i18n" = "entry.hub_restore_card.name"
+default = "恢复这张任务卡"
+
+[entries.description]
+"$i18n" = "entry.hub_restore_card.description"
+default = "从已忽视卡片区恢复一张卡，不改变会话或通知状态。"
+
+[entries.input_schema]
+required = [
+    "agent",
+    "session",
+]
+type = "object"
+
+[entries.input_schema.properties.agent]
+type = "string"
+
+[entries.input_schema.properties.session]
+type = "string"
+
+[[entries]]
+id = "hub_restore_cards"
+
+[entries.name]
+"$i18n" = "entry.hub_restore_cards.name"
+default = "恢复隐藏的任务卡"
+
+[entries.description]
+"$i18n" = "entry.hub_restore_cards.description"
+default = "撤销 Hub 卡片的关闭与限时忽视，不改变会话或通知状态。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties]
+
+[[entries]]
+id = "hub_toggle_card"
+
+[entries.name]
+"$i18n" = "entry.hub_toggle_card.name"
+default = "展开或收起任务卡"
+
+[entries.description]
+"$i18n" = "entry.hub_toggle_card.description"
+default = "切换 Hub 卡片展开状态并立即刷新；不改变会话或通知状态。"
+
+[entries.input_schema]
+required = [
+    "agent",
+    "session",
+    "expanded",
+]
+type = "object"
+
+[entries.input_schema.properties.agent]
+type = "string"
+
+[entries.input_schema.properties.expanded]
+type = "boolean"
+
+[entries.input_schema.properties.session]
+type = "string"
+
+[[entries]]
+id = "input_guard_decide"
+
+[entries.name]
+"$i18n" = "entry.input_guard_decide.name"
+default = "决定本次键鼠操作"
+
+[entries.description]
+"$i18n" = "entry.input_guard_decide.description"
+default = "只决定当前这一次键鼠操作；不记住权限、不跨会话复用。"
+
+[entries.input_schema]
+required = [
+    "incident_id",
+    "decision",
+    "input_digest",
+]
+type = "object"
+
+[entries.input_schema.properties.decision]
+type = "string"
+
+[entries.input_schema.properties.incident_id]
+type = "string"
+
+[entries.input_schema.properties.input_digest]
+type = "string"
+
+[[entries]]
+id = "input_guard_revoke"
+
+[entries.name]
+"$i18n" = "entry.input_guard_revoke.name"
+default = "撤销键鼠授权"
+
+[entries.description]
+"$i18n" = "entry.input_guard_revoke.description"
+default = "撤销后续键鼠授权；没有可信停止确认时不会宣称正在执行的操作已停止。"
+
+[entries.input_schema]
+required = [
+    "incident_id",
+]
+type = "object"
+
+[entries.input_schema.properties.incident_id]
+type = "string"
+
+[[entries]]
+id = "model_test"
+
+[entries.name]
+"$i18n" = "entry.model_test.name"
+default = "测试模型连接"
+
+[entries.description]
+"$i18n" = "entry.model_test.description"
+default = "向 [agent_deskmate.model] 配置的模型发一句最短的招呼，回显模型名与耗时。不发送任何命令或上下文。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties]
+
+[[entries]]
+id = "onboarding_test_card"
+
+[entries.name]
+"$i18n" = "entry.onboarding_test_card.name"
+default = "弹一张测试卡"
+
+[entries.description]
+"$i18n" = "entry.onboarding_test_card.description"
+default = "在聊天里弹一张同桌猫测试卡，只验证 N.E.K.O 卡片显示；不会执行命令、创建待审批、写审计或测试 Agent 审批连接。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties]
+
+[[entries]]
+id = "pending_list"
+
+[entries.name]
+"$i18n" = "entry.pending_list.name"
+default = "审批待办"
+
+[entries.description]
+"$i18n" = "entry.pending_list.description"
+default = "返回未决与已了结（未清理）的审批：会话、命令、建立时间、状态、decided_by。过期不删，保留一段时间供事后查。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties.limit]
+default = 50
+type = "integer"
+
+[[entries]]
+id = "scan_now"
+
+[entries.name]
+"$i18n" = "entry.scan_now.name"
+default = "立即扫描一次"
+
+[entries.description]
+"$i18n" = "entry.scan_now.description"
+default = "同步读一次观测源并跑规则判定，返回事件数 / 命中数 / 预计播报数与规则分布。只读诊断，不发送任何播报。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties]
+
+[[entries]]
+id = "security_alert_ack"
+
+[entries.name]
+"$i18n" = "entry.security_alert_ack.name"
+default = "确认已知晓安全告警"
+
+[entries.description]
+"$i18n" = "entry.security_alert_ack.description"
+default = "只确认你已看到告警；不代表操作已执行、已停止或已修复。"
+
+[entries.input_schema]
+required = [
+    "alert_id",
+    "version",
+]
+type = "object"
+
+[entries.input_schema.properties.alert_id]
+type = "string"
+
+[entries.input_schema.properties.version]
+type = "integer"
+
+[[entries]]
+id = "settings_set_broadcast_review"
+
+[entries.name]
+"$i18n" = "entry.settings_set_broadcast_review.name"
+default = "保存审查设置"
+
+[entries.description]
+"$i18n" = "entry.settings_set_broadcast_review.description"
+default = "开着之后，【警告】和【提示】两档会先送你自己的模型问一句「这事值不值得说」，它认为不值一提的就不再播——日常那些 agent 在自己项目里清理的消息大部分可以不用你一条条点过去。【严重】永远不送审，任何岔子一律照旧播。要填 API key 才能用。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties.enabled]
+default = false
+type = "boolean"
+
+[[entries]]
+id = "settings_set_explain_context"
+
+[entries.name]
+"$i18n" = "entry.settings_set_explain_context.name"
+default = "保存复核上下文设置"
+
+[entries.description]
+"$i18n" = "entry.settings_set_explain_context.description"
+default = "支持 Claude Code 与 Codex：开启后只读 hook 指定转录尾部并定位当前调用，把你最近一条真实消息和 agent 调用前说明（各至多 500 字）发给复核模型；不保存、不缓存、不写盘。关闭时完全不读转录文件。"
+
+[entries.input_schema]
+description = "复核上下文开关的严格输入契约。"
+title = "ExplainContextUpdate"
+type = "object"
+
+[entries.input_schema.properties.enabled]
+default = false
+title = "Enabled"
+type = "boolean"
+
+[[entries]]
+id = "settings_set_hub_cards"
+
+[entries.name]
+"$i18n" = "entry.settings_set_hub_cards.name"
+default = "保存任务卡设置"
+
+[entries.description]
+"$i18n" = "entry.settings_set_hub_cards.description"
+default = "调整已关闭卡片保留时长、后台状态静默上限与键鼠接管防护。"
+
+[entries.input_schema]
+description = "Hub 已关闭卡片保留时长；未提供的字段保持不变。"
+title = "HubCardSettingsUpdate"
+type = "object"
+
+[entries.input_schema.properties.background_silence_seconds]
+anyOf = [
+    { maximum = 86400, minimum = 0, type = "integer" },
+    { type = "null" },
+]
+title = "Background Silence Seconds"
+
+[entries.input_schema.properties.closed_session_clear_seconds]
+anyOf = [
+    { maximum = 86400, minimum = 0, type = "integer" },
+    { type = "null" },
+]
+title = "Closed Session Clear Seconds"
+
+[entries.input_schema.properties.closed_unknown_seconds]
+anyOf = [
+    { maximum = 86400, minimum = 0, type = "integer" },
+    { type = "null" },
+]
+title = "Closed Unknown Seconds"
+
+[entries.input_schema.properties.closed_user_exit_seconds]
+anyOf = [
+    { maximum = 86400, minimum = 0, type = "integer" },
+    { type = "null" },
+]
+title = "Closed User Exit Seconds"
+
+[entries.input_schema.properties.input_guard_active_lease_seconds]
+anyOf = [
+    { maximum = 3600, minimum = 1, type = "integer" },
+    { type = "null" },
+]
+title = "Input Guard Active Lease Seconds"
+
+[entries.input_schema.properties.input_guard_emergency_backend]
+anyOf = [
+    { maxLength = 16, type = "string" },
+    { type = "null" },
+]
+title = "Input Guard Emergency Backend"
+
+[entries.input_schema.properties.input_guard_enabled]
+anyOf = [
+    { type = "boolean" },
+    { type = "null" },
+]
+title = "Input Guard Enabled"
+
+[entries.input_schema.properties.input_guard_timeout_seconds]
+anyOf = [
+    { maximum = 240, minimum = 1, type = "integer" },
+    { type = "null" },
+]
+title = "Input Guard Timeout Seconds"
+
+[[entries]]
+id = "settings_set_model_connection"
+
+[entries.name]
+"$i18n" = "entry.settings_set_model_connection.name"
+default = "保存 AI 连接"
+
+[entries.description]
+"$i18n" = "entry.settings_set_model_connection.description"
+default = "只配置一次模型地址、模型名与接口密钥；建议、解释和审查共用。"
+
+[entries.input_schema]
+description = "统一模型连接输入；密钥只在本次 action 内存中流转。"
+title = "ModelConnectionUpdate"
+type = "object"
+
+[entries.input_schema.properties.api_key]
+default = ""
+maxLength = 4096
+title = "Api Key"
+type = "string"
+writeOnly = true
+
+[entries.input_schema.properties.base_url]
+default = "https://api.deepseek.com"
+maxLength = 2048
+title = "Base Url"
+type = "string"
+
+[entries.input_schema.properties.clear_api_key]
+default = false
+title = "Clear Api Key"
+type = "boolean"
+
+[entries.input_schema.properties.model]
+default = "deepseek-chat"
+maxLength = 256
+title = "Model"
+type = "string"
+
+[entries.input_schema.properties.protocol]
+default = "openai"
+maxLength = 16
+title = "Protocol"
+type = "string"
+
+[[entries]]
+id = "settings_set_notifications"
+
+[entries.name]
+"$i18n" = "entry.settings_set_notifications.name"
+default = "保存通知设置"
+
+[entries.description]
+"$i18n" = "entry.settings_set_notifications.description"
+default = "完成播报、失败档位、最终回复解读、完成摘要与语音提醒。"
+
+[entries.input_schema]
+description = "首屏通知设置；未提供的字段保持不变。"
+title = "NotificationSettingsUpdate"
+type = "object"
+
+[entries.input_schema.properties.boundary_notify]
+anyOf = [
+    { type = "boolean" },
+    { type = "null" },
+]
+title = "Boundary Notify"
+
+[entries.input_schema.properties.failure_profile]
+anyOf = [
+    { maxLength = 16, type = "string" },
+    { type = "null" },
+]
+title = "Failure Profile"
+
+[entries.input_schema.properties.final_reply_completion]
+anyOf = [
+    { type = "boolean" },
+    { type = "null" },
+]
+title = "Final Reply Completion"
+
+[entries.input_schema.properties.final_reply_mode]
+anyOf = [
+    { maxLength = 16, type = "string" },
+    { type = "null" },
+]
+title = "Final Reply Mode"
+
+[entries.input_schema.properties.voice]
+anyOf = [
+    { type = "boolean" },
+    { type = "null" },
+]
+title = "Voice"
+
+[[entries]]
+id = "settings_set_roots"
+
+[entries.name]
+"$i18n" = "entry.settings_set_roots.name"
+default = "保存目录声明"
+
+[entries.description]
+"$i18n" = "entry.settings_set_roots.description"
+default = "把「这些目录里的会话是我自己开的」写进配置。声明后，高危通知的主语会显示「你自己开的 Agent 会话」，而不是「发起者未知」。空列表等于撤销声明。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties.roots]
+type = [
+    "array",
+    "null",
+]
+
+[[entries]]
+id = "settings_set_speak"
+
+[entries.name]
+"$i18n" = "entry.settings_set_speak.name"
+default = "保存播报方式"
+
+[entries.description]
+"$i18n" = "entry.settings_set_speak.description"
+default = "切换播报是只出文字，还是让猫娘用她自己的话复述一遍。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties.speak]
+default = false
+type = "boolean"
+
+[[entries]]
+id = "settings_set_voice"
+
+[entries.name]
+"$i18n" = "entry.settings_set_voice.name"
+default = "保存语音提醒"
+
+[entries.description]
+"$i18n" = "entry.settings_set_voice.description"
+default = "跑完 / 出事 / 在等这三类通知要不要让猫娘念出来。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties.voice]
+default = true
+type = "boolean"
+
+[[entries]]
+id = "speak_test"
+
+[entries.name]
+"$i18n" = "entry.speak_test.name"
+default = "让她念一句"
+
+[entries.description]
+"$i18n" = "entry.speak_test.description"
+default = "把一段文字用她的声音念出来，同时发一条精确文字留底。用来验证语音链，也是唯一能推任意文本的入口。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties.text]
+default = ""
+type = "string"
+
+[[entries]]
+id = "status"
+
+[entries.name]
+"$i18n" = "entry.status.name"
+default = "插件状态"
+
+[entries.description]
+"$i18n" = "entry.status.description"
+default = "返回同桌猫自身状态（运行时长 / 阶段 / 适配器就绪情况）。Agent 观测在后台每 3 秒轮询中进行，用 scan_now 可立即触发一次。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties]
+
+[[entries]]
+id = "view_probe"
+
+[entries.name]
+"$i18n" = "entry.view_probe.name"
+default = "AgentHUD 视图探针"
+
+[entries.description]
+"$i18n" = "entry.view_probe.description"
+default = "在 AgentHUD 的插件内容页签里弹一张假审批卡（允许 / 拒绝 / 关掉），用来验证 ctx.create_view：视图能不能弹出、按钮回调能不能拿到 args 并改卡片。不对应任何真实请求，点哪个都不影响 Claude Code。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties]
+
+[[entries]]
+id = "view_probe_close"
+
+[entries.name]
+"$i18n" = "entry.view_probe_close.name"
+default = "关掉探针视图"
+
+[entries.description]
+"$i18n" = "entry.view_probe_close.description"
+default = "视图探针上「关掉」的落点：结束这次显示实例，验证 close 之后的 update 不会把视图重新拉出来。"
+
+[entries.input_schema]
+required = [
+    "probe_id",
+]
+type = "object"
+
+[entries.input_schema.properties.probe_id]
+type = "string"
+
+[[entries]]
+id = "view_probe_decide"
+
+[entries.name]
+"$i18n" = "entry.view_probe_decide.name"
+default = "探针按钮回调"
+
+[entries.description]
+"$i18n" = "entry.view_probe_decide.description"
+default = "视图探针上「允许 / 拒绝」的落点：把收到的参数原样回显到同一张视图上。正常不会手动调用它。"
+
+[entries.input_schema]
+required = [
+    "probe_id",
+    "decision",
+]
+type = "object"
+
+[entries.input_schema.properties.decision]
+type = "string"
+
+[entries.input_schema.properties.probe_id]
+type = "string"

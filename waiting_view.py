@@ -151,19 +151,28 @@ section { padding: 8px; font-size: 13px; line-height: 1.4; max-width: 100%;
 .session.expanded { max-height: 360px; overflow: auto;
                     scrollbar-gutter: stable; }
 .session.collapsed { padding: 5px 9px; }
-.session.collapsed:not(details) { display: flex; align-items: center; gap: 8px; }
-.session.collapsed > summary { display: flex; align-items: center; gap: 8px;
-                               width: 100%; min-width: 0; }
-.session.collapsed .who { margin: 0; flex: 0 1 auto; min-width: 0; }
-.session.collapsed .meta { margin: 0; flex: 1 1 120px; min-width: 0;
-                           text-align: right; overflow: hidden;
-                           text-overflow: ellipsis; white-space: nowrap; }
-.manage-menu > summary { cursor: pointer; list-style: none; position: relative; }
+.session.collapsed.manage-menu:not(details) { display: flex; align-items: center; gap: 8px; }
+.session.collapsed > .capsule { width: 100%; min-width: 0; }
+.session.collapsed .manage { display: none; }
+.capsule > .who, .session > .who { margin-bottom: 2px; }
+.status-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+               min-width: 0; margin: 0 0 2px; }
+.status-line .activity { min-width: 0; overflow-wrap: anywhere;
+                         color: var(--neko-popup-text, #333); font-size: 12px; }
+.capsule > .meta, .session > .meta { margin: 0; min-width: 0;
+                                     overflow: visible; text-overflow: clip;
+                                     white-space: normal; overflow-wrap: anywhere;
+                                     color: var(--neko-popup-text-sub, #666);
+                                     font-size: 12px; }
+.manage-menu > .capsule { cursor: pointer; list-style: none; position: relative;
+                         display: flex; flex-direction: column; align-items: stretch;
+                         gap: 0; padding-right: 14px; }
+.capsule-chevron { position: absolute; top: 1px; right: 3px; display: inline-block;
+                   font-size: 11px; line-height: 1; pointer-events: none;
+                   opacity: .65; color: var(--neko-popup-text-sub, #888); }
 .capsule-toggle { position: absolute; inset: 0; width: 100%; height: 100%;
                   padding: 0; border: 0; background: transparent; cursor: pointer; }
-.manage-menu > summary::-webkit-details-marker { display: none; }
-.manage-menu > summary::marker { content: ""; }
-.manage-menu[open] > summary { margin-bottom: 4px; }
+.manage-menu.expanded > .capsule { margin-bottom: 4px; }
 .session.waiting { border-color: var(--neko-popup-accent, #2a7bc4); }
 .session.error { border-color: var(--neko-popup-error, #dc2626); }
 .session.done { border-color: var(--neko-popup-border-color, #a1a1aa);
@@ -740,17 +749,17 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
             status == "stopped" and stopped_at and stopped_at > 0
             and now - float(stopped_at) > retention[close_cause])
         if not rows and (stopped_expired or stale_text_waiting
-                         or (status in ("idle", "done")
+                         or (status == "idle"
                              and background_status in {
                                  BACKGROUND_UNOBSERVED, BACKGROUND_CLEAR,
                              }
                              and elapsed > IDLE_AFTER_SECONDS)):
-            # 什么都不做的会话不占版面。**但 grace 期内的 done 要留**——
-            # 那 300 秒就是"完成后还能看见一会儿"，不需要另造计时器。
+            # 从没跑过的空闲会话不占版面；已停下来（done）保留到用户
+            # 手动关闭，避免卡片在后端过期后宿主仍显示无法操作的旧视图。
             continue
         cards.append(SessionCard(
             agent=key[0], session=key[1], status=status, elapsed=elapsed,
-            summary=_round_summary(state), approvals=rows,
+            summary="", approvals=rows,
             workspace=str(getattr(state, "workspace", "") or ""),
             doing=_doing_now(state),
             resume=_resume_command(key[0], key[1]),
@@ -850,12 +859,8 @@ def _doing_now(state: object) -> str:
             labels.add(activity_label(kind))
     if labels:
         return "正在" + "、".join(sorted(labels))
-    # running 是状态机已确认的在跑信号；没有未闭环工具调用时只给保守的
-    # 当前任务描述，不借用 round_kinds 冒充“此刻正在做”。
-    light = getattr(state, "light", "")
-    light = str(getattr(light, "value", light) or "")
-    if light == "running":
-        return "正在处理当前任务"
+    # 没有未闭环调用时，具体活动未知。状态徽标已经表达“运行中”，
+    # 不再用“正在处理当前任务”重复状态，也不借用历史类别冒充此刻动作。
     return ""
 
 
@@ -875,15 +880,6 @@ def _resume_command(agent: str, session: str) -> str:
     if "claude" not in (agent or "").lower():
         return ""
     return f"claude --resume {session}"
-
-
-def _round_summary(state: object) -> str:
-    """普通视图只报确定状态；工具统计不进入任务卡。"""
-    light = str(getattr(getattr(state, "light", ""), "value",
-                        getattr(state, "light", "")) or "")
-    if light == "idle" and int(getattr(state, "rounds", 0) or 0) > 0:
-        return "已停下来，等你继续"
-    return ""
 
 
 def _elapsed(seconds: float) -> str:
@@ -1032,6 +1028,35 @@ def _project_name(path: str) -> str:
     return text.rsplit("/", 1)[-1].strip() if text else ""
 
 
+def _capsule_detail(card: SessionCard) -> str:
+    """第三行只放确定、可读的状态说明；宁可换行，不用省略号藏信息。"""
+    if card.status == "done":
+        return f"最近动静 {_elapsed(card.elapsed)}前" if card.elapsed else "刚刚结束"
+    if card.summary:
+        return card.summary
+    if card.waiting_kind == "plan_review":
+        return "计划已写好 · 回到 Claude Code 审阅"
+    if card.waiting_kind == "question":
+        return "有问题 · 回到 Claude Code 回答"
+    if card.approvals:
+        return "打开任务卡查看审批选项"
+    if card.background_stale:
+        return "超过静默时限，后台状态未确认；不会自动判定结束"
+    if card.background_status == BACKGROUND_ACTIVE:
+        return "后台任务仍在运行"
+    if card.background_status == BACKGROUND_SCHEDULED:
+        return "会话正在等待定时唤醒"
+    if card.background_status == BACKGROUND_UNKNOWN:
+        return "Claude 未提供可确认的结束状态"
+    if card.status == "error":
+        return "需要查看错误详情"
+    if card.status == "stopped":
+        return "会话已关闭"
+    if card.status == "idle":
+        return "尚未开始任务"
+    return ""
+
+
 def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
     label, css = _STATUS.get(card.status, _STATUS["idle"])
     if card.status == "waiting":
@@ -1052,82 +1077,38 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
     if project and card.agent:
         who += f" · {html.escape(card.agent)}"
 
+    pending = f"{len(card.approvals)} 个待审批" if card.approvals else ""
+    real_high_risk = _has_high_risk(card)
+    all_dry = bool(card.approvals) and all(row.dry_run for row in card.approvals)
+    all_missing = bool(card.approvals) and all(row.target_missing for row in card.approvals)
+    if real_high_risk:
+        risk_badge = '<span class="badge risk">建议拒绝</span>'
+    elif all_dry:
+        risk_badge = '<span class="badge done">只预览</span>'
+    elif all_missing:
+        risk_badge = '<span class="badge done">提交时不存在</span>'
+    elif any(row.opaque_target or row.uncertain for row in card.approvals):
+        risk_badge = '<span class="badge wait">先确认</span>'
+    elif any(not row.dry_run and not row.target_missing for row in card.approvals):
+        risk_badge = '<span class="badge wait">需确认</span>'
+    else:
+        risk_badge = ""
+    activity = f'<span class="activity">{html.escape(card.doing)}</span>' if card.doing else ""
+    pending_html = f'<span class="pending">{pending}</span>' if pending else ""
+    detail = _capsule_detail(card)
+    content = (
+        f'<p class="who">{who}</p>'
+        f'<p class="status-line"><span class="badge {css}">{label}</span>'
+        f'{risk_badge}{pending_html}{activity}</p>'
+        + (f'<p class="meta">{html.escape(detail)}</p>' if detail else "")
+    )
+
     if not expanded:
-        # 折叠行：会话 + 状态 + 待审批数 + 一句概括。没有假“点开”按钮——
-        # SDK 视图没有 JS 运行时，展开哪张由后端按风险决定。
-        pending = f" · {len(card.approvals)} 个待审批" if card.approvals else ""
-        real_high_risk = _has_high_risk(card)
-        all_dry = bool(card.approvals) and all(row.dry_run for row in card.approvals)
-        all_missing = bool(card.approvals) and all(row.target_missing for row in card.approvals)
-        if real_high_risk:
-            risk_badge = '<span class="badge risk">建议拒绝</span>'
-        elif all_dry:
-            risk_badge = '<span class="badge done">只预览</span>'
-        elif all_missing:
-            risk_badge = '<span class="badge done">提交时不存在</span>'
-        elif any(row.opaque_target or row.uncertain for row in card.approvals):
-            risk_badge = '<span class="badge wait">先确认</span>'
-        elif any(not row.dry_run and not row.target_missing for row in card.approvals):
-            risk_badge = '<span class="badge wait">需确认</span>'
-        else:
-            risk_badge = ""
-        detail = card.doing or card.summary
-        if (not card.approvals and card.background_stale
-                and card.waiting_kind not in {
-                    "plan_review", "question", "approval",
-                }):
-            detail = "超过静默时限，后台状态未确认；不会自动判定结束"
-        elif (not card.approvals and card.background_status == BACKGROUND_ACTIVE
-                and card.waiting_kind not in {
-                    "plan_review", "question", "approval",
-                }):
-            detail = "后台任务仍在运行"
-            if card.doing:
-                detail += f" · {card.doing}"
-        elif (not card.approvals and card.background_status == BACKGROUND_SCHEDULED
-                and card.waiting_kind not in {
-                    "plan_review", "question", "approval",
-                }):
-            detail = "会话正在等待定时唤醒"
-        elif (not card.approvals and card.background_status == BACKGROUND_UNKNOWN
-                and card.waiting_kind not in {
-                    "plan_review", "question", "approval",
-                }):
-            detail = "Claude 未提供可确认的结束状态"
-        if not detail and card.waiting_kind == "plan_review":
-            detail = "计划已写好 · 回到 Claude Code 审阅"
-        elif not detail and card.waiting_kind == "question":
-            detail = "有问题 · 回到 Claude Code 回答"
-        summary = f" · {html.escape(detail)}" if detail else ""
-        content = (
-            f'<p class="who">{who}<span class="badge {css}">{label}</span>'
-            f'{risk_badge}<span class="pending">{pending}</span></p>'
-            f'<p class="meta">{summary.lstrip(" ·")}</p>'
-        )
         if card.manageable:
-            return (f'<details class="session collapsed manage-menu {css}">'
-                    f'{_card_summary(card, content)}{_manage_html(card)}</details>')
+            return (f'<div class="session collapsed manage-menu {css}">'
+                    f'{_card_summary(card, content, expanded=False)}{_manage_html(card)}</div>')
         return f'<div class="session collapsed {css}">{content}</div>'
 
-    meta = []
-    if card.elapsed:
-        meta.append(f"最近动静 {_elapsed(card.elapsed)}前")
-    if card.summary:
-        meta.append(card.summary)
-    if (not card.approvals
-            and card.waiting_kind not in {"plan_review", "question", "approval"}):
-        if card.background_stale:
-            meta.append("超过静默时限，后台状态未确认；不会自动判定结束")
-        elif card.background_status == BACKGROUND_ACTIVE:
-            meta.append("后台任务仍在运行")
-        elif card.background_status == BACKGROUND_SCHEDULED:
-            meta.append("会话正在等待定时唤醒")
-        elif card.background_status == BACKGROUND_UNKNOWN:
-            meta.append("Claude 未提供可确认的结束状态")
-    meta_html = (f'<p class="meta">{html.escape(" · ".join(meta))}</p>'
-                 if meta else "")
-    doing_html = (f'<p class="doing">{html.escape(card.doing)}</p>'
-                  if card.doing else "")
     guidance_html = ""
     if card.status == "waiting" and card.waiting_kind == "plan_review":
         if card.approvals:
@@ -1166,24 +1147,24 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
         risk_html = '<div class="notice-banner">风险提示：请先确认。</div>'
     else:
         risk_html = ""
-    header = (f'<p class="who">{who}'
-              f'<span class="badge {css}">{label}</span></p>')
-    content = (f"{risk_html}{doing_html}{guidance_html}{meta_html}{where_html}"
-               f"{diagnostics_html}{asks}")
+    body = f"{risk_html}{guidance_html}{where_html}{diagnostics_html}{asks}"
     if card.manageable:
-        return (f'<details class="session expanded manage-menu {css}" open>'
-                f'{_card_summary(card, header)}{content}{_manage_html(card)}</details>')
-    return f'<div class="session expanded {css}">{header}{content}</div>'
+        return (f'<div class="session expanded manage-menu {css}">'
+                f'{_card_summary(card, content, expanded=True)}{body}{_manage_html(card)}</div>')
+    return f'<div class="session expanded {css}">{content}{body}</div>'
 
 
-def _card_summary(card: SessionCard, content: str) -> str:
+def _card_summary(card: SessionCard, content: str, *,
+                   expanded: bool) -> str:
     if not card.manageable:
-        return f"<summary>{content}</summary>"
+        return content
     toggle_id = _card_action_id(card, "toggle")
+    chevron = "⌃" if expanded else "⌄"
     return (
-        f'<summary>{content}<button type="button" class="capsule-toggle" '
-        f'data-neko-action="{toggle_id}" aria-label="展开或收起任务卡"></button>'
-        '</summary>'
+        f'<div class="capsule">{content}'
+        f'<span class="capsule-chevron" aria-hidden="true">{chevron}</span>'
+        f'<button type="button" class="capsule-toggle" '
+        f'data-neko-action="{toggle_id}" aria-label="展开或收起任务卡"></button></div>'
     )
 
 

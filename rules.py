@@ -200,6 +200,9 @@ class RuleHit(AttributionFields):
     # 而截在中间的 `--exclude=…` 恰好是判断"值不值得说"的关键。
     # 默认空串：失败类 / 下派类没有命令。
     command: str = Field(default="", description="完整命令原文；非命令类规则为空")
+    # 仅内存关联审批卡；排除序列化与 repr，不进入播报、审查或日志。
+    tool_use_id: str = Field(default="", exclude=True, repr=False,
+                             description="源工具调用 ID，仅用于精确关联审批卡")
     dry_run: bool = Field(default=False, description="是否仅为 Git clean 只读预览")
     # 解析不确定性只约束自动放行，不约束播报；命中规则仍要让人看见。
     uncertain: bool = Field(default=False, description="命令是否存在解析不确定性")
@@ -367,6 +370,7 @@ def evaluate_delete_segments(command: str, *, agent: str = "", session: str = ""
                           f"|{index}|{_fingerprint(segment)}"),
             command_length=command_length(command),
             command=command,
+            tool_use_id=str(getattr(source, "tool_use_id", "") or ""),
             dry_run=dry_run,
             uncertain=bool(reasons),
             uncertainty_reasons=reasons,
@@ -488,6 +492,7 @@ def evaluate_delete(command: str, *, agent: str = "", session: str = "",
         coalesce_key=f"{RULE_DELETE}|{session}|{agent}|{matched}|{_fingerprint(command)}",
         command_length=command_length(command),
         command=command,
+        tool_use_id=str(getattr(source, "tool_use_id", "") or ""),
         **_attribution_of(source),
     )
 

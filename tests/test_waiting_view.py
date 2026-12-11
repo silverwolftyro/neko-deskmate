@@ -116,9 +116,9 @@ def test_a_session_only_in_the_snapshot_still_shows() -> None:
 
 def test_idle_and_stale_sessions_drop_off() -> None:
     """闲着又久没动静的会话不占版面。"""
-    fresh = _session(session="fresh", light="idle", age=10)
+    fresh = _session(session="fresh", light="idle", age=10, rounds=0)
     stale = _session(session="stale", light="idle",
-                     age=IDLE_AFTER_SECONDS + 60)
+                     age=IDLE_AFTER_SECONDS + 60, rounds=0)
     cards = _cards(sessions=[fresh, stale])
     assert [c.session for c in cards] == ["fresh"]
 
@@ -645,11 +645,14 @@ def test_parallel_tools_are_listed_as_human_activities() -> None:
     assert card.doing == "正在修改文件、执行命令、查阅文件"
 
 
-def test_running_without_open_actions_keeps_a_conservative_caption() -> None:
-    """没有未闭环调用时只说明正在处理当前任务，不编造具体工具。"""
+def test_running_without_open_actions_does_not_repeat_status() -> None:
+    """没有未闭环调用时只保留状态徽标，不编造活动也不重复“运行中”。"""
     card = _cards(sessions=[_session(open_actions={})])[0]
-    assert card.doing == "正在处理当前任务"
-    assert "正在处理当前任务" in build_waiting_html(_state([card]))
+    assert card.doing == ""
+    markup = build_waiting_html(_state([card]))
+    assert "运行中" in markup
+    assert "正在处理当前任务" not in markup
+    assert "最近动静" not in markup
 
 
 def test_waiting_without_open_actions_does_not_claim_running_work() -> None:
@@ -715,18 +718,17 @@ def test_a_finished_round_is_labelled_done_not_idle() -> None:
     assert "闲着" in build_waiting_html(_state([never]))
 
 
-def test_a_done_card_survives_the_grace_window() -> None:
-    """grace 期内的「已停下来」必须留着——那 300 秒就是"完成后还看得见一会儿"。
-
-    不需要另造一套计时器：``IDLE_AFTER_SECONDS`` 本来就是干这个的。
-    """
+def test_a_done_card_remains_manageable_after_the_grace_window() -> None:
+    """「已停下来」保留到用户手动关闭，不能在后端静默过期。"""
     fresh = _cards(sessions=[_session(light="idle", rounds=2,
                                       age=IDLE_AFTER_SECONDS - 1)])[0]
     assert fresh.status == "done"
 
     stale = _cards(sessions=[_session(light="idle", rounds=2,
                                       age=IDLE_AFTER_SECONDS + 1)])
-    assert stale == ()
+    assert len(stale) == 1
+    assert stale[0].status == "done"
+    assert stale[0].manageable
 
 
 def test_the_new_fields_participate_in_the_signature() -> None:

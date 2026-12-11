@@ -320,6 +320,20 @@ def test_delete_carries_attribution_from_source(tmp_path) -> None:
     assert hit.delegated_to is None
 
 
+def test_delete_tool_use_id_is_memory_only_and_survives_merge() -> None:
+    source = _source(tool_use_id="tool-1", command="rm -rf build/a; rm -rf build/b")
+    hits = evaluate_delete_segments(
+        source.command, agent=source.agent, session=source.session,
+        ts=source.ts, source=source,
+    )
+    assert hits and all(hit.tool_use_id == "tool-1" for hit in hits)
+    assert "tool-1" not in repr(hits[0])
+    assert "tool_use_id" not in hits[0].model_dump()
+    merged = merge_multi_delete(hits)
+    assert len(merged) == 1
+    assert merged[0].tool_use_id == "tool-1"
+
+
 def test_failure_carries_attribution_from_source(tmp_path) -> None:
     source = attribute(_source(event="error", tool=None, command=None,
                                working_directory=str(tmp_path / "N.E.K.O"),

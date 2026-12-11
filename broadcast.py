@@ -38,6 +38,7 @@ from .redact import redact
 from .rules import (
     RULE_DELEGATION,
     RULE_DELETE,
+    RULE_FAILURE,
     SEVERITY_CRITICAL,
     SEVERITY_INFO,
     SEVERITY_NOTICE,
@@ -323,6 +324,62 @@ def render_text(hit: RuleHit, *, with_detail: bool = True) -> str:
     return f"{label}{_glue(_subject(hit), body)}{_locator(hit)}"
 
 
+_SAFE_ACTOR_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def _safe_actor_name(value: str) -> str:
+    """口播主体只接受名字字符，其余一律回退，不把转译文本当台词。"""
+    text = str(value or "")
+    return text if _SAFE_ACTOR_RE.fullmatch(text) else "它"
+
+
+def _spoken_subject(hit: RuleHit) -> str:
+    executor = _safe_actor_name(hit.executor or hit.agent or UNKNOWN_EXECUTOR)
+    delegated = hit.delegated_to
+    if delegated and not _SAFE_ACTOR_RE.fullmatch(str(delegated)):
+        delegated = None
+    return describe_actor(
+        executor=executor,
+        delegated_to=delegated,
+        requester=hit.requester,
+        requester_evidence=hit.requester_evidence,
+        rule=hit.rule,
+    )
+
+
+def _spoken_fact(hit: RuleHit) -> str:
+    """从结构化规则字段生成固定事实；不读 summary / command / 定位字段。"""
+    if hit.rule == RULE_DELETE:
+        fact = ("检测到 Git clean 只读预览命令" if hit.dry_run
+                else "检测到删除文件命令")
+    elif hit.rule == RULE_FAILURE:
+        status = str(hit.matched or "")
+        fact = (f"检测到模型请求失败（状态 {status}）"
+                if status.isascii() and status.isdigit() and len(status) <= 3
+                else "检测到模型请求失败")
+    elif hit.rule == RULE_DELEGATION:
+        fact = "检测到任务下派"
+    else:
+        fact = "检测到异常事件"
+    if hit.uncertain:
+        fact += "，解析不确定"
+    return fact
+
+
+def render_spoken_text(hit: RuleHit) -> str:
+    """规则 respond 专用：只说严重度、安全归因与确定事件事实。
+
+    精确命令、路径、会话定位继续由 ``render_text`` 的 blind 留底和卡片承担，
+    不得进入带工具权限的模型回合。
+    """
+    label = SEVERITY_LABEL.get(hit.severity, SEVERITY_LABEL[SEVERITY_INFO])
+    fact = _spoken_fact(hit)
+    if _hedged(hit):
+        executor = _safe_actor_name(hit.executor or hit.agent or UNKNOWN_EXECUTOR)
+        return f"{label}{fact}，发起者未知，由 {executor} 执行"
+    return f"{label}{_glue(_spoken_subject(hit), fact)}"
+
+
 class Broadcaster:
     """把 RuleHit 播出去。``push`` 由插件注入，便于单测时换成记录桩。"""
 
@@ -335,12 +392,14 @@ class Broadcaster:
         coalescer: Any = None,
         log_commands: bool = False,
         speak: bool = False,
+        detail_card_resolver: Callable[[RuleHit], str | None] | None = None,
     ) -> None:
         self._push = push
         self._logger = logger
         self._source = source
         self._coalescer = coalescer
         self._log_commands = log_commands
+        self._detail_card_resolver = detail_card_resolver
         # 「让猫娘说一说」。False = ai_behavior="blind"（只出文字，角色不开口），
         # True = "respond"（主模型接一轮，用她自己的话复述）。
         # **默认 False**：这是插件一直的行为，改成默认开会让每个用户
@@ -443,6 +502,15 @@ class Broadcaster:
             hit = kept
 
         text = render_text(hit)
+        if hit.rule == RULE_DELETE and self._detail_card_resolver is not None:
+            try:
+                card_id = self._detail_card_resolver(hit)
+            except Exception as exc:  # noqa: BLE001 - detail handoff must fail safe
+                card_id = None
+                self._logger.warning(
+                    "规则详情卡关联失败（%s），保留完整播报", type(exc).__name__)
+            if card_id:
+                text = f"{render_spoken_text(hit)}；详情见审批卡"
         command_length = getattr(hit, "command_length", None)
         behavior, reservation, previous = self.reserve_ai_behavior()
         if behavior != "respond":
@@ -472,15 +540,10 @@ class Broadcaster:
             # 具体删什么是用户眼睛的事——而 2026-11-26 真机早就教过我们
             # 路径不该进她嘴里（用户原话：「特别是直接读路径，那个更不应该」）。
             #
-            # 用户那半边**不降级**：blind 那条照旧带原文上屏。
-            # 单发一条、把两边都改成无命令版本是更省事的做法，但那等于
-            # 让"开猫娘复述"这个选项顺手吞掉用户最需要看的那行。
-            spoken_text = render_text(hit, with_detail=False)
-            if hit.rule == RULE_DELETE:
-                # 规则命中发生在工具调用观测时，不等于已经确认删除成功。
-                # 给复述模型的句式必须保留这个区别，避免 YUI 把"检测到命令"
-                # 说成"已经删了个文件"。
-                spoken_text = spoken_text.replace("删除文件", "检测到删除文件命令", 1)
+            # 用户那半边**不降级**：有精确关联的待决审批卡时，blind 只指
+            # 向卡片；没有卡或关联失败时，上面仍保留完整原文上屏。
+            # 模型侧只接收固定事件事实，连 locator 也不进入带工具权限的回合。
+            spoken_text = render_spoken_text(hit)
             spoken = push_text(
                 self._push, spoken_text,
                 source=self._source,
@@ -878,9 +941,9 @@ def speak(push: Callable[..., dict], text: str, *, source: str, logger: Any,
     （念那条跳过）——用来在没配 key 时优雅降级：红线 3 是零 key 只跑 L0，
     而 ``respond`` 要主模型接一轮。
 
-    ``keep`` 是**留底那条**的文字，默认等于 ``text``。分开用的场合：
-    念的是一句短话（"跑完了，2 步"），留底的却是完整精确记录（带路径、
-    会话 id、分类计数）——后者能复制能查，但不该念出来。
+    ``text`` 必须是安全的事件事实，不得传入命令原文、工作目录、会话 ID 或
+    未经验证的自由文本。``keep`` 是**留底那条**的精确记录，默认等于 ``text``；
+    需要保留路径、会话 id、分类计数或命令细节时，只放 ``keep``，不上台词。
     2026-11-26 真机：她把整条通知原文念了一遍，路径和会话 UUID 全在
     语音里。用户原话：「他把这句话读出来了，他真就读出来了」
     「特别是直接读路径，那个更不应该」。
@@ -932,7 +995,7 @@ def speak(push: Callable[..., dict], text: str, *, source: str, logger: Any,
     # ② 再发留底。精确文字永远靠这条，语音只能算附赠。
     kept = push_text(
         push, record, source=source, priority=priority, logger=logger,
-        tag=tag, ai_behavior="blind",
+        tag=tag, ai_behavior="blind", log_content=log_content,
     )
     # 念成功了才记。**这条是 0.6.15 漏的**：``push_text`` 只在失败时记日志，
     # 而 ``broadcast_notice`` 早在 0.6.14 就补了成功那一行

@@ -1305,14 +1305,17 @@ def test_the_parent_count_is_unchanged_by_the_new_dimension() -> None:
     assert right.rounds == left.rounds
 
 
-def test_a_subagent_boundary_does_not_put_the_parent_to_wait() -> None:
-    """子代理回合结束只记活动，不把父会话改成等你输入。"""
+@pytest.mark.parametrize("role", [Role.BOUNDARY, Role.WAITING])
+def test_a_subagent_boundary_does_not_put_the_parent_to_wait(role: Role) -> None:
+    """子代理回合结束只记活动，不推进父会话完成时钟或改成等你输入。"""
     tracker = ProgressTracker()
     tracker.feed(_action(at=T0, action_id="parent", kind="Bash"))
-    tracker.feed(_sig(Role.BOUNDARY, at=T0 + 1, subagent_id="aa11bb22"))
+    tracker.feed(_sig(role, at=T0 + 1, subagent_id="aa11bb22"))
     state = tracker.state_of("some-agent", "s1")
     assert state is not None
     assert state.light.value == "running"
+    assert state.last_event_at == T0
+    assert state.last_activity_at == T0
     assert state.subagent_seen["aa11bb22"] == T0 + 1
 
 

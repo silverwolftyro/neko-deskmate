@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import inspect
 from pathlib import Path
+from types import SimpleNamespace
 
 from plugin.plugins.agent_deskmate import (
     approval,
@@ -14,6 +15,8 @@ from plugin.plugins.agent_deskmate import (
     approval_store,
     broadcast,
     commands,
+    delivery,
+    observation_pipeline,
     redact,
     waiting_view,
 )
@@ -158,3 +161,116 @@ def test_second_cut_definitions_are_not_duplicated_in_approval() -> None:
     }
     moved = set(MOVED_POLICY_CALLABLES + MOVED_STORE_CALLABLES + MOVED_HTTP_CALLABLES)
     assert not defined.intersection(moved)
+
+
+MOVED_DELIVERY_CALLABLES = (
+    "_speak_notice",
+    "_should_speak",
+    "_prune_pending_jobs",
+    "_PushJob",
+    "_deliver_notice",
+    "_NoticeJob",
+)
+
+
+def test_old_entry_point_imports_are_the_same_delivery_objects() -> None:
+    import plugin.plugins.agent_deskmate as entry_point
+
+    for name in MOVED_DELIVERY_CALLABLES:
+        assert getattr(entry_point, name) is getattr(delivery, name)
+    assert entry_point.SOURCE is delivery.SOURCE
+    assert entry_point.SPOKEN_ROLES is delivery.SPOKEN_ROLES
+    assert entry_point.MAX_PENDING_PUSHES == delivery.MAX_PENDING_PUSHES
+    assert entry_point.PUSH_JOB_TTL_SECONDS == delivery.PUSH_JOB_TTL_SECONDS
+
+
+def test_delivery_callable_signatures_stay_compatible() -> None:
+    import plugin.plugins.agent_deskmate as entry_point
+
+    for name in MOVED_DELIVERY_CALLABLES:
+        assert inspect.signature(getattr(entry_point, name)) == inspect.signature(
+            getattr(delivery, name)
+        )
+
+
+def test_delivery_definitions_are_not_duplicated_in_entry_point() -> None:
+    import plugin.plugins.agent_deskmate as entry_point
+
+    tree = ast.parse(Path(entry_point.__file__).read_text(encoding="utf-8"))
+    defined = {
+        node.name
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+    assert not defined.intersection(MOVED_DELIVERY_CALLABLES)
+
+
+def test_delivery_does_not_import_the_entry_point() -> None:
+    tree = ast.parse(Path(delivery.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}
+        elif isinstance(node, ast.Import):
+            assert all(alias.name != "plugin.plugins.agent_deskmate" for alias in node.names)
+
+
+def test_old_entry_point_exports_are_the_same_observation_objects() -> None:
+    import plugin.plugins.agent_deskmate as entry_point
+
+    assert entry_point.ObservationDeps is observation_pipeline.ObservationDeps
+    assert entry_point.run_observation_pipeline is observation_pipeline.run_observation_pipeline
+
+
+def test_observation_pipeline_signature_stays_compatible() -> None:
+    import plugin.plugins.agent_deskmate as entry_point
+
+    assert inspect.signature(entry_point.run_observation_pipeline) == inspect.signature(
+        observation_pipeline.run_observation_pipeline
+    )
+
+
+def test_entry_point_poll_once_is_only_a_thin_delegate() -> None:
+    import plugin.plugins.agent_deskmate as entry_point
+
+    tree = ast.parse(Path(entry_point.__file__).read_text(encoding="utf-8"))
+    cls = next(node for node in tree.body
+               if isinstance(node, ast.ClassDef) and node.name == "AgentDeskmatePlugin")
+    poll = next(node for node in cls.body
+                if isinstance(node, ast.FunctionDef) and node.name == "_poll_once")
+    assert len(poll.body) == 2  # docstring + return
+    returned = poll.body[1]
+    assert isinstance(returned, ast.Return)
+    assert isinstance(returned.value, ast.Call)
+    assert isinstance(returned.value.func, ast.Name)
+    assert returned.value.func.id == "run_observation_pipeline"
+
+
+def test_observation_pipeline_does_not_import_the_entry_point() -> None:
+    tree = ast.parse(Path(observation_pipeline.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}
+        elif isinstance(node, ast.Import):
+            assert all(alias.name != "plugin.plugins.agent_deskmate" for alias in node.names)
+
+
+def test_observation_deps_keep_runtime_patch_seams() -> None:
+    fields = set(observation_pipeline.ObservationDeps.__dataclass_fields__)
+    assert {
+        "hits_for_event", "broadcast_reviewer", "resolve_model_config", "time",
+        "event_order_max", "event_order_grace_seconds", "event_dedup_max",
+        "event_state_fed", "event_state_done", "max_broadcast_per_tick",
+        "max_pending_pushes",
+    } <= fields
+
+
+def test_subagent_boundaries_are_isolated_but_tool_actions_remain_visible() -> None:
+    for event_name in ("turn_end", "waiting_input", "waiting"):
+        assert observation_pipeline._is_subagent_boundary(SimpleNamespace(
+            event=event_name, sidechain=True, subagent_id=""))
+        assert observation_pipeline._is_subagent_boundary(SimpleNamespace(
+            event=event_name, sidechain=False, subagent_id="child"))
+    assert not observation_pipeline._is_subagent_boundary(SimpleNamespace(
+        event="turn_end", sidechain=False, subagent_id=""))
+    assert not observation_pipeline._is_subagent_boundary(SimpleNamespace(
+        event="tool_use", sidechain=True, subagent_id="child"))

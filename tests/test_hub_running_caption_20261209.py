@@ -20,11 +20,14 @@ def _card(state):
     return session_cards(approvals=[], sessions=[state], now=NOW)[0]
 
 
-def test_running_caption_is_present_in_collapsed_and_expanded_views() -> None:
+def test_running_without_known_action_does_not_repeat_status() -> None:
     card = _card(_session())
-    assert card.doing == "正在处理当前任务"
-    assert "正在处理当前任务" in _session_html(card)
-    assert "正在处理当前任务" in _session_html(card, expanded=True)
+    assert card.doing == ""
+    for expanded in (False, True):
+        markup = _session_html(card, expanded=expanded)
+        assert "运行中" in markup
+        assert "正在处理当前任务" not in markup
+        assert "最近动静" not in markup
 
 
 def test_known_tool_keeps_its_specific_human_label() -> None:
@@ -40,9 +43,10 @@ def test_unknown_tool_never_leaks_raw_kind() -> None:
     assert kind not in card.doing
 
 
-def test_malformed_open_actions_fall_back_to_confirmed_running_state() -> None:
+def test_malformed_open_actions_do_not_invent_an_activity() -> None:
     card = _card(_session(open_actions={"a": None, "b": ()}))
-    assert card.doing == "正在处理当前任务"
+    assert card.doing == ""
+    assert "正在处理当前任务" not in _session_html(card)
 
 
 def test_background_active_caption_remains_specific() -> None:

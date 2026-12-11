@@ -54,6 +54,7 @@ class _BatchSource:
 
 class _Host:
     _ensure_watchers = AgentDeskmatePlugin._ensure_watchers
+    _detail_card_for_hit = AgentDeskmatePlugin._detail_card_for_hit
     _poll_source = AgentDeskmatePlugin._poll_source
     _poll_once = AgentDeskmatePlugin._poll_once
     _final_reply_capture_enabled = AgentDeskmatePlugin._final_reply_capture_enabled

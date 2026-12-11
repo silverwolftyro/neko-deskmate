@@ -66,11 +66,13 @@ def _boundary(at: float) -> Signal:
                   workspace=WD, at=at, source_type="assistant")
 
 
-def _event(at: float, event_id: str = "e1") -> UnifiedEvent:
+def _event(at: float, event_id: str = "e1", *, sidechain: bool = False,
+           subagent_id: str = "") -> UnifiedEvent:
     return UnifiedEvent(
         agent="claude-code", session="s1", event="turn_end", tool=None,
         ts=datetime.fromtimestamp(at, timezone.utc).isoformat(),
-        event_id=event_id, source_type="assistant",
+        event_id=event_id, source_type="assistant", sidechain=sidechain,
+        subagent_id=subagent_id,
     )
 
 
@@ -145,7 +147,7 @@ def test_empty_or_oversized_summary_falls_back_once(result: str) -> None:
     assert tracker.tick(T0 + 100) == []
 
 
-def test_missing_final_reply_retries_once_before_generic_template() -> None:
+def test_missing_final_reply_retries_until_quiet_deadline_then_reports_failure() -> None:
     tracker = _tracker()
     tracker.feed(_action(T0))
     tracker.feed(_boundary(T0 + 1))
@@ -156,11 +158,40 @@ def test_missing_final_reply_retries_once_before_generic_template() -> None:
 
     assert tracker.tick(T0 + 3) == []
     assert _poll(manager, tracker, T0 + 4, _Pool()) == []
+    assert tracker.state_of("claude-code", "s1").completion_summary_status == "retrying"
+    assert _poll(manager, tracker, T0 + 20, _Pool()) == []
+    assert tracker.state_of("claude-code", "s1").completion_summary_status == "retrying"
+    assert _poll(manager, tracker, T0 + 31, _Pool()) == []
     assert tracker.state_of("claude-code", "s1").completion_summary_status == "missed"
     notices = tracker.tick(T0 + 32)
     assert len(notices) == 1
-    assert notices[0].headline.endswith("claude-code 停下来了，等你继续")
+    assert "最终回复未捕获" in notices[0].headline
+    assert "停下来了，等你继续" not in notices[0].headline
     assert tracker.tick(T0 + 100) == []
+
+
+def test_final_reply_arriving_late_in_quiet_window_still_uses_summary() -> None:
+    tracker = _tracker()
+    tracker.feed(_action(T0))
+    tracker.feed(_boundary(T0 + 1))
+    assert tracker.mark_completion_summary_retry(
+        "claude-code", "s1", "claude-code:e1", T0 + 4) is True
+    manager = FinalReplyManager()
+    manager.activate("claude-code:e1", _event(T0 + 1, event_id="claude-code:e1"), tracker, 30.0, completion=True)
+
+    assert _poll(manager, tracker, T0 + 4, _Pool()) == []
+    manager.stage("claude-code:e1", "安静窗后段才落盘的最终回复。", T0 + 20)
+    pool = _Pool()
+    assert _poll(manager, tracker, T0 + 22, pool) == []
+    assert pool.futures == []
+    assert _poll(manager, tracker, T0 + 31, pool) == []
+    assert len(pool.futures) == 1
+    pool.futures[0].set_result("最终回复的完成摘要。")
+    assert _poll(manager, tracker, T0 + 32, pool) == []
+    notices = tracker.tick(T0 + 32)
+    assert len(notices) == 1
+    assert notices[0].kind == "completion_summary"
+    assert notices[0].headline == "最终回复的完成摘要。"
 
 
 def test_tracker_waits_for_manager_retry_even_when_poll_is_delayed() -> None:
@@ -174,9 +205,27 @@ def test_tracker_waits_for_manager_retry_even_when_poll_is_delayed() -> None:
 
     assert tracker.tick(T0 + 10) == []
     assert _poll(manager, tracker, T0 + 10, _Pool()) == []
+    assert tracker.state_of("claude-code", "s1").completion_summary_status == "retrying"
+    assert _poll(manager, tracker, T0 + 31, _Pool()) == []
     notices = tracker.tick(T0 + 32)
     assert len(notices) == 1
-    assert notices[0].headline.endswith("claude-code 停下来了，等你继续")
+    assert "最终回复未捕获" in notices[0].headline
+
+
+@pytest.mark.parametrize("sidechain,subagent_id", [(True, ""), (False, "child")])
+def test_subagent_turn_end_does_not_touch_parent_completion(
+        sidechain: bool, subagent_id: str) -> None:
+    tracker = _tracker()
+    tracker.feed(_action(T0))
+    tracker.feed(_boundary(T0 + 1))
+    manager = FinalReplyManager()
+    manager.activate(
+        "claude-code:child", _event(T0 + 2, "claude-code:child",
+                                    sidechain=sidechain, subagent_id=subagent_id),
+        tracker, 30.0, completion=True)
+    assert manager._completion_retries == {}
+    assert manager._candidates == {}
+    assert tracker.state_of("claude-code", "s1").completion_summary_status == ""
 
 
 def test_gateway_turn_end_does_not_schedule_final_reply_retry() -> None:

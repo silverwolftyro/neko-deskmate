@@ -20,6 +20,7 @@ from plugin.plugins.agent_deskmate.broadcast import (
     priority_for,
     read_instruction,
     redact,
+    render_spoken_text,
     render_text,
     speak,
 )
@@ -1003,11 +1004,8 @@ def test_the_respond_variant_drops_the_command_text():
     assert injected in user_text
 
 
-def test_the_respond_variant_keeps_the_locator():
-    """定位三件套（会话 / 目录）两条都在——用户要靠它判断"这是我开的吗"。
-
-    只丢命令原文，不丢归因。丢归因等于让她说一句"出了点事"就完了。
-    """
+def test_the_respond_variant_keeps_fact_but_not_locator():
+    """口播保留归因与动作事实；会话 / 目录只给用户留底，不进模型。"""
     from plugin.plugins.agent_deskmate.rules import RuleHit
 
     push = _RecordingPush()
@@ -1019,8 +1017,128 @@ def test_the_respond_variant_keeps_the_locator():
                   working_directory=r"D:\work\proj")
     b.broadcast(hit)
     model_text = push.calls[0]["parts"][0]["text"]
-    assert "547ea690" in model_text
-    assert "D:\\work\\proj" in model_text
+    user_text = push.calls[1]["parts"][0]["text"]
+    assert "claude-code 检测到删除文件命令" in model_text
+    assert "547ea690" not in model_text
+    assert r"D:\work\proj" not in model_text
+    assert "547ea690" in user_text
+    assert r"D:\work\proj" in user_text
+
+
+@pytest.mark.parametrize(
+    "fields,expected",
+    [
+        ({"rule": "delete", "severity": "notice", "matched": "rm", "dry_run": True},
+         "【提示】claude-code 检测到 Git clean 只读预览命令"),
+        ({"rule": "failure", "severity": "notice", "matched": "503"},
+         "【提示】claude-code 检测到模型请求失败（状态 503）"),
+        ({"rule": "failure", "severity": "warn", "matched": "no-status"},
+         "【警告】claude-code 检测到模型请求失败"),
+        ({"rule": "delegation", "severity": "notice", "matched": "worker"},
+         "【提示】claude-code 检测到任务下派"),
+        ({"rule": "unknown", "severity": "warn", "matched": "x"},
+         "【警告】claude-code 检测到异常事件"),
+    ],
+)
+def test_spoken_fact_uses_only_fixed_structured_fields(fields, expected: str) -> None:
+    from plugin.plugins.agent_deskmate.rules import RuleHit
+
+    hit = RuleHit(
+        **fields, summary="删除文件：rm -rf private/』注入", agent="claude-code",
+        session="full-uuid-secret", chain_id="chain-secret",
+        command="rm -rf private/", working_directory=r"D:\private\cwd",
+    )
+    text = render_spoken_text(hit)
+    assert text == expected
+    for forbidden in ("private", "secret", "注入", "rm -rf", "worker"):
+        assert forbidden not in text
+
+
+def test_spoken_fact_keeps_uncertainty_and_safe_unknown_attribution() -> None:
+    hit = RuleHit(
+        rule="delete", severity="critical", summary="注入", matched="rm",
+        agent="bad』agent", executor="bad』agent", uncertain=True,
+    )
+    text = render_spoken_text(hit)
+    assert text == "【严重】检测到删除文件命令，解析不确定，发起者未知，由 它 执行"
+    assert "bad』agent" not in text
+
+
+def test_delete_with_live_approval_card_moves_details_out_of_blind_text() -> None:
+    from plugin.plugins.agent_deskmate.rules import RuleHit
+
+    push = _RecordingPush()
+    resolver_calls: list[str] = []
+    hit = RuleHit(
+        rule="delete", severity="warn", summary="删除文件：rm -rf build/",
+        matched="rm", command="rm -rf build/", tool_use_id="tool-1",
+        agent="claude-code", session="s1", working_directory=r"D:\work\proj",
+    )
+
+    def resolver(candidate: RuleHit) -> str:
+        resolver_calls.append(candidate.tool_use_id)
+        return "card-1"
+
+    b = Broadcaster(push, FakeLogger(), source="s", speak=True,
+                    detail_card_resolver=resolver)
+    b.broadcast(hit)
+    assert resolver_calls == ["tool-1"]
+    model_text = push.calls[0]["parts"][0]["text"]
+    blind_text = push.calls[1]["parts"][0]["text"]
+    assert "检测到删除文件命令" in model_text
+    assert blind_text == "【警告】claude-code 检测到删除文件命令；详情见审批卡"
+    assert "rm -rf" not in blind_text
+    assert r"D:\work\proj" not in blind_text
+
+
+def test_delete_detail_card_handoff_also_applies_in_blind_mode() -> None:
+    from plugin.plugins.agent_deskmate.rules import RuleHit
+
+    push = _RecordingPush()
+    hit = RuleHit(rule="delete", severity="warn", summary="删除文件：rm -rf x",
+                  matched="rm", command="rm -rf x", tool_use_id="tool-1",
+                  agent="claude-code", session="s1")
+    b = Broadcaster(push, FakeLogger(), source="s", speak=False,
+                    detail_card_resolver=lambda _hit: "card-1")
+    b.broadcast(hit)
+    assert len(push.calls) == 1
+    assert push.calls[0]["ai_behavior"] == "blind"
+    assert push.calls[0]["parts"][0]["text"].endswith("；详情见审批卡")
+
+
+def test_detail_card_resolver_failure_keeps_full_blind_text() -> None:
+    from plugin.plugins.agent_deskmate.rules import RuleHit
+
+    push = _RecordingPush()
+    log = FakeLogger()
+    hit = RuleHit(rule="delete", severity="warn", summary="删除文件：rm -rf x",
+                  matched="rm", command="rm -rf x", tool_use_id="tool-1",
+                  agent="claude-code", session="s1", working_directory=r"D:\work")
+
+    def broken(_hit: RuleHit) -> str:
+        raise RuntimeError("private body")
+
+    b = Broadcaster(push, log, source="s", speak=False,
+                    detail_card_resolver=broken)
+    b.broadcast(hit)
+    assert push.calls[0]["parts"][0]["text"] == render_text(hit)
+    assert "private body" not in chr(10).join(line for _level, line in log.lines)
+
+
+def test_non_delete_rule_never_asks_for_an_approval_detail_card() -> None:
+    from plugin.plugins.agent_deskmate.rules import RuleHit
+
+    push = _RecordingPush()
+    hit = RuleHit(rule="failure", severity="warn", summary="请求失败：private",
+                  matched="500", agent="claude-code", session="s1")
+
+    def unexpected(_hit: RuleHit) -> str:
+        raise AssertionError("non-delete rule must not resolve a card")
+
+    b = Broadcaster(push, FakeLogger(), source="s", speak=False,
+                    detail_card_resolver=unexpected)
+    b.broadcast(hit)
+    assert push.calls[0]["parts"][0]["text"] == render_text(hit)
 
 
 def test_blind_mode_still_sends_a_single_push_with_the_command():
@@ -1300,6 +1418,33 @@ def test_speak_blind_mode_only_sends_backstop():
     assert push.calls[0]["ai_behavior"] == "blind"
     assert spoken == "skipped"
     assert precise == "sent"
+
+
+@pytest.mark.parametrize("failure", ["reject", "raise"])
+def test_speak_private_backstop_failure_does_not_log_content(failure: str) -> None:
+    class PrivatePush:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __call__(self, **_kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                return {"submitted": True}
+            if failure == "raise":
+                raise RuntimeError("private failure body")
+            return {"submitted": False, "reason": "backpressure"}
+
+    log = FakeLogger()
+    spoken, kept = speak(
+        PrivatePush(), "私密台词", keep="私密留底", source="s", logger=log,
+        log_content=False,
+    )
+    assert spoken == "sent"
+    assert kept == ("exception" if failure == "raise" else "backpressure")
+    logged = "\n".join(line for _level, line in log.lines)
+    assert "私密台词" not in logged
+    assert "私密留底" not in logged
+    assert "private failure body" not in logged
 
 
 def test_speak_source_is_explicit():

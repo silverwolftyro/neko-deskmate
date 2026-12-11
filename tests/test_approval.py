@@ -2607,6 +2607,57 @@ def test_take_new_is_exclusive() -> None:
         assert gateway._records[("s", "r1")].card_id == "card-1"
 
 
+def _card_record(rid: str = "r1", **request_fields) -> PendingApproval:
+    fields = {
+        "session_id": "s", "request_id": rid, "agent": "claude-code",
+        "tool_name": "Bash", "tool_summary": "Bash: rm -rf build/",
+        "tool_use_id": "tool-1", "full_command": "rm -rf build/",
+    }
+    fields.update(request_fields)
+    record = PendingApproval(ApprovalRequest(**fields))
+    record.card_id = "card-1"
+    return record
+
+
+def test_pending_card_for_requires_an_exact_live_match() -> None:
+    gateway = ApprovalGateway(ListLogger(), port=_free_port())
+    with gateway._lock:
+        gateway._records[("s", "r1")] = _card_record()
+    args = dict(agent="claude-code", session="s", tool_use_id="tool-1",
+                command="rm -rf build/")
+    assert gateway.pending_card_for(**args) == "card-1"
+    for key, value in (("agent", "codex"), ("session", "other"),
+                       ("tool_use_id", "tool-2"), ("command", "rm -rf other/")):
+        assert gateway.pending_card_for(**{**args, key: value}) is None
+    assert gateway.pending_card_for(**{**args, "tool_use_id": ""}) is None
+
+
+def test_pending_card_for_rejects_building_settled_auto_and_expired() -> None:
+    gateway = ApprovalGateway(ListLogger(), port=_free_port(), timeout_seconds=10)
+    with gateway._lock:
+        gateway._records[("s", "building")] = _card_record("building", card_id="")
+        gateway._records[("s", "settled")] = _card_record(
+            "settled", decided_by=DECIDED_BY_USER)
+        gateway._records[("s", "auto")] = _card_record("auto", auto=True)
+        expired = _card_record("expired")
+        expired.request.received_at = time.time() - 11
+        gateway._records[("s", "expired")] = expired
+    args = dict(agent="claude-code", session="s", tool_use_id="tool-1",
+                command="rm -rf build/")
+    assert gateway.pending_card_for(**args) is None
+
+
+def test_pending_card_for_rejects_ambiguous_duplicates() -> None:
+    gateway = ApprovalGateway(ListLogger(), port=_free_port())
+    with gateway._lock:
+        gateway._records[("s", "r1")] = _card_record("r1")
+        gateway._records[("s", "r2")] = _card_record("r2")
+    assert gateway.pending_card_for(
+        agent="claude-code", session="s", tool_use_id="tool-1",
+        command="rm -rf build/",
+    ) is None
+
+
 def test_settle_pending_cards_only_once() -> None:
     gateway = ApprovalGateway(ListLogger(), port=_free_port())
     with gateway._lock:
