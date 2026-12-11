@@ -15,6 +15,7 @@ from plugin.plugins.agent_deskmate import (
     approval_store,
     broadcast,
     commands,
+    configuration,
     delivery,
     observation_pipeline,
     redact,
@@ -274,3 +275,84 @@ def test_subagent_boundaries_are_isolated_but_tool_actions_remain_visible() -> N
         event="turn_end", sidechain=False, subagent_id=""))
     assert not observation_pipeline._is_subagent_boundary(SimpleNamespace(
         event="tool_use", sidechain=True, subagent_id="child"))
+
+
+MOVED_CONFIGURATION_SCHEMAS = (
+    "ExplainContextUpdate",
+    "ModelConnectionUpdate",
+    "NotificationSettingsUpdate",
+    "HubCardSettingsUpdate",
+    "StatusReply",
+    "DumpEventsReply",
+    "PendingListReply",
+    "AuditListReply",
+    "ScanNowReply",
+)
+MOVED_CONFIGURATION_CALLABLES = (
+    "_expand",
+    "_normalize_root",
+    "_to_number",
+    "_hub_card_retention",
+    "_background_silence_seconds",
+    "_input_guard_settings",
+    "_to_bool",
+    "_watch_section",
+    "_approval_section",
+    "_model_section",
+    "_tracker_section",
+    "_debug_section",
+    "_workspace_mode_of",
+    "_tracker_config",
+    "_verbosity_of",
+    "_explain_context_enabled",
+    "resolve_model_config",
+    "_advisor_from_config",
+    "_has_model_key",
+    "_reviewer_from_config",
+    "_broadcast_reviewer",
+    "_mine_roots",
+)
+
+
+def test_old_entry_point_imports_are_the_same_configuration_objects() -> None:
+    import plugin.plugins.agent_deskmate as entry_point
+
+    for name in MOVED_CONFIGURATION_SCHEMAS + MOVED_CONFIGURATION_CALLABLES:
+        assert getattr(entry_point, name) is getattr(configuration, name)
+    assert entry_point.MINE_ROOTS_MAX == configuration.MINE_ROOTS_MAX
+    assert entry_point.MINE_ROOT_MAX_CHARS == configuration.MINE_ROOT_MAX_CHARS
+    assert entry_point.WORKSPACE_MODE_DIRNAME == configuration.WORKSPACE_MODE_DIRNAME
+    assert entry_point.WORKSPACE_MODE_LABEL == configuration.WORKSPACE_MODE_LABEL
+    assert entry_point._REVIEWER_GAP is configuration._REVIEWER_GAP
+
+
+def test_configuration_callable_signatures_stay_compatible() -> None:
+    import plugin.plugins.agent_deskmate as entry_point
+
+    for name in MOVED_CONFIGURATION_CALLABLES:
+        assert inspect.signature(getattr(entry_point, name)) == inspect.signature(
+            getattr(configuration, name)
+        )
+
+
+def test_configuration_definitions_are_not_duplicated_in_entry_point() -> None:
+    import plugin.plugins.agent_deskmate as entry_point
+
+    tree = ast.parse(Path(entry_point.__file__).read_text(encoding="utf-8"))
+    defined = {
+        node.name
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+    assert not defined.intersection(
+        MOVED_CONFIGURATION_SCHEMAS + MOVED_CONFIGURATION_CALLABLES
+    )
+
+
+def test_configuration_does_not_import_the_entry_point() -> None:
+    tree = ast.parse(Path(configuration.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}
+        elif isinstance(node, ast.Import):
+            assert all(alias.name != "plugin.plugins.agent_deskmate" for alias in node.names)

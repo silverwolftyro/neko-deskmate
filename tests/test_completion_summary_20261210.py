@@ -16,6 +16,7 @@ from plugin.plugins.agent_deskmate.events import UnifiedEvent
 from plugin.plugins.agent_deskmate.final_reply import FinalReplyManager
 from plugin.plugins.agent_deskmate.progress import Role, Signal
 from plugin.plugins.agent_deskmate.tracker import (
+    BACKGROUND_ACTIVE,
     BACKGROUND_CLEAR,
     Light,
     ProgressTracker,
@@ -594,3 +595,53 @@ def test_new_real_round_restores_generic_without_final_reply() -> None:
     notices = tracker.tick(T0 + 64)
     assert len(notices) == 1
     assert notices[0].headline.endswith("claude-code 停下来了，等你继续")
+
+
+
+def test_background_active_keeps_staged_summary_until_clear() -> None:
+    tracker = _tracker()
+    tracker.feed(_action(T0))
+    tracker.observe_stop("claude-code", "s1", T0 + 1, BACKGROUND_ACTIVE, tasks=1)
+    tracker.feed(_boundary(T0 + 2))
+    manager = FinalReplyManager()
+    event_id = "claude-code:e1"
+    event = _event(T0 + 2, event_id)
+    manager.stage(event_id, "后台结束后的最终回复。", T0 + 2)
+    manager.activate(event_id, event, tracker, 30.0, completion=True)
+
+    assert event_id in manager._staged
+    assert ("claude-code", "s1") in manager._completion_retries
+    manager.invalidate_session("claude-code", "s1", preserve_completion=True)
+    assert ("claude-code", "s1") in manager._completion_retries
+
+    tracker.observe_stop("claude-code", "s1", T0 + 3, BACKGROUND_CLEAR)
+    pool = _Pool()
+    assert _poll(manager, tracker, T0 + 34, pool) == []
+    assert len(pool.futures) == 1
+    pool.futures[0].set_result("后台结束后的完成摘要。")
+    assert _poll(manager, tracker, T0 + 35, pool) == []
+    notices = tracker.tick(T0 + 35)
+    assert len(notices) == 1
+    assert notices[0].kind == "completion_summary"
+    assert notices[0].headline == "后台结束后的完成摘要。"
+
+
+def test_missing_sidecar_survives_background_active_until_clear() -> None:
+    tracker = _tracker()
+    tracker.feed(_action(T0))
+    tracker.observe_stop("claude-code", "s1", T0 + 1, BACKGROUND_ACTIVE, tasks=1)
+    tracker.feed(_boundary(T0 + 2))
+    manager = FinalReplyManager()
+    event_id = "claude-code:e1"
+    manager.activate(event_id, _event(T0 + 2, event_id), tracker, 30.0,
+                     completion=True)
+    manager.invalidate_session("claude-code", "s1", preserve_completion=True)
+    assert _poll(manager, tracker, T0 + 40, _Pool()) == []
+    assert ("claude-code", "s1") in manager._completion_retries
+
+    tracker.observe_stop("claude-code", "s1", T0 + 41, BACKGROUND_CLEAR)
+    assert _poll(manager, tracker, T0 + 44, _Pool()) == []
+    notices = tracker.tick(T0 + 72)
+    assert len(notices) == 1
+    assert "最终回复未捕获" in notices[0].headline
+    assert "停下来了，等你继续" not in notices[0].headline

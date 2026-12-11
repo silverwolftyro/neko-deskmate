@@ -360,6 +360,19 @@ def test_stop_snapshot_fields_survive_global_reordering() -> None:
     assert state.background_crons == 1
 
 
+def test_stop_active_preserves_completion_manager_state() -> None:
+    host = _Host()
+    calls: list[dict[str, Any]] = []
+    host._final_reply_manager.invalidate_session = (
+        lambda *_args, **kwargs: calls.append(kwargs))
+    host._stop_queue.put(("claude-code", "sess-1", "active", 2, 1, 4_500.0))
+
+    with patch("time.time", return_value=5_000.0):
+        host._poll_once({})
+
+    assert calls == [{"preserve_completion": True}]
+
+
 def test_overflow_force_releases_in_timestamp_order() -> None:
     source = _BatchSource([_event("newer", 2_000.0), _event("older", 1_000.0)])
     host = _Host(source)

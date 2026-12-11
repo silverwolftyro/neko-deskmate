@@ -246,31 +246,39 @@ class FinalReplyManager:
         while len(self._staged) > MAX_STAGED:
             self._staged.pop(next(iter(self._staged)))
 
+    def _schedule_completion_retry(self, event_id: str, event: Any,
+                                   tracker: ProgressTracker,
+                                   quiet_seconds: float) -> None:
+        key = (str(event.agent), str(event.session))
+        at = float(event_timestamp(event) or time.time())
+        state = tracker.state_of(*key)
+        due = float(getattr(state, "completion_due_at", 0) or 0)
+        self._completion_retries[key] = _CompletionRetry(
+            event_id=event_id,
+            event=event,
+            retry_at=at + FINAL_REPLY_RETRY_SECONDS,
+            quiet_seconds=float(quiet_seconds),
+            deadline=max(at + max(0.0, float(quiet_seconds)), due),
+        )
+        while len(self._completion_retries) > MAX_COMPLETION_RETRIES:
+            old_key = next(iter(self._completion_retries))
+            old = self._completion_retries.pop(old_key)
+            tracker.mark_completion_summary_missed(
+                old_key[0], old_key[1], old.event_id)
+
     def activate(self, event_id: str, event: Any, tracker: ProgressTracker,
                  quiet_seconds: float, *, completion: bool = False,
                  _retry: bool = True) -> None:
         if completion and (getattr(event, "sidechain", False)
                            or getattr(event, "subagent_id", "")):
             return
-        staged = self._staged.pop(event_id, None)
+        staged = self._staged.get(event_id)
         if staged is None or event.event != EVENT_TURN_END:
             if completion and event.event == EVENT_TURN_END:
                 key = (str(event.agent), str(event.session))
                 if _retry and str(event_id).startswith("claude-code:"):
-                    at = float(event_timestamp(event) or time.time())
-                    state = tracker.state_of(*key)
-                    due = float(getattr(state, "completion_due_at", 0) or 0)
-                    self._completion_retries[key] = _CompletionRetry(
-                        event_id=event_id, event=event,
-                        retry_at=at + FINAL_REPLY_RETRY_SECONDS,
-                        quiet_seconds=float(quiet_seconds),
-                        deadline=max(at + max(0.0, float(quiet_seconds)), due),
-                    )
-                    while len(self._completion_retries) > MAX_COMPLETION_RETRIES:
-                        old_key = next(iter(self._completion_retries))
-                        old = self._completion_retries.pop(old_key)
-                        tracker.mark_completion_summary_missed(
-                            old_key[0], old_key[1], old.event_id)
+                    self._schedule_completion_retry(
+                        event_id, event, tracker, quiet_seconds)
                     self._log(
                         "完成摘要最终回复未识别，安排一轮重试 event_id={} "
                         "sidechain={} subagent_id={}",
@@ -286,11 +294,32 @@ class FinalReplyManager:
         state = tracker.state_of(*key)
         at = float(event_timestamp(event) or staged_at)
         if state is None or not self._state_valid(state, key, at, 0.0):
+            reason = ("missing_state" if state is None else
+                      self._state_invalid_reason(state, key, at))
             if completion:
-                self._log("完成摘要候选未激活：会话状态已失效 event_id={}", event_id)
+                self._log(
+                    "完成摘要候选未激活：会话状态已失效 event_id={} reason={} "
+                    "light={} waiting_kind={} background={} last_event_at={} "
+                    "last_activity_at={} candidate_at={}",
+                    event_id, reason,
+                    getattr(state, "light", None),
+                    getattr(state, "waiting_kind", None),
+                    getattr(state, "background_status", None),
+                    getattr(state, "last_event_at", None),
+                    getattr(state, "last_activity_at", None), at)
+                if (reason in {"background_active", "interaction_wait"}
+                        and str(event_id).startswith("claude-code:")):
+                    self._schedule_completion_retry(
+                        event_id, event, tracker, quiet_seconds)
+                    return
+                self._staged.pop(event_id, None)
+                if reason in {"later_event", "later_activity"}:
+                    tracker.resolve_completion_summary(
+                        key[0], key[1], event_id, "", at)
             return
         previous = self._candidates.get(key)
         if previous is not None and previous.event_id == event_id:
+            self._staged.pop(event_id, None)
             return
         generation = self._generations.get(key, 0) + 1
         self._generations[key] = generation
@@ -308,7 +337,17 @@ class FinalReplyManager:
                 purpose = PURPOSE_COMPLETION
                 summary_deadline = due + COMPLETION_SUMMARY_GRACE_SECONDS
             else:
+                issue = ("missing_state" if state is None else
+                         self._state_invalid_reason(state, key, at))
+                if issue in {"background_active", "interaction_wait"}:
+                    self._schedule_completion_retry(
+                        event_id, event, tracker, quiet_seconds)
+                    self._log(
+                        "完成摘要候选暂缓：等待会话状态恢复 event_id={} reason={}",
+                        event_id, issue)
+                    return
                 self._log("完成摘要候选未激活：无有效完成记录 event_id={}", event_id)
+        self._staged.pop(event_id, None)
         self._candidates[key] = _Candidate(
             agent=key[0], session=key[1], text=text, event_id=event_id,
             at=at, due=due, generation=generation, purpose=purpose,
@@ -324,15 +363,15 @@ class FinalReplyManager:
                     evicted_key[0], evicted_key[1], evicted.event_id, "", at)
 
     @staticmethod
-    def _state_valid(state: Any, key: tuple[str, str], at: float, now: float) -> bool:
+    def _state_invalid_reason(state: Any, key: tuple[str, str], at: float) -> str:
         if state.stopped_at is not None or state.light in (Light.ERROR, Light.STOPPED):
-            return False
+            return "stopped_or_error"
         if state.waiting_kind in {"plan_review", "question", "approval"}:
-            return False
+            return "interaction_wait"
         if state.background_status in {
             BACKGROUND_ACTIVE, BACKGROUND_SCHEDULED, BACKGROUND_UNKNOWN,
         }:
-            return False
+            return "background_active"
         # A later action/outcome means this reply is no longer the latest turn.
         # A clear Stop is only a background snapshot, not new Agent activity;
         # its wall-clock timestamp can arrive after the transcript turn_end.
@@ -341,10 +380,17 @@ class FinalReplyManager:
                       and abs(state.last_event_at
                               - state.background_observed_at) <= 0.001)
         if state.last_event_at > at + 1.0 and not clear_stop:
-            return False
+            return "later_event"
         if state.last_activity_at > at + 1.0:
-            return False
-        return now >= 0.0 and key[0] == state.agent and key[1] == state.session
+            return "later_activity"
+        if key[0] != state.agent or key[1] != state.session:
+            return "key_mismatch"
+        return ""
+
+    @staticmethod
+    def _state_valid(state: Any, key: tuple[str, str], at: float, now: float) -> bool:
+        return (now >= 0.0
+                and not FinalReplyManager._state_invalid_reason(state, key, at))
 
     @staticmethod
     def _connection_ready(connection: dict[str, Any]) -> bool:
@@ -371,10 +417,24 @@ class FinalReplyManager:
                 # 都是恢复窗口，不再在第一次 3 秒重试后提前放弃。
                 retry.retry_at = now + FINAL_REPLY_RETRY_SECONDS
             else:
+                state = tracker.state_of(*key)
+                reason = ("missing_state" if state is None else
+                          self._state_invalid_reason(
+                              state, key,
+                              float(event_timestamp(retry.event) or now)))
+                staged = self._staged.get(retry.event_id)
+                anchor = float(event_timestamp(retry.event) or now)
+                if staged is not None:
+                    anchor = max(anchor, staged[1])
+                if (reason in {"background_active", "interaction_wait"}
+                        and now - anchor <= SIDECAR_TTL_SECONDS):
+                    retry.retry_at = now + FINAL_REPLY_RETRY_SECONDS
+                    continue
                 self._completion_retries.pop(key, None)
                 tracker.mark_completion_summary_missed(
                     key[0], key[1], retry.event_id)
-                self._log("完成摘要最终回复重试仍未识别 event_id={}", retry.event_id)
+                self._log("完成摘要最终回复重试仍未识别 event_id={} reason={}",
+                          retry.event_id, reason)
         for event_id, (_text, staged_at) in list(self._staged.items()):
             if now - staged_at > SIDECAR_TTL_SECONDS:
                 self._staged.pop(event_id, None)

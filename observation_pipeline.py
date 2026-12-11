@@ -25,7 +25,7 @@ from .events import (
 from .final_reply import FINAL_REPLY_RETRY_SECONDS
 from .progress import ROLE_BOUNDARY, ROLE_WAITING
 from .rules import RuleHit
-from .tracker import BACKGROUND_CLEAR, DEFAULT_CONFIG, Notice
+from .tracker import DEFAULT_CONFIG, Notice
 
 
 def _is_subagent_boundary(event: UnifiedEvent) -> bool:
@@ -161,8 +161,7 @@ def run_observation_pipeline(
             try:
                 self._tracker.observe_stop(agent, session, at, status, tasks, crons)
                 self._final_reply_manager.invalidate_session(
-                    agent, session,
-                    preserve_completion=status == BACKGROUND_CLEAR)
+                    agent, session, preserve_completion=True)
             except Exception as exc:  # noqa: BLE001 - hook poison must not stop tick
                 self.logger.error(
                     "Stop 观测项处理失败，已隔离（{}）：{} / {}",
