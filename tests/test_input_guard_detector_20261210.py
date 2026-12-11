@@ -20,6 +20,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent.parent.parent))
 from input_guard import (
     InputControlMatch,
+    _is_print_only,
+    _strip_comments,
     allow_once_response,
     canonical_tool_input_digest,
     deny_stop_response,
@@ -241,6 +243,21 @@ class TestShellPrintOnlyExemption:
         # echo | xargs 带管道，不再豁免
         m = _match("Bash", {"command": "echo hello | xargs rm -rf /"})
         assert m is None or m.rule != "shell_print"  # might match other rule, but not exempted
+
+    def test_multiline_echo_is_not_print_only(self):
+        assert _is_print_only("echo ok\nfollowing-command") is False
+
+    def test_shell_globs_do_not_start_block_comments(self):
+        text = _strip_comments("ls /a/ /b; payload; ls /c/*/d", "bash")
+        assert "payload" in text
+
+    def test_write_block_comments_are_still_ignored(self):
+        text = _strip_comments("/* payload */\nprint('ok')", "write")
+        assert "payload" not in text
+
+    def test_powershell_block_comments_are_still_ignored(self):
+        text = _strip_comments("<# payload #>\nWrite-Output ok", "powershell")
+        assert "payload" not in text
 
     def test_print_only_false_positive_blocked(self):
         # a real input-control command disguised as print

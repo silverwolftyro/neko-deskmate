@@ -225,6 +225,8 @@
   "entry.input_guard_decide.description": "Decides only the current input-control call; it is not remembered or reused across sessions.",
   "entry.input_guard_revoke.name": "Revoke keyboard/mouse authorization",
   "entry.input_guard_revoke.description": "Revokes future input authorization; without trusted stop confirmation it never claims a running operation has stopped.",
+  "entry.security_alert_ack.name": "Acknowledge security alert",
+  "entry.security_alert_ack.description": "Confirms you saw the alert only; it does not mean the operation executed, stopped, or was fixed.",
   "entry.hub_restore_cards.name": "Restore hidden task cards",
   "entry.hub_restore_cards.description": "Undo Hub card closing and snoozing without changing session or notification state.",
   "entry.hub_restore_card.name": "Restore this task card",

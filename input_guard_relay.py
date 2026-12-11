@@ -13,20 +13,49 @@ import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 try:
     from input_guard import (
         allow_once_response,
+        canonical_tool_input_digest,
         deny_stop_response,
         detect_input_control,
         prompt_mentions_input_control,
     )
 except Exception:  # noqa: BLE001 - missing detector must fail closed
     allow_once_response = None  # type: ignore[assignment]
+    canonical_tool_input_digest = None  # type: ignore[assignment]
     deny_stop_response = None  # type: ignore[assignment]
     detect_input_control = None  # type: ignore[assignment]
     prompt_mentions_input_control = None  # type: ignore[assignment]
+
+try:
+    from security_alert import (
+        REASON_DETECTOR_UNAVAILABLE,
+        REASON_GATEWAY_UNAVAILABLE,
+        REASON_INVALID_PAYLOAD,
+        REASON_INVALID_RESPONSE,
+        REASON_LOCAL_ERROR,
+        REASON_SKILL_BLOCKED,
+        SECURITY_ALERT_PATH,
+        SECURITY_ALERT_SPOOL_FILENAME,
+        append_spool,
+        build_relay_alert,
+        summary_for,
+    )
+except Exception:  # noqa: BLE001 - alert loss must not disable detection
+    REASON_DETECTOR_UNAVAILABLE = ""  # type: ignore[assignment]
+    REASON_GATEWAY_UNAVAILABLE = ""  # type: ignore[assignment]
+    REASON_INVALID_PAYLOAD = ""  # type: ignore[assignment]
+    REASON_INVALID_RESPONSE = ""  # type: ignore[assignment]
+    REASON_LOCAL_ERROR = ""  # type: ignore[assignment]
+    REASON_SKILL_BLOCKED = ""  # type: ignore[assignment]
+    SECURITY_ALERT_PATH = ""  # type: ignore[assignment]
+    SECURITY_ALERT_SPOOL_FILENAME = ""  # type: ignore[assignment]
+    append_spool = None  # type: ignore[assignment]
+    build_relay_alert = None  # type: ignore[assignment]
+    summary_for = None  # type: ignore[assignment]
 
 HEALTH_PATH = "/health"
 INPUT_PRE_PATH = "/hook/input-guard/pre"
@@ -40,10 +69,76 @@ MAX_BODY_BYTES = 8 * 1024 * 1024
 HEALTH_TIMEOUT = 1.0
 PRE_TIMEOUT = 270.0
 POST_TIMEOUT = 2.0
+REPORT_TIMEOUT = 0.5
 
 
 def _emit(payload: dict[str, Any]) -> None:
     os.write(1, json.dumps(payload, ensure_ascii=True).encode("ascii") + b"\n")
+
+
+def _stderr(message: str) -> None:
+    try:
+        os.write(2, (str(message) + "\n").encode("utf-8", errors="replace"))
+    except OSError:
+        pass
+
+
+def _report_local_denial(
+    port: str,
+    token: str,
+    payload: Any,
+    reason_code: str,
+    *,
+    rule: str = "",
+) -> str:
+    """Best-effort safe alert delivery; never changes the deny decision."""
+
+    if not callable(build_relay_alert) or not callable(append_spool):
+        _stderr("[N.E.K.O 安全告警] 告警模块不可用；Hub 未收到，本地暂存也失败。")
+        return "failed"
+    source = payload if isinstance(payload, dict) else {}
+    digest = ""
+    if callable(canonical_tool_input_digest) and isinstance(source, dict):
+        try:
+            digest = canonical_tool_input_digest(source.get("tool_input"))
+        except Exception:
+            digest = ""
+    try:
+        alert = build_relay_alert(
+            source, reason_code, rule=rule, input_digest=digest, delivery="direct")
+    except Exception:
+        _stderr("[N.E.K.O 安全告警] 告警元数据无效；Hub 未收到，本地暂存也失败。")
+        return "failed"
+    response = _post(
+        port, token, SECURITY_ALERT_PATH, alert, timeout=REPORT_TIMEOUT)
+    if isinstance(response, dict) and response.get("ok") is True:
+        return "direct"
+    alert["delivery"] = "spool"
+    spool = Path(__file__).with_name(SECURITY_ALERT_SPOOL_FILENAME)
+    if append_spool(spool, alert):
+        summary = summary_for(alert) if callable(summary_for) else "安全告警"
+        _stderr(f"[N.E.K.O 安全告警] Hub 未收到：{summary}。已本地暂存，恢复后将补报。")
+        return "spooled"
+    _stderr("[N.E.K.O 安全告警] Hub 未收到，本地暂存也失败；请检查同桌猫插件与数据目录。")
+    return "failed"
+
+
+def _local_deny(
+    reason: str,
+    reporter: Callable[[dict[str, Any], str, str], str] | None,
+    payload: Any,
+    reason_code: str,
+    *,
+    rule: str = "",
+) -> dict[str, Any]:
+    if reporter is None:
+        return _fallback_deny(reason)
+    status = reporter(payload, reason_code, rule)
+    if status == "spooled":
+        reason += "；安全告警未送达 Hub，已本地暂存"
+    elif status == "failed":
+        reason += "；安全告警未送达 Hub，本地暂存也失败"
+    return _fallback_deny(reason)
 
 
 def _fallback_deny(reason: str = "输入防护不可用，已拒绝") -> dict[str, Any]:
@@ -121,6 +216,10 @@ def _post(port: str, token: str, path: str, payload: dict[str, Any], *,
 def _valid_pre_response(payload: Any) -> dict[str, Any] | None:
     if not isinstance(payload, dict):
         return None
+    # An explicit empty object means the plugin is disabled and abstains;
+    # Claude Code must keep its own native permission flow.
+    if payload == {}:
+        return {}
     specific = payload.get("hookSpecificOutput")
     if not isinstance(specific, dict):
         return None
@@ -139,30 +238,49 @@ def _valid_pre_response(payload: Any) -> dict[str, Any] | None:
     return None
 
 
-def _route(port: str, token: str, payload: dict[str, Any]) -> dict[str, Any]:
+def _route(
+    port: str,
+    token: str,
+    payload: dict[str, Any],
+    *,
+    report_local_denial: Callable[[dict[str, Any], str, str], str] | None = None,
+) -> dict[str, Any]:
     event = str(payload.get("hook_event_name") or "")
     tool_name = str(payload.get("tool_name") or "")
     tool_input = payload.get("tool_input")
 
     if event == "PreToolUse":
         if detect_input_control is None:
-            return _fallback_deny("输入防护检测器不可用，已拒绝")
+            return _local_deny(
+                "输入防护检测器不可用，已拒绝", report_local_denial,
+                payload, REASON_DETECTOR_UNAVAILABLE)
         if detect_input_control(tool_name, tool_input) is None:
             return {}
         if not _alive(port, token):
-            return _fallback_deny("输入防护服务不可用，已拒绝并停止本轮")
+            return _local_deny(
+                "输入防护服务不可用，已拒绝并停止本轮", report_local_denial,
+                payload, REASON_GATEWAY_UNAVAILABLE)
         response = _post(port, token, INPUT_PRE_PATH, payload, timeout=PRE_TIMEOUT)
-        return _valid_pre_response(response) or _fallback_deny(
-            "输入防护应答无效，已拒绝并停止本轮")
+        valid = _valid_pre_response(response)
+        if valid is not None:
+            return valid
+        return _local_deny(
+            "输入防护应答无效，已拒绝并停止本轮", report_local_denial,
+            payload, REASON_INVALID_RESPONSE)
 
     if event == "PreSkillShellCommand":
         if detect_input_control is None:
-            return _fallback_deny("输入防护检测器不可用，已阻止技能命令")
-        if detect_input_control(tool_name, tool_input) is None:
+            return _local_deny(
+                "输入防护检测器不可用，已阻止技能命令", report_local_denial,
+                payload, REASON_DETECTOR_UNAVAILABLE)
+        match = detect_input_control(tool_name, tool_input)
+        if match is None:
             return {}
         if _alive(port, token):
             _post(port, token, INPUT_SKILL_PATH, payload, timeout=POST_TIMEOUT)
-        return _fallback_deny("技能加载时的键鼠命令已被输入防护阻止")
+        return _local_deny(
+            "技能加载时的键鼠命令已被输入防护阻止", report_local_denial,
+            payload, REASON_SKILL_BLOCKED, rule=match.rule)
 
     if event in {"PostToolUse", "PostToolUseFailure"}:
         if _alive(port, token):
@@ -183,11 +301,24 @@ def _route(port: str, token: str, payload: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def _invalid_payload_result(port: str, token: str, event_hint: str) -> dict[str, Any]:
+    if event_hint not in {"PreToolUse", "PreSkillShellCommand"}:
+        return {}
+    payload = {"hook_event_name": event_hint}
+    status = _report_local_denial(port, token, payload, REASON_INVALID_PAYLOAD)
+    reason = "输入防护请求格式无效，已拒绝"
+    if status == "spooled":
+        reason += "；安全告警未送达 Hub，已本地暂存"
+    elif status == "failed":
+        reason += "；安全告警未送达 Hub，本地暂存也失败"
+    return _fallback_deny(reason)
+
+
 def main(argv: list[str]) -> int:
     if "--selfcheck" in argv:
         ok = all(callable(item) for item in (
             allow_once_response, deny_stop_response, detect_input_control,
-            prompt_mentions_input_control,
+            prompt_mentions_input_control, build_relay_alert, append_spool,
         ))
         _emit({"ok": ok, "script": __file__})
         return 0 if ok else 2
@@ -204,20 +335,33 @@ def main(argv: list[str]) -> int:
         body = _read_stdin()
         payload = json.loads(body.decode("utf-8")) if body.strip() else {}
     except Exception:
-        _emit(_fallback_deny("输入防护请求格式无效，已拒绝")
-              if event_hint in {"PreToolUse", "PreSkillShellCommand"} else {})
+        _emit(_invalid_payload_result(port, _token(), event_hint))
         return 0
     if not isinstance(payload, dict):
-        _emit(_fallback_deny("输入防护请求格式无效，已拒绝")
-              if event_hint in {"PreToolUse", "PreSkillShellCommand"} else {})
+        _emit(_invalid_payload_result(port, _token(), event_hint))
         return 0
     token = _token()
+
+    def reporter(alert_payload: dict[str, Any], code: str, rule: str) -> str:
+        return _report_local_denial(
+            port, token, alert_payload, code, rule=rule)
+
     try:
-        result = _route(port, token, payload)
+        result = _route(
+            port, token, payload, report_local_denial=reporter)
     except Exception:
         event = str(payload.get("hook_event_name") or "")
-        result = _fallback_deny("输入防护异常，已拒绝") \
-            if event in {"PreToolUse", "PreSkillShellCommand"} else {}
+        if event in {"PreToolUse", "PreSkillShellCommand"}:
+            status = _report_local_denial(
+                port, token, payload, REASON_LOCAL_ERROR)
+            reason = "输入防护异常，已拒绝"
+            if status == "spooled":
+                reason += "；安全告警未送达 Hub，已本地暂存"
+            elif status == "failed":
+                reason += "；安全告警未送达 Hub，本地暂存也失败"
+            result = _fallback_deny(reason)
+        else:
+            result = {}
     _emit(result)
     return 0
 

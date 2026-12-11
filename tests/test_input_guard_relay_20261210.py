@@ -32,7 +32,7 @@ import pytest
 
 # relay 从根目录 import input_guard（standalone），需加路径
 _PLUGIN_ROOT = str(
-    Path(__file__).resolve().parent.parent.parent.parent.parent
+    Path(__file__).resolve().parent.parent
 )
 if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
@@ -223,6 +223,9 @@ class TestAliveIdentityCheck:
 # ── 3. _valid_pre_response 应答形状校验 ──────────────────────────────────
 
 class TestValidPreResponse:
+    def test_explicit_empty_response_abstains(self):
+        assert _valid_pre_response({}) == {}
+
     def test_valid_allow_response(self):
         resp = {"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -513,7 +516,8 @@ class TestReadStdinFailure:
         relay_mod._emit = lambda p: fake_os_write(1, json.dumps(
             p, ensure_ascii=True).encode("ascii") + b"\n")
         try:
-            with patch("os.write", fake_os_write):
+            with patch("os.write", fake_os_write), patch.object(
+                    relay_mod, "_report_local_denial", return_value="spooled"):
                 rc = main(["9999", "--event", "PreToolUse"])
             assert rc == 0
             combined = b"".join(written)
@@ -604,7 +608,8 @@ class TestMainEntry:
             orig_stdin = relay_mod.sys.stdin
             relay_mod.sys.stdin = _BrokenStdin()
             try:
-                with patch("os.write", fake_os_write):
+                with patch("os.write", fake_os_write), patch.object(
+                        relay_mod, "_report_local_denial", return_value="spooled"):
                     rc = main(["9999", "--event", "PreToolUse"])
                 assert rc == 0
                 combined = b"".join(written)

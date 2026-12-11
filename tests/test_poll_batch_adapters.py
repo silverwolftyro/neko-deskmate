@@ -106,6 +106,159 @@ def test_claude_final_reply_sidecar_is_opt_in_and_memory_only(tmp_path: Path) ->
     batch.commit()
 
 
+def test_claude_end_turn_uses_previous_visible_text_in_same_batch(tmp_path: Path) -> None:
+    adapter = ClaudeCodeAdapter(tmp_path)
+    adapter.capture_final_text = True
+    path = tmp_path / "session.jsonl"
+    text_record = {
+        "type": "assistant", "uuid": "text-1", "sessionId": "s",
+        "timestamp": "2026-12-07T00:00:01Z",
+        "message": {"stop_reason": None, "content": [
+            {"type": "text", "text": "上一条可见结论"},
+        ]},
+    }
+    end_record = {
+        "type": "assistant", "uuid": "end-1", "sessionId": "s",
+        "timestamp": "2026-12-07T00:00:02Z",
+        "message": {"stop_reason": "end_turn", "content": []},
+    }
+    path.write_text(json.dumps(text_record) + "\n" + json.dumps(end_record) + "\n",
+                    encoding="utf-8")
+    batch = adapter.poll_batch()
+    assert batch.final_replies == {"claude-code:end-1:turn_end:0": "上一条可见结论"}
+    assert "上一条可见结论" not in repr(batch)
+
+
+def test_claude_final_reply_miss_reason_distinguishes_tool_and_thinking() -> None:
+    base = {
+        "type": "assistant", "sessionId": "s",
+        "message": {"stop_reason": "end_turn", "content": []},
+    }
+    assert claude_code_mod._final_reply_miss_reason(json.dumps(base)) == "empty_content"
+    base["message"]["content"] = [{"type": "tool_use", "id": "t1"}]
+    assert claude_code_mod._final_reply_miss_reason(json.dumps(base)) == "tool_use_only"
+    base["message"]["content"] = [{"type": "thinking", "thinking": "hidden"}]
+    assert claude_code_mod._final_reply_miss_reason(json.dumps(base)) == "thinking_only"
+
+
+def test_claude_thinking_only_end_turn_does_not_race_visible_summary(tmp_path: Path) -> None:
+    adapter = ClaudeCodeAdapter(tmp_path)
+    adapter.capture_final_text = True
+    path = tmp_path / "session.jsonl"
+    thinking_end = {
+        "type": "assistant", "uuid": "thinking-end", "sessionId": "s",
+        "timestamp": "2026-12-10T15:12:39Z",
+        "message": {"stop_reason": "end_turn", "content": [
+            {"type": "thinking", "thinking": "hidden"},
+        ]},
+    }
+    text_end = {
+        "type": "assistant", "uuid": "text-end", "sessionId": "s",
+        "timestamp": "2026-12-10T15:12:40Z",
+        "message": {"stop_reason": "end_turn", "content": [
+            {"type": "text", "text": "可见最终结论"},
+        ]},
+    }
+    newline = chr(10)
+    path.write_text(
+        json.dumps(thinking_end) + newline + json.dumps(text_end) + newline,
+        encoding="utf-8",
+    )
+    batch = adapter.poll_batch()
+    assert [event.event for event in batch] == ["turn_end", "waiting_input"]
+    assert batch.final_replies == {"claude-code:text-end:turn_end:0": "可见最终结论"}
+
+
+def test_claude_end_turn_does_not_reuse_text_across_other_records(tmp_path: Path) -> None:
+    adapter = ClaudeCodeAdapter(tmp_path)
+    adapter.capture_final_text = True
+    path = tmp_path / "session.jsonl"
+    records = [
+        {
+            "type": "assistant", "uuid": "text-1", "sessionId": "s",
+            "timestamp": "2026-12-07T00:00:01Z",
+            "message": {"stop_reason": None, "content": [
+                {"type": "text", "text": "过期结论"},
+            ]},
+        },
+        {
+            "type": "user", "uuid": "user-1", "sessionId": "s",
+            "timestamp": "2026-12-07T00:00:02Z",
+            "message": {"role": "user", "content": "继续"},
+        },
+        {
+            "type": "assistant", "uuid": "end-1", "sessionId": "s",
+            "timestamp": "2026-12-07T00:00:03Z",
+            "message": {"stop_reason": "end_turn", "content": []},
+        },
+    ]
+    path.write_text("".join(json.dumps(record) + "\n" for record in records),
+                    encoding="utf-8")
+    batch = adapter.poll_batch()
+    assert batch.final_replies == {}
+
+
+def test_claude_end_turn_uses_previous_text_from_earlier_poll(tmp_path: Path) -> None:
+    adapter = ClaudeCodeAdapter(tmp_path)
+    adapter.capture_final_text = True
+    path = tmp_path / "session.jsonl"
+    text_record = {
+        "type": "assistant", "uuid": "text-1", "sessionId": "s",
+        "timestamp": "2026-12-07T00:00:01Z",
+        "message": {"stop_reason": None, "content": [
+            {"type": "text", "text": "跨批次可见结论"},
+        ]},
+    }
+    path.write_text(json.dumps(text_record) + "\n", encoding="utf-8")
+    first = adapter.poll_batch()
+    assert first.final_replies == {}
+    first.commit()
+
+    end_record = {
+        "type": "assistant", "uuid": "end-1", "sessionId": "s",
+        "timestamp": "2026-12-07T00:00:02Z",
+        "message": {"stop_reason": "end_turn", "content": []},
+    }
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(end_record) + "\n")
+    second = adapter.poll_batch()
+    assert second.final_replies == {"claude-code:end-1:turn_end:0": "跨批次可见结论"}
+    assert "跨批次可见结论" not in repr(second)
+
+
+def test_claude_cross_poll_lookup_stops_at_intervening_user_record(tmp_path: Path) -> None:
+    adapter = ClaudeCodeAdapter(tmp_path)
+    adapter.capture_final_text = True
+    path = tmp_path / "session.jsonl"
+    records = [
+        {
+            "type": "assistant", "uuid": "text-1", "sessionId": "s",
+            "timestamp": "2026-12-07T00:00:01Z",
+            "message": {"stop_reason": None, "content": [
+                {"type": "text", "text": "过期结论"},
+            ]},
+        },
+        {
+            "type": "user", "uuid": "user-1", "sessionId": "s",
+            "timestamp": "2026-12-07T00:00:02Z",
+            "message": {"role": "user", "content": "继续"},
+        },
+    ]
+    path.write_text("".join(json.dumps(record) + "\n" for record in records),
+                    encoding="utf-8")
+    first = adapter.poll_batch()
+    first.commit()
+    end_record = {
+        "type": "assistant", "uuid": "end-1", "sessionId": "s",
+        "timestamp": "2026-12-07T00:00:03Z",
+        "message": {"stop_reason": "end_turn", "content": []},
+    }
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(end_record) + "\n")
+    second = adapter.poll_batch()
+    assert second.final_replies == {}
+
+
 def test_claude_file_failure_keeps_old_offset_and_other_file_progress(
         tmp_path: Path, monkeypatch) -> None:
     adapter = ClaudeCodeAdapter(tmp_path, logger=_Logger())

@@ -225,6 +225,8 @@
   "entry.input_guard_decide.description": "只决定当前这一次键鼠操作；不记住权限、不跨会话复用。",
   "entry.input_guard_revoke.name": "撤销键鼠授权",
   "entry.input_guard_revoke.description": "撤销后续键鼠授权；没有可信停止确认时不会宣称正在执行的操作已停止。",
+  "entry.security_alert_ack.name": "确认已知晓安全告警",
+  "entry.security_alert_ack.description": "只确认你已看到告警；不代表操作已执行、已停止或已修复。",
   "entry.hub_restore_cards.name": "恢复隐藏的任务卡",
   "entry.hub_restore_cards.description": "撤销 Hub 卡片的关闭与限时忽视，不改变会话或通知状态。",
   "entry.hub_restore_card.name": "恢复这张任务卡",

@@ -204,7 +204,7 @@ def build_review_prompt(*, tool_name: str, command: str, cwd: str,
     命令**先脱敏**再进 prompt：模型是用户自己配的第三方端点，
     把 ``GITHUB_TOKEN=…`` 原文发给它和写进日志是同一条泄露路径。
     """
-    from .broadcast import redact
+    from .redact import redact
 
     return REVIEW_PROMPT_TEMPLATE.format(
         tool=tool_name or "未知工具",
@@ -369,7 +369,7 @@ _RETRY_NOTE = (
 
 def build_review_batch_prompt(items: list[dict[str, Any]]) -> str:
     """B11 的 prompt。命令**先脱敏**再进（同 ``build_review_prompt`` 的理由）。"""
-    from .broadcast import redact
+    from .redact import redact
 
     blocks = []
     for index, item in enumerate(items):

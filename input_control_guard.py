@@ -146,6 +146,7 @@ class InputControlGuard:
             current.update(fields)
             current["state"] = state
             current["updated_at"] = self._now()
+            current.pop("incident_id", None)
             self.store.update(incident_id, **current)
             return current
 
@@ -186,7 +187,9 @@ class InputControlGuard:
         if not isinstance(payload, dict):
             return deny_stop_response("输入防护请求格式无效")
         if not self.enabled:
-            return allow_once_response()
+            # The relay only forwards detector hits.  Returning allow here
+            # would suppress Claude's native permission prompt, so abstain.
+            return {}
         match = detect_input_control(
             str(payload.get("tool_name") or ""), payload.get("tool_input"))
         if match is None:

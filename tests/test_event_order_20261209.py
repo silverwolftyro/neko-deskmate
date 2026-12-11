@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import queue
 from collections import OrderedDict, deque
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -14,7 +15,12 @@ from plugin.plugins.agent_deskmate.broadcast import Broadcaster, NoticeMerger
 from plugin.plugins.agent_deskmate.events import EVENT_TOOL_USE, UnifiedEvent
 from plugin.plugins.agent_deskmate.final_reply import FinalReplyManager
 from plugin.plugins.agent_deskmate.gated import GatedFailureLog
-from plugin.plugins.agent_deskmate.tracker import BACKGROUND_ACTIVE, ProgressTracker
+from plugin.plugins.agent_deskmate.progress import Role, Signal
+from plugin.plugins.agent_deskmate.tracker import (
+    BACKGROUND_ACTIVE,
+    ProgressTracker,
+    TrackerConfig,
+)
 
 
 class _Logger:
@@ -440,35 +446,75 @@ def test_hook_poison_is_quarantined_and_tick_still_runs(kind) -> None:
     assert any("已隔离" in line and "RuntimeError" in line for line in host.logger.lines)
 
 
-@pytest.mark.parametrize("phase", ["release_gate", "tick", "merge", "final_reply"])
-def test_global_phase_poison_does_not_suppress_later_phases(phase, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("phase", "expected"),
+    [
+        ("release_gate", ["release_gate", "final_reply", "tick", "merge"]),
+        ("final_reply", ["release_gate", "final_reply", "tick", "merge"]),
+        ("tick", ["release_gate", "final_reply", "tick", "merge"]),
+        ("merge", ["release_gate", "final_reply", "tick", "merge"]),
+    ],
+)
+def test_global_phase_poison_does_not_suppress_later_phases(
+    phase, monkeypatch, expected
+) -> None:
     host = _Host()
-    called: list[str] = []
+    called: list[str] = ["release_gate"]
     if phase == "release_gate":
         host._tracker.release_gate = lambda *_args: (_ for _ in ()).throw(
             RuntimeError("poison"))
-    else:
-        called.append("release_gate")
-    if phase == "tick":
-        host._tracker.tick = lambda *_args: (_ for _ in ()).throw(RuntimeError("poison"))
-    else:
-        called.append("tick")
-    if phase == "merge":
-        host._merger.offer = lambda *_args: (_ for _ in ()).throw(RuntimeError("poison"))
-    else:
-        called.append("merge")
     if phase == "final_reply":
         called.append("final_reply")
         host._final_reply_manager.poll = lambda **_kwargs: (_ for _ in ()).throw(
             RuntimeError("poison"))
     else:
         called.append("final_reply")
+    called.append("tick")
+    if phase == "tick":
+        host._tracker.tick = lambda *_args: (_ for _ in ()).throw(RuntimeError("poison"))
+    called.append("merge")
+    if phase == "merge":
+        host._merger.offer = lambda *_args: (_ for _ in ()).throw(RuntimeError("poison"))
 
     with patch("time.time", return_value=2_000.0):
         host._poll_once({})
 
-    assert called[-1] == "final_reply"
+    assert called == expected
     assert any("本轮继续" in line for line in host.logger.lines)
+
+
+def test_delayed_summary_poll_reports_failure_before_generic_template() -> None:
+    t0 = 1_700_000_000.0
+    host = _Host()
+    tracker = ProgressTracker(TrackerConfig(
+        extra_notify_roles=frozenset({"boundary"})))
+    tracker.feed(Signal(
+        role=Role.ACTION, agent="claude-code", session="s1", workspace="D:/demo", at=t0,
+        action_id="a1", kind="Bash"))
+    tracker.feed(Signal(
+        role=Role.BOUNDARY, agent="claude-code", session="s1", workspace="D:/demo", at=t0 + 1,
+        source_type="assistant"))
+    event = UnifiedEvent(
+        agent="claude-code", session="s1", event="turn_end", tool=None,
+        ts=_iso(t0 + 1), event_id="claude-code:e1", source_type="assistant")
+    manager = FinalReplyManager()
+    manager.stage("claude-code:e1", "private final reply", t0 + 1)
+    manager.activate("claude-code:e1", event, tracker, 30.0, completion=True)
+    host._tracker = tracker
+    host._tracker_cfg = SimpleNamespace(completion_quiet_seconds=30.0)
+    host._final_reply_manager = manager
+    host._advice_pool = object()
+    host._final_reply_capture_enabled = lambda _config: True
+    host._final_reply_completion_enabled = lambda _config: True
+
+    with patch("time.time", return_value=t0 + 67), patch.object(
+        module, "resolve_model_config", return_value={"base_url": "", "api_key": "", "model": ""}
+    ):
+        host._poll_once({})
+
+    texts = [call["parts"][0]["text"] for call in host.pushed]
+    assert any("摘要生成失败" in text for text in texts), texts
+    assert not any("停下来了，等你继续" in text for text in texts), texts
 
 
 def test_resolved_event_stays_registered_until_batch_is_forgotten() -> None:

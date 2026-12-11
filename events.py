@@ -344,6 +344,26 @@ def _full_command(tool_name: str, tool_input: Any) -> str | None:
 
 # ── Claude Code 转录解析 ───────────────────────────────────────────────────
 
+def _is_thinking_only_end_turn(message: dict[str, Any]) -> bool:
+    """Claude may emit a thinking-only end_turn before the visible text record.
+
+    That first record is not a user-visible turn boundary. Treating it as one
+    creates a duplicate completion that can race ahead of the real summary.
+    """
+    if message.get("stop_reason") != "end_turn":
+        return False
+    content = message.get("content")
+    return bool(
+        isinstance(content, list)
+        and content
+        and all(
+            isinstance(block, dict)
+            and block.get("type") in {"thinking", "redacted_thinking"}
+            for block in content
+        )
+    )
+
+
 def parse_transcript_line(line: str, *, with_event_ids: bool = False) -> list[UnifiedEvent]:
     """把一行转录 JSONL 解析成 0..n 个统一事件。纯函数，不碰文件系统。"""
     text = line.strip()
@@ -462,7 +482,8 @@ def parse_transcript_line(line: str, *, with_event_ids: bool = False) -> list[Un
                 **common,
             ))
 
-    if message.get("stop_reason") == "end_turn":
+    if (message.get("stop_reason") == "end_turn"
+            and not _is_thinking_only_end_turn(message)):
         events.append(UnifiedEvent(event=EVENT_TURN_END, tool=None,
                                    summary="这一轮说完了", **common))
         events.append(UnifiedEvent(event=EVENT_WAITING_INPUT, tool=None,
@@ -498,12 +519,17 @@ def parse_transcript_line_with_text(
     if not isinstance(message, dict) or message.get("stop_reason") != "end_turn":
         return events, {}
     content = message.get("content")
-    if not isinstance(content, list):
+    if isinstance(content, str):
+        # Claude message content may legally be a plain string.  It is still
+        # user-visible assistant text and must follow the same privacy gates.
+        text = content.strip()
+    elif isinstance(content, list):
+        parts = [block.get("text") for block in content
+                 if isinstance(block, dict) and block.get("type") == "text"
+                 and isinstance(block.get("text"), str)]
+        text = chr(10).join(parts).strip()
+    else:
         return events, {}
-    parts = [block.get("text") for block in content
-             if isinstance(block, dict) and block.get("type") == "text"
-             and isinstance(block.get("text"), str)]
-    text = "\n".join(parts).strip()
     if not text or len(text) > FINAL_REPLY_TEXT_MAX:
         return events, {}
     return events, {turn_index: text}

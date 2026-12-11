@@ -13,11 +13,17 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from typing import Any
 
-from ..events import UnifiedEvent, parse_transcript_line_with_text
+from ..events import (
+    EVENT_TURN_END,
+    FINAL_REPLY_TEXT_MAX,
+    UnifiedEvent,
+    parse_transcript_line_with_text,
+)
 from .file_window import (
     FileWindow,
     event_timestamp,
@@ -37,7 +43,8 @@ def iter_transcript_files(projects_dir: Any) -> list[Path]:
 
 def read_new_transcript_events(
         path: Any, offset: int = 0, *, include_final_text: bool = False,
-        final_replies: dict[str, str] | None = None) -> tuple[list[UnifiedEvent], int]:
+        final_replies: dict[str, str] | None = None,
+        logger: Any = None) -> tuple[list[UnifiedEvent], int]:
     """从 ``offset`` 字节处读一个新片段，返回 ``(事件, 新 offset)``。
 
     文件被截断或轮转（``size < offset``）时从头读，避免卡死在旧位置。
@@ -75,11 +82,31 @@ def read_new_transcript_events(
 
     consumed = offset + newline + 1
     events: list[UnifiedEvent] = []
+    previous_assistant_text = ""
     line_start = offset
     for raw in chunk[:newline].split(b"\n"):
         parsed, final_texts = parse_transcript_line_with_text(
             raw.decode("utf-8", errors="replace"), with_event_ids=True,
             include_final_text=include_final_text)
+        turn_end_index = next(
+            (index for index, event in enumerate(parsed)
+             if event.event == EVENT_TURN_END), None)
+        fallback_text = (
+            previous_assistant_text
+            if turn_end_index is not None
+            and not final_texts.get(turn_end_index)
+            else ""
+        )
+        if turn_end_index is not None and not fallback_text:
+            try:
+                end_record = json.loads(raw.decode("utf-8", errors="replace"))
+            except (json.JSONDecodeError, ValueError):
+                end_record = {}
+            session = str(end_record.get("sessionId") or "") if isinstance(
+                end_record, dict) else ""
+            if session:
+                fallback_text = _previous_visible_assistant_text(
+                    file_path, line_start, session)
         for event_index, event in enumerate(parsed):
             if not event.event_id:
                 event = event.model_copy(update={
@@ -87,12 +114,141 @@ def read_new_transcript_events(
                         f"claude-code:{file_path}:{line_start}:{event_index}"
                     ),
                 })
-            final_text = final_texts.get(event_index)
+            final_text = final_texts.get(event_index) or (
+                fallback_text if event_index == turn_end_index else "")
             if final_text and final_replies is not None:
                 final_replies[event.event_id] = final_text
+            elif (event_index == turn_end_index and final_replies is not None
+                  and logger is not None):
+                logger.info(
+                    "最终回复 sidecar 未捕获 event_id={} reason={} fallback={}",
+                    event.event_id, _final_reply_miss_reason(
+                        raw.decode("utf-8", errors="replace")),
+                    "present" if fallback_text else "empty")
             events.append(event)
+        previous_assistant_text = _visible_assistant_text(
+            raw.decode("utf-8", errors="replace"))
         line_start += len(raw) + 1
     return events, consumed
+
+
+
+def _visible_assistant_text(line: str) -> str:
+    """Return visible assistant text for same-batch end_turn fallback.
+
+    This is deliberately transient: the text is used only while building the
+    PollBatch sidecar and is never attached to an event or logged.
+    """
+    try:
+        record = json.loads(line)
+    except (json.JSONDecodeError, ValueError):
+        return ""
+    if not isinstance(record, dict) or record.get("type") != "assistant":
+        return ""
+    if bool(record.get("isSidechain")) or record.get("agentId"):
+        return ""
+    message = record.get("message")
+    if not isinstance(message, dict):
+        return ""
+    content = message.get("content")
+    if isinstance(content, str):
+        text = content.strip()
+    elif isinstance(content, list):
+        if any(isinstance(block, dict) and block.get("type") == "tool_use"
+               for block in content):
+            return ""
+        parts = [block.get("text") for block in content
+                 if isinstance(block, dict) and block.get("type") == "text"
+                 and isinstance(block.get("text"), str)]
+        text = chr(10).join(parts).strip()
+    else:
+        return ""
+    return text if text and len(text) <= FINAL_REPLY_TEXT_MAX else ""
+
+
+def _previous_visible_assistant_text(
+        path: Path, before: int, session: str) -> str:
+    """Bounded backward lookup when end_turn landed in a later poll batch.
+
+    The text remains transient and is returned only to the PollBatch sidecar.
+    Stop at the first non-assistant record, tool-use record, subagent record,
+    or different session so stale text can never be attached to a new turn.
+    """
+    window = 256 * 1024
+    start = max(0, before - window)
+    try:
+        with path.open("rb") as handle:
+            handle.seek(start)
+            chunk = handle.read(before - start)
+    except OSError:
+        return ""
+    lines = [line for line in chunk.split(bytes([10])) if line.strip()]
+    for raw in reversed(lines[-64:]):
+        try:
+            record = json.loads(raw.decode("utf-8", errors="replace"))
+        except (json.JSONDecodeError, ValueError):
+            break
+        if not isinstance(record, dict):
+            break
+        if str(record.get("sessionId") or "") != session:
+            break
+        if record.get("type") != "assistant":
+            break
+        if bool(record.get("isSidechain")) or record.get("agentId"):
+            break
+        message = record.get("message")
+        if not isinstance(message, dict):
+            break
+        content = message.get("content")
+        if isinstance(content, list) and any(
+                isinstance(block, dict) and block.get("type") == "tool_use"
+                for block in content):
+            break
+        text = _visible_assistant_text(raw.decode("utf-8", errors="replace"))
+        if text:
+            return text
+    return ""
+
+
+
+def _final_reply_miss_reason(line: str) -> str:
+    """Privacy-safe reason code for a turn_end without final text."""
+    try:
+        record = json.loads(line)
+    except (json.JSONDecodeError, ValueError):
+        return "invalid_json"
+    if not isinstance(record, dict) or record.get("type") != "assistant":
+        return "not_assistant"
+    if bool(record.get("isSidechain")):
+        return "sidechain"
+    if record.get("agentId"):
+        return "subagent"
+    message = record.get("message")
+    if not isinstance(message, dict):
+        return "message_shape"
+    content = message.get("content")
+    if content is None:
+        return "content_missing"
+    if isinstance(content, str):
+        return "empty_text" if not content.strip() else "oversized_text"
+    if not isinstance(content, list):
+        return "content_shape"
+    if not content:
+        return "empty_content"
+    parts = [block.get("text") for block in content
+             if isinstance(block, dict) and block.get("type") == "text"
+             and isinstance(block.get("text"), str)]
+    text = chr(10).join(parts).strip()
+    if not text:
+        if any(isinstance(block, dict) and block.get("type") == "tool_use"
+               for block in content):
+            return "tool_use_only"
+        if any(isinstance(block, dict) and block.get("type") == "thinking"
+               for block in content):
+            return "thinking_only"
+        return "no_text_block"
+    return "oversized_text"
+
 
 
 class _StderrLogger:
@@ -290,7 +446,7 @@ class ClaudeCodeAdapter:
                         initialized.discard(key)
                 new_events, new_offset = read_new_transcript_events(
                     path, offset, include_final_text=self.capture_final_text,
-                    final_replies=final_replies)
+                    final_replies=final_replies, logger=self._logger)
                 offsets[key] = new_offset
                 mtimes[key] = snapshot.mtime_ns
                 if new_offset:

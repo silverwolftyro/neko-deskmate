@@ -101,6 +101,7 @@ def test_events_registered() -> None:
         "hub_toggle_card", "hub_dismiss_card", "hub_confirm_background_end",
         "hub_restore_card", "hub_restore_cards",
             "input_guard_decide", "input_guard_revoke",
+        "security_alert_ack",
         "view_probe", "view_probe_decide", "view_probe_close",
     }, sorted(registered)
     assert registered["startup"].event_type == "lifecycle"
@@ -140,6 +141,7 @@ def test_settings_actions_are_exposed_to_hosted_ui() -> None:
                   "hub_toggle_card", "hub_dismiss_card", "hub_confirm_background_end",
                   "hub_restore_card", "hub_restore_cards",
             "input_guard_decide", "input_guard_revoke",
+        "security_alert_ack",
                   "hook_install"):
         meta = getattr(getattr(cls, entry), "__neko_ui_action__", None)
         assert meta and meta.get("id") == entry, f"{entry} 未注册为 UI action"

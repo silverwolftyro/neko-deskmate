@@ -192,3 +192,38 @@ def __getattr__(name: str):
             if hasattr(module, name):
                 return getattr(module, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+# ── 审批与卡片共用的动作 / 风险 / 规则常量 ──────────────────────────────
+# ── 动作类别：不可恢复 vs 可恢复 ────────────────────────────────────────────
+# 闸门的排除判据是**动作类别**，不是规则名（规格 §16.3 C3）。
+#
+# 为什么不能按规则名排：规则名会随规则库增删而变——C1 之后"删除类"很可能拆成
+# disk_root / system_dir / shadow_copy 好几条。靠 `rule == "delete"` 排除，
+# 就等于每加一条规则都得回来改一遍门控；漏改的那条，配上
+# `auto_decide_max_severity = "critical"` 就被 L2 自动放行了。按类别排，
+# 新规则只要声明自己"不可恢复"就自动继承排除，不需要有人记得改门控。
+ACTION_CLASS_RECOVERABLE = "recoverable"      # 可恢复：删了重建得回来
+# 不可恢复类。**定义在 commands.py**——allowrules 也要读它，而那个模块
+# 不能 import 本模块（会成环）。放叶子模块两个消费方拿同一个值。
+# 只列"不可恢复"这一类。**未判定时按可恢复算**——宁可漏，不可错杀，
+# 与闸门"精度优先"同向；这也意味着将来新规则要显式声明自己不可恢复。
+IRREVERSIBLE_CLASSES = frozenset({ACTION_CLASS_IRREVERSIBLE})
+DEFAULT_ACTION_CLASS = ACTION_CLASS_RECOVERABLE
+
+# 严重度阶梯。与 rules.py 的取值一致，这里只用来比大小。
+SEVERITY_ORDER = {"info": 0, "notice": 1, "warn": 2, "critical": 3}
+# B1/B2 的兜底档：归一化之后仍看不懂的命令、以及解析不出目标的删除，
+# 一律落到 warn——"没见过的默认待定"，绝不进低风险。
+SEVERITY_WARN = "warn"
+SEVERITY_CRITICAL = "critical"
+
+# 风险判定用的默认档：L0 规则没命中就当低风险。
+DEFAULT_RISK_SEVERITY = "notice"
+
+# 审计里的规则名。**都是 Plain words，不许出现内部术语**——审计行会经
+# audit_list 显示给用户看，`irreversible` / `action_class` 这种词上过
+# A 批的禁用词清单，不能从后门绕回来。
+RULE_DELETE = "delete"        # 删除类（rm / del / rmdir / git clean …）
+RULE_DISCARD = "discard"      # 词典认得的不可恢复动作（git reset --hard …）
+RULE_UNCLEAR = "unclear"      # 归一化之后仍看不懂这条命令

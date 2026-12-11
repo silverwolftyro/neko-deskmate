@@ -22,6 +22,10 @@ from types import SimpleNamespace
 
 import pytest
 from plugin.plugins.agent_deskmate import AgentDeskmatePlugin
+from plugin.plugins.agent_deskmate.security_alert import (
+    SecurityAlertManager,
+    SecurityAlertStore,
+)
 from plugin.plugins.agent_deskmate.waiting_view import (
     DEFAULT_STOPPED_RETENTION_SECONDS,
     IDLE_AFTER_SECONDS,
@@ -173,6 +177,30 @@ def test_disabling_the_view_closes_the_already_visible_panel() -> None:
     assert host.ctx.views[0].closed is True
     assert host._waiting_view_id is None
     assert host._waiting_signature is None
+
+
+def test_open_security_alert_forces_hub_even_when_view_is_disabled(tmp_path) -> None:
+    host = _host()
+    host.ctx.views.clear()
+    host._waiting_view_id = None
+    host._waiting_view_on = False
+    alerts = SecurityAlertManager(SecurityAlertStore(tmp_path / "alerts.json"))
+    row, _, _ = alerts.record_dangerous_operation(
+        agent="claude-code", session_id="s1", request_id="r1",
+        tool_name="Bash", input_digest="a" * 64, rule="delete",
+        risk_tier="extreme", severity="critical",
+    )
+    host._security_alerts = alerts
+
+    asyncio.run(host._sync_waiting_view(NOW))  # noqa: SLF001
+    assert host.ctx.created == 1
+    assert host.ctx.views[0].closed is False
+    assert host._waiting_view_id == "v1"
+
+    assert alerts.acknowledge(row["alert_id"], expected_version=row["version"]) == "acknowledged"
+    asyncio.run(host._sync_waiting_view(NOW + 1))  # noqa: SLF001
+    assert host.ctx.views[0].closed is True
+    assert host._waiting_view_id is None
 
 
 def test_a_pending_approval_still_keeps_the_view_open() -> None:

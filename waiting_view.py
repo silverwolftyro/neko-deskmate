@@ -72,6 +72,7 @@ from .background import (
 from .broadcast import SEVERITY_LABEL
 from .commands import COMMAND_DISPLAY_MAX
 from .completion import activity_label
+from .security_alert import summary_for as security_alert_summary
 
 #: 面板标题。窗口内直接以视图标题显示页签，与「任务」并列。
 TITLE = "同桌猫 · 任务卡"
@@ -97,6 +98,7 @@ HUB_TOGGLE_ENTRY = "hub_toggle_card"
 HUB_CONFIRM_BACKGROUND_END_ENTRY = "hub_confirm_background_end"
 INPUT_GUARD_DECIDE_ENTRY = "input_guard_decide"
 INPUT_GUARD_REVOKE_ENTRY = "input_guard_revoke"
+SECURITY_ALERT_ACK_ENTRY = "security_alert_ack"
 
 
 def normalize_stopped_retention(values: object) -> dict[str, float]:
@@ -493,6 +495,28 @@ class InputGuardRow:
 
 
 @dataclass(frozen=True)
+class SecurityAlertRow:
+    """One persistent security banner; acknowledgement is not authorization."""
+
+    alert_id: str
+    agent: str
+    reason_code: str
+    rule: str
+    risk_tier: str
+    count: int
+    created_at: float
+    updated_at: float
+    version: int
+
+    def signature(self) -> tuple:
+        return (
+            self.alert_id, self.agent, self.reason_code, self.rule,
+            self.risk_tier, self.count, _age_bucket(self.created_at),
+            _age_bucket(self.updated_at), self.version,
+        )
+
+
+@dataclass(frozen=True)
 class WaitingState:
     """面板的一次快照。纯数据，便于单测。"""
 
@@ -501,6 +525,7 @@ class WaitingState:
     hidden_count: int = 0
     ignored: tuple[IgnoredCard, ...] = ()
     input_guard: tuple[InputGuardRow, ...] = ()
+    security_alerts: tuple[SecurityAlertRow, ...] = ()
     # 用户显式展开 / 收起的卡片；刷新后保留，不重新折回。
     open_cards: tuple[tuple[str, str, bool], ...] = ()
 
@@ -526,11 +551,12 @@ class WaitingState:
         （加了条流水、徽标换了、分钟数跳了）只 update，不重建——
         每分钟重建一次就是每分钟亮一次圆点。
         """
-        return (self.count + len(self.input_guard),
+        return (self.count + len(self.input_guard) + len(self.security_alerts),
                 tuple(c.signature() for c in self.cards),
                 self.notices, self.hidden_count,
                 tuple(card.signature() for card in self.ignored),
                 tuple(row.signature() for row in self.input_guard),
+                tuple(row.signature() for row in self.security_alerts),
                 self.open_cards)
 
 
@@ -921,12 +947,37 @@ def _input_guard_html(row: InputGuardRow, now: float) -> str:
     )
 
 
+def _security_alert_html(row: SecurityAlertRow) -> str:
+    summary = security_alert_summary({
+        "reason_code": row.reason_code,
+        "rule": row.rule,
+        "risk_tier": row.risk_tier,
+    })
+    count = f" · 共 {row.count} 条" if row.count > 1 else ""
+    alert_id = html.escape(row.alert_id)
+    version = int(row.version)
+    action = f"security_alert_ack_{alert_id}"
+    return (
+        f'<aside class="input-guard security-alert" role="alert" '
+        f'data-alert-id="{alert_id}" data-alert-version="{version}">'
+        f'<p class="guard-title">安全告警 · 需你知晓{count}</p>'
+        f'<p class="guard-meta">{html.escape(row.agent)}</p>'
+        f'<p class="guard-meta">{html.escape(summary)}</p>'
+        '<div class="guard-actions">'
+        f'<button data-neko-action="{action}">已知晓</button>'
+        '</div></aside>'
+    )
+
+
 def build_waiting_html(state: WaitingState) -> str:
     """面板正文。**动态内容全部转义**：工具摘要里有命令原文。"""
     now = time.time()
-    if not state.cards and not state.hidden_count and not state.input_guard:
+    if (not state.cards and not state.hidden_count
+            and not state.input_guard and not state.security_alerts):
         return ("<section><p class=\"meta\">"
                 "现在没有在跑的编码 Agent 会话。</p></section>")
+    security_html = "".join(
+        _security_alert_html(row) for row in state.security_alerts)
     guard_html = "".join(_input_guard_html(row, now) for row in state.input_guard)
     head = (f"{state.count} 个审批在等你"
             if state.count else "会话动态" if state.cards else "任务卡")
@@ -942,7 +993,7 @@ def build_waiting_html(state: WaitingState) -> str:
     recovery = _recovery_html(other_hidden) if other_hidden else ""
     ignored = _ignored_html(state.ignored) if state.ignored else ""
     return (f"<section><p class=\"head\">{html.escape(head)}</p>"
-            f"{guard_html}{body}{log}{recovery}{ignored}</section>")
+            f"{security_html}{guard_html}{body}{log}{recovery}{ignored}</section>")
 
 
 def _card_open_states(state: WaitingState) -> dict[tuple[str, str], bool]:
@@ -1225,6 +1276,12 @@ def _log_html(notices: tuple[str, ...]) -> str:
 def build_waiting_actions(state: WaitingState) -> dict[str, dict[str, object]]:
     """整个面板的按钮映射。**每个按钮带各自那条的 request_id。**"""
     out: dict[str, dict[str, object]] = {}
+    for row in state.security_alerts:
+        out[f"security_alert_ack_{row.alert_id}"] = {
+            "entry": SECURITY_ALERT_ACK_ENTRY,
+            "args": {"alert_id": row.alert_id, "version": row.version},
+            "label": "已知晓",
+        }
     for row in state.input_guard:
         incident = row.incident_id
         if row.state == "pending":
@@ -1287,6 +1344,8 @@ def build_waiting_actions(state: WaitingState) -> dict[str, dict[str, object]]:
 
 def build_waiting_summary(state: WaitingState) -> str:
     """复制/导出用的那一行。"""
+    if state.security_alerts:
+        return f"安全告警：{len(state.security_alerts)} 条需你知晓"
     if state.input_guard:
         return f"键鼠接管防护：{len(state.input_guard)} 条未结束警示"
     if state.count:

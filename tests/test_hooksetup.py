@@ -1071,6 +1071,7 @@ def test_startup_reports_a_copy_it_cannot_rewrite(settings: Path,
 
 def test_claude_code_version_resolves_windows_cmd_shim(monkeypatch) -> None:
     """Windows 上 claude 是无扩展名脚本，必须先解析到 claude.cmd。"""
+    monkeypatch.setattr(hooksetup, "_claude_code_version_cache", None)
     calls = []
 
     def which(name):
@@ -1088,5 +1089,22 @@ def test_claude_code_version_resolves_windows_cmd_shim(monkeypatch) -> None:
 
 
 def test_claude_code_version_returns_unknown_without_executable(monkeypatch) -> None:
+    monkeypatch.setattr(hooksetup, "_claude_code_version_cache", None)
     monkeypatch.setattr(hooksetup.shutil, "which", lambda _name: None)
     assert hooksetup.claude_code_version() is None
+
+
+def test_claude_code_version_is_cached_between_panel_refreshes(monkeypatch) -> None:
+    monkeypatch.setattr(hooksetup, "_claude_code_version_cache", None)
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return types.SimpleNamespace(stdout="2.1.337 (Claude Code)\n")
+
+    monkeypatch.setattr(hooksetup.shutil, "which", lambda _name: r"C:\Tools\claude.cmd")
+    monkeypatch.setattr(hooksetup.subprocess, "run", run)
+
+    assert hooksetup.claude_code_version() == (2, 1, 337)
+    assert hooksetup.claude_code_version() == (2, 1, 337)
+    assert len(calls) == 1

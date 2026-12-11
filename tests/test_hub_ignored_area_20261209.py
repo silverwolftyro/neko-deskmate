@@ -133,8 +133,9 @@ def test_sync_lists_only_snoozed_active_cards() -> None:
     host = _host()
     now = time.time()
     asyncio.run(host._sync_waiting_view(now))
-    assert len(host._waiting_signature[-3]) == 1
-    assert host._waiting_signature[-3][0][1] == "running"
+    # WaitingState.signature()[4] is the ignored-card signature tuple.
+    assert len(host._waiting_signature[4]) == 1
+    assert host._waiting_signature[4][0][1] == "running"
     view = host.ctx.get_view(host._waiting_view_id)
     assert not view.closed
     markup = host.ctx.created[-1]["html"]

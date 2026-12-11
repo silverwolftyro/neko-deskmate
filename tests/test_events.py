@@ -142,6 +142,33 @@ def test_final_reply_text_is_opt_in_and_never_enters_the_event() -> None:
     assert "好的" not in json.dumps(events[0].model_dump(), ensure_ascii=False)
 
 
+def test_thinking_only_end_turn_is_not_a_duplicate_boundary() -> None:
+    record = dict(TURN_END_RECORD)
+    record["message"] = {"stop_reason": "end_turn", "content": [
+        {"type": "thinking", "thinking": "hidden"},
+    ]}
+    assert parse_transcript_line(_json(record)) == []
+    assert parse_transcript_line_with_text(
+        _json(record), include_final_text=True) == ([], {})
+
+
+def test_redacted_thinking_only_end_turn_is_not_a_boundary() -> None:
+    record = dict(TURN_END_RECORD)
+    record["message"] = {"stop_reason": "end_turn", "content": [
+        {"type": "redacted_thinking", "data": "hidden"},
+    ]}
+    assert parse_transcript_line(_json(record)) == []
+
+
+def test_final_reply_accepts_plain_string_message_content() -> None:
+    record = dict(TURN_END_RECORD)
+    record["message"] = {"stop_reason": "end_turn", "content": "字符串最终回复"}
+    events, texts = parse_transcript_line_with_text(
+        _json(record), include_final_text=True)
+    assert [event.event for event in events] == [EVENT_TURN_END, "waiting_input"]
+    assert texts == {0: "字符串最终回复"}
+
+
 def test_final_reply_extraction_excludes_hidden_and_subagent_content() -> None:
     record = dict(TURN_END_RECORD)
     record["message"] = {"stop_reason": "end_turn", "content": [

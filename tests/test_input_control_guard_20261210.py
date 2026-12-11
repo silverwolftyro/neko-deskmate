@@ -98,10 +98,10 @@ def _match_payload(tool_input=None):
 # ── 1. 基础放行 / 拒绝 ─────────────────────────────────────────────────
 
 class TestBasicGate:
-    def test_disabled_always_allows(self):
+    def test_disabled_abstains_to_native_permission_flow(self):
         guard = _make_guard(enabled=False)
         result = guard.pre_tool(_payload())
-        assert result["hookSpecificOutput"]["permissionDecision"] == "allow"
+        assert result == {}
 
     def test_no_match_allows(self):
         guard = _make_guard()

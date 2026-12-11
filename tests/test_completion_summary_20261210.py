@@ -140,8 +140,77 @@ def test_empty_or_oversized_summary_falls_back_once(result: str) -> None:
     notices = tracker.tick(T0 + 32)
     assert len(notices) == 1
     assert notices[0].kind != "completion_summary"
+    assert notices[0].headline.endswith("claude-code 本轮结束，但摘要生成失败")
+    assert "请查看 Agent 原始回复" in notices[0].detail
+    assert tracker.tick(T0 + 100) == []
+
+
+def test_missing_final_reply_retries_once_before_generic_template() -> None:
+    tracker = _tracker()
+    tracker.feed(_action(T0))
+    tracker.feed(_boundary(T0 + 1))
+    assert tracker.mark_completion_summary_retry(
+        "claude-code", "s1", "claude-code:e1", T0 + 4) is True
+    manager = FinalReplyManager()
+    manager.activate("claude-code:e1", _event(T0 + 1, event_id="claude-code:e1"), tracker, 30.0, completion=True)
+
+    assert tracker.tick(T0 + 3) == []
+    assert _poll(manager, tracker, T0 + 4, _Pool()) == []
+    assert tracker.state_of("claude-code", "s1").completion_summary_status == "missed"
+    notices = tracker.tick(T0 + 32)
+    assert len(notices) == 1
     assert notices[0].headline.endswith("claude-code 停下来了，等你继续")
     assert tracker.tick(T0 + 100) == []
+
+
+def test_tracker_waits_for_manager_retry_even_when_poll_is_delayed() -> None:
+    tracker = _tracker()
+    tracker.feed(_action(T0))
+    tracker.feed(_boundary(T0 + 1))
+    assert tracker.mark_completion_summary_retry(
+        "claude-code", "s1", "claude-code:e1", T0 + 4) is True
+    manager = FinalReplyManager()
+    manager.activate("claude-code:e1", _event(T0 + 1, event_id="claude-code:e1"), tracker, 30.0, completion=True)
+
+    assert tracker.tick(T0 + 10) == []
+    assert _poll(manager, tracker, T0 + 10, _Pool()) == []
+    notices = tracker.tick(T0 + 32)
+    assert len(notices) == 1
+    assert notices[0].headline.endswith("claude-code 停下来了，等你继续")
+
+
+def test_gateway_turn_end_does_not_schedule_final_reply_retry() -> None:
+    tracker = _tracker()
+    tracker.feed(_action(T0))
+    tracker.feed(_boundary(T0 + 1))
+    manager = FinalReplyManager()
+    manager.activate(
+        "gateway:proxy_request_logs:1", _event(T0 + 1, event_id="gateway:proxy_request_logs:1"),
+        tracker, 30.0, completion=True)
+    assert manager._completion_retries == {}
+
+
+def test_final_reply_retry_success_uses_summary() -> None:
+    tracker = _tracker()
+    tracker.feed(_action(T0))
+    tracker.feed(_boundary(T0 + 1))
+    assert tracker.mark_completion_summary_retry(
+        "claude-code", "s1", "claude-code:e1", T0 + 4) is True
+    manager = FinalReplyManager()
+    manager.activate("claude-code:e1", _event(T0 + 1, event_id="claude-code:e1"), tracker, 30.0, completion=True)
+
+    manager.stage("claude-code:e1", "重试后识别到最终回复。", T0 + 3)
+    pool = _Pool()
+    assert _poll(manager, tracker, T0 + 4, pool) == []
+    assert pool.futures == []
+    assert _poll(manager, tracker, T0 + 31, pool) == []
+    assert len(pool.futures) == 1
+    pool.futures[0].set_result("重试后的完成摘要。")
+    assert _poll(manager, tracker, T0 + 32, pool) == []
+    notices = tracker.tick(T0 + 32)
+    assert len(notices) == 1
+    assert notices[0].kind == "completion_summary"
+    assert notices[0].headline == "重试后的完成摘要。"
 
 
 def test_model_exception_falls_back_once() -> None:
@@ -150,7 +219,9 @@ def test_model_exception_falls_back_once() -> None:
     _poll(manager, tracker, T0 + 31, pool)
     pool.futures[0].set_exception(RuntimeError("private body"))
     _poll(manager, tracker, T0 + 32, pool)
-    assert len(tracker.tick(T0 + 32)) == 1
+    notices = tracker.tick(T0 + 32)
+    assert len(notices) == 1
+    assert "摘要生成失败" in notices[0].headline
     assert tracker.tick(T0 + 100) == []
 
 
@@ -165,6 +236,7 @@ def test_timeout_cancels_future_and_falls_back() -> None:
     notices = tracker.tick(deadline + 0.1)
     assert len(notices) == 1
     assert notices[0].kind != "completion_summary"
+    assert "摘要生成失败" in notices[0].headline
 
 
 def test_missing_connection_falls_back_without_model_call() -> None:
@@ -174,7 +246,9 @@ def test_missing_connection_falls_back_without_model_call() -> None:
         T0 + 31, tracker, enabled=True, quiet_seconds=30.0,
         connection={}, pool=pool) == []
     assert pool.futures == []
-    assert len(tracker.tick(T0 + 31)) == 1
+    notices = tracker.tick(T0 + 31)
+    assert len(notices) == 1
+    assert "摘要生成失败" in notices[0].headline
 
 
 def test_duplicate_activation_does_not_submit_a_second_model_call() -> None:
@@ -433,3 +507,41 @@ def test_notification_settings_reject_non_boolean_completion_toggle() -> None:
 
     with pytest.raises(ValidationError):
         plugin_mod.NotificationSettingsUpdate(final_reply_completion="true")
+
+
+def test_duplicate_boundary_keeps_recognized_summary_expectation() -> None:
+    tracker, manager = _ready()
+    tracker.feed(_boundary(T0 + 1))
+    pool = _Pool()
+    manager.poll(
+        T0 + 31, tracker, enabled=True, quiet_seconds=30.0,
+        connection={}, pool=pool,
+    )
+    notices = tracker.tick(T0 + 31)
+    assert len(notices) == 1
+    assert "摘要生成失败" in notices[0].headline
+    assert "停下来了，等你继续" not in notices[0].headline
+
+
+def test_late_gateway_activity_cancels_stale_completion_without_generic() -> None:
+    tracker, manager = _ready()
+    tracker.feed(Signal(
+        role=Role.BOUNDARY, agent="claude-code", session="s1",
+        workspace=WD, at=T0 + 32, source_type="proxy_request_logs",
+    ))
+    pool = _Pool()
+    manager.poll(T0 + 32, tracker, enabled=True, quiet_seconds=30.0,
+                 connection={"base_url": "https://example.invalid/v1",
+                             "api_key": "x", "model": "m"},
+                 pool=pool)
+    assert pool.futures == []
+    assert tracker.tick(T0 + 32) == []
+
+
+def test_new_real_round_restores_generic_without_final_reply() -> None:
+    tracker, _manager = _ready()
+    tracker.feed(_action(T0 + 32, "a2"))
+    tracker.feed(_boundary(T0 + 33))
+    notices = tracker.tick(T0 + 64)
+    assert len(notices) == 1
+    assert notices[0].headline.endswith("claude-code 停下来了，等你继续")

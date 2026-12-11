@@ -2,7 +2,7 @@
 id = "agent_deskmate"
 name = "同桌猫"
 description = "替你看着本机的编码 Agent：在需要审批、完成、出错、卡住时按你可调的强度播报与解释，并在 N.E.K.O 里完成同意/拒绝，不必切进 Agent 界面。当前直接观测 Claude Code 与 Codex，网关侧可见走 cc-switch 的 Agent；面板「本机 Agent」会逐个说明其余的是看得见、有条件、还是暂无数据源。"
-version = "0.6.162"
+version = "0.6.172"
 type = "plugin"
 entry = "plugin.plugins.agent_deskmate:AgentDeskmatePlugin"
 
@@ -26,7 +26,7 @@ locales_dir = "i18n"
 "system.network:listen" = { reason = { zh-CN = "在本机监听审批中继端口", en = "Listen on the local approval relay port" } }
 "system.fs:read" = { reason = { zh-CN = "读取 Agent 会话、历史投影、用户配置与审批中继令牌", en = "Read Agent sessions, history projections, user configuration, and the approval relay token" } }
 "system.fs:write" = { reason = { zh-CN = "写入审批审计、备份以及 Claude Code/Codex hook 配置", en = "Write approval audits, backups, and Claude Code/Codex hook configuration" } }
-"system.process:spawn" = { reason = { zh-CN = "运行 hook selfcheck 与 git rev-parse --short HEAD 版本指纹", en = "Run hook self-checks and git rev-parse --short HEAD version fingerprinting" } }
+"system.process:spawn" = { reason = { zh-CN = "运行 hook selfcheck、git rev-parse --short HEAD 版本指纹与 claude --version 版本探测", en = "Run hook self-checks, git rev-parse --short HEAD version fingerprinting, and claude --version detection" } }
 "system.env:read" = { reason = { zh-CN = "读取 CODEX_HOME 等运行环境配置", en = "Read runtime settings such as CODEX_HOME" } }
 "plugin_sdk.main_agent.messages:push" = { reason = { zh-CN = "向 N.E.K.O 推送审批卡片与播报", en = "Push approval cards and notices to N.E.K.O" } }
 

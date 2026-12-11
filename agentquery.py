@@ -47,8 +47,8 @@ import os
 import re
 from pathlib import Path
 
-from .broadcast import redact
 from .panel_state import _DECIDED_BY_OUTCOME, _DECIDED_BY_SUBJECT
+from .redact import redact
 
 #: 工具名。``[A-Za-z0-9_.-]{1,64}`` 且不能全是点——拼进 callback URL 路径段。
 TOOL_NAME = "ask_coding_agents"

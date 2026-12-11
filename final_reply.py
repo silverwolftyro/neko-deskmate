@@ -17,7 +17,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from .adapters.file_window import event_timestamp
-from .broadcast import redact
 from .events import EVENT_TURN_END, FINAL_REPLY_TEXT_MAX
 from .http_transport import HttpResponseTooLarge, open_http, read_http_body
 from .model_advice import (
@@ -28,6 +27,7 @@ from .model_advice import (
     _headers,
 )
 from .progress import Light, Role
+from .redact import redact
 from .tracker import (
     BACKGROUND_ACTIVE,
     BACKGROUND_CLEAR,
@@ -49,7 +49,9 @@ MAX_CANDIDATES = 32
 SIDECAR_TTL_SECONDS = 600.0
 NOTICE_COOLDOWN_SECONDS = 30.0
 COMPLETION_SUMMARY_GRACE_SECONDS = REQUEST_TIMEOUT + 5.0
+FINAL_REPLY_RETRY_SECONDS = 3.0
 MAX_COMPLETION_SUMMARY_CHARS = 160
+MAX_COMPLETION_RETRIES = 32
 PURPOSE_INTERPRETATION = "interpretation"
 PURPOSE_COMPLETION = "completion"
 
@@ -172,6 +174,14 @@ class _Candidate:
     future: Future | None = None
 
 
+@dataclass(eq=False)
+class _CompletionRetry:
+    event_id: str
+    event: Any
+    retry_at: float
+    quiet_seconds: float
+
+
 class FinalReplyManager:
     """Bounded, poll-thread-only sidecar and asynchronous result manager."""
 
@@ -179,6 +189,7 @@ class FinalReplyManager:
         self._logger = logger
         self._staged: dict[str, tuple[str, float]] = {}
         self._candidates: dict[tuple[str, str], _Candidate] = {}
+        self._completion_retries: dict[tuple[str, str], _CompletionRetry] = {}
         self._generations: dict[tuple[str, str], int] = {}
         self._last_notice_at: dict[tuple[str, str], float] = {}
 
@@ -194,6 +205,7 @@ class FinalReplyManager:
                         candidate.agent, candidate.session, candidate.event_id)
         self._staged.clear()
         self._candidates.clear()
+        self._completion_retries.clear()
         self._generations.clear()
         self._last_notice_at.clear()
 
@@ -206,18 +218,24 @@ class FinalReplyManager:
                         key[0], key[1], candidate.event_id)
                 self._candidates.pop(key, None)
                 self._generations[key] = self._generations.get(key, 0) + 1
+        self._completion_retries.clear()
 
     def discard(self, event_id: str) -> None:
         self._staged.pop(event_id, None)
+        for key, retry in list(self._completion_retries.items()):
+            if retry.event_id == event_id:
+                self._completion_retries.pop(key, None)
 
     def invalidate_session(self, agent: str, session: str,
                            *, preserve_completion: bool = False) -> None:
         key = (str(agent), str(session))
         if preserve_completion:
             candidate = self._candidates.get(key)
-            if candidate is not None and candidate.purpose == PURPOSE_COMPLETION:
+            if ((candidate is not None and candidate.purpose == PURPOSE_COMPLETION)
+                    or key in self._completion_retries):
                 return
         self._candidates.pop(key, None)
+        self._completion_retries.pop(key, None)
         self._generations[key] = self._generations.get(key, 0) + 1
 
     def stage(self, event_id: str, text: str, now: float) -> None:
@@ -228,11 +246,33 @@ class FinalReplyManager:
             self._staged.pop(next(iter(self._staged)))
 
     def activate(self, event_id: str, event: Any, tracker: ProgressTracker,
-                 quiet_seconds: float, *, completion: bool = False) -> None:
+                 quiet_seconds: float, *, completion: bool = False,
+                 _retry: bool = True) -> None:
         staged = self._staged.pop(event_id, None)
         if staged is None or event.event != EVENT_TURN_END:
             if completion and event.event == EVENT_TURN_END:
-                self._log("完成摘要候选未激活：缺少最终回复 sidecar event_id={}", event_id)
+                key = (str(event.agent), str(event.session))
+                if _retry and str(event_id).startswith("claude-code:"):
+                    self._completion_retries[key] = _CompletionRetry(
+                        event_id=event_id, event=event,
+                        retry_at=(float(event_timestamp(event) or time.time())
+                                  + FINAL_REPLY_RETRY_SECONDS),
+                        quiet_seconds=float(quiet_seconds),
+                    )
+                    while len(self._completion_retries) > MAX_COMPLETION_RETRIES:
+                        old_key = next(iter(self._completion_retries))
+                        old = self._completion_retries.pop(old_key)
+                        tracker.mark_completion_summary_missed(
+                            old_key[0], old_key[1], old.event_id)
+                    self._log(
+                        "完成摘要最终回复未识别，安排一轮重试 event_id={} "
+                        "sidechain={} subagent_id={}",
+                        event_id, bool(getattr(event, "sidechain", False)),
+                        str(getattr(event, "subagent_id", "") or "-"))
+                elif not _retry and str(event_id).startswith("claude-code:"):
+                    tracker.mark_completion_summary_missed(
+                        key[0], key[1], event_id)
+                    self._log("完成摘要最终回复重试仍未识别 event_id={}", event_id)
             return
         text, staged_at = staged
         key = (str(event.agent), str(event.session))
@@ -311,6 +351,19 @@ class FinalReplyManager:
         if not enabled:
             self.clear(tracker)
             return []
+        for key, retry in list(self._completion_retries.items()):
+            if now < retry.retry_at:
+                continue
+            self._completion_retries.pop(key, None)
+            if retry.event_id in self._staged:
+                self.activate(
+                    retry.event_id, retry.event, tracker, retry.quiet_seconds,
+                    completion=True, _retry=False)
+            else:
+                tracker.mark_completion_summary_missed(
+                    key[0], key[1], retry.event_id)
+                self._log("完成摘要最终回复重试仍未识别 event_id={}",
+                          retry.event_id)
         for event_id, (_text, staged_at) in list(self._staged.items()):
             if now - staged_at > SIDECAR_TTL_SECONDS:
                 self._staged.pop(event_id, None)
@@ -387,6 +440,14 @@ class FinalReplyManager:
                 self._candidates.pop(key, None)
                 self._generations[key] = self._generations.get(key, 0) + 1
                 if candidate.purpose == PURPOSE_COMPLETION:
+                    self._log(
+                        "完成摘要候选作废：会话状态已失效 event_id={} last_event_at={} "
+                        "candidate_at={} background={}",
+                        candidate.event_id,
+                        getattr(state, "last_event_at", None),
+                        candidate.at,
+                        getattr(state, "background_status", None),
+                    )
                     tracker.resolve_completion_summary(
                         key[0], key[1], candidate.event_id, "", now)
                 continue
@@ -394,11 +455,20 @@ class FinalReplyManager:
                     and state.completion_event_id != candidate.event_id):
                 self._candidates.pop(key, None)
                 self._generations[key] = self._generations.get(key, 0) + 1
+                self._log(
+                    "完成摘要候选作废：回合已变更 event_id={} current_event_id={}",
+                    candidate.event_id, state.completion_event_id,
+                )
                 continue
             if candidate.purpose == PURPOSE_COMPLETION and (
                     pool is None or not self._connection_ready(connection)):
                 self._candidates.pop(key, None)
                 self._generations[key] = self._generations.get(key, 0) + 1
+                self._log(
+                    "完成摘要未提交模型：{} event_id={}",
+                    "线程池未就绪" if pool is None else "连接未就绪",
+                    candidate.event_id,
+                )
                 tracker.resolve_completion_summary(
                     key[0], key[1], candidate.event_id, "", now)
                 continue

@@ -101,7 +101,8 @@ _RULES: tuple[tuple[str, re.Pattern[str], str, str], ...] = (
     ),
 )
 
-_BLOCK_COMMENT = re.compile(r"<#.*?#>|/\*.*?\*/", re.S)
+_POWERSHELL_BLOCK_COMMENT = re.compile(r"<#.*?#>", re.S)
+_WRITE_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.S)
 _PRINT_ONLY = re.compile(
     r"^\s*(?:echo|printf|cat|grep|rg|head|tail|sed\s+-n)\b", re.I)
 _COMMAND_SEPARATOR = re.compile(r"(?:&&|\|\||;|\||\$\(|`)")
@@ -119,8 +120,17 @@ class InputControlMatch:
         return SEVERITY_CRITICAL
 
 
-def _strip_comments(text: str) -> str:
-    text = _BLOCK_COMMENT.sub("", str(text or ""))
+def _strip_comments(text: str, tool_name: str = "") -> str:
+    text = str(text or "")
+    # Shell globs such as /a/*/b are not C comments.  Only source-writing
+    # tools may treat /*...*/ as a comment; PowerShell alone uses <#...#>.
+    if tool_name == "prompt":
+        text = _POWERSHELL_BLOCK_COMMENT.sub("", text)
+        text = _WRITE_BLOCK_COMMENT.sub("", text)
+    elif tool_name in {"powershell", "pwsh"}:
+        text = _POWERSHELL_BLOCK_COMMENT.sub("", text)
+    elif tool_name in _WRITE_TOOLS:
+        text = _WRITE_BLOCK_COMMENT.sub("", text)
     kept: list[str] = []
     for line in text.splitlines():
         stripped = line.lstrip()
@@ -131,6 +141,8 @@ def _strip_comments(text: str) -> str:
 
 
 def _is_print_only(text: str) -> bool:
+    if chr(10) in text or chr(13) in text:
+        return False
     return bool(_PRINT_ONLY.match(text)) and not bool(_COMMAND_SEPARATOR.search(text))
 
 
@@ -194,7 +206,7 @@ def detect_input_control(tool_name: str, tool_input: Any) -> InputControlMatch |
         return None
 
     for raw in _tool_texts(name, tool_input):
-        text = _strip_comments(raw)
+        text = _strip_comments(raw, lowered)
         if not text.strip():
             continue
         if lowered in _SHELL_TOOLS and _is_print_only(text):
@@ -234,7 +246,7 @@ def canonical_tool_input_digest(tool_input: Any) -> str:
 def prompt_mentions_input_control(prompt: Any) -> bool:
     """Best-effort context only; never grants authorization."""
 
-    text = _strip_comments(str(prompt or ""))
+    text = _strip_comments(str(prompt or ""), "prompt")
     return any(pattern.search(text) for _rule, pattern, _summary, _action in _RULES)
 
 

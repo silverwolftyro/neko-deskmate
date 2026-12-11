@@ -263,7 +263,7 @@ def build_prompt(*, tool_name: str, command: str, cwd: str, risk: str) -> str:
     卡片上仍是原文（那是用户自己的屏幕，他要看全文才能判断），
     打码只针对"离开本机"的那一份。
     """
-    from .broadcast import redact
+    from .redact import redact
 
     return _PROMPT_TEMPLATE.format(
         tool=tool_name or "未知工具",
@@ -612,7 +612,7 @@ def build_explanation_prompt(*, tool_name: str, command: str, cwd: str,
                              dry_run: bool = False,
                              intent: dict[str, str] | None = None) -> str:
     """按需复核只发命令、目录、规则、本地事实与显式开启的对话上下文。"""
-    from .broadcast import redact
+    from .redact import redact
 
     payload = {
         "tool": tool_name or "未知工具",

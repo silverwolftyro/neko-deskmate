@@ -52,6 +52,7 @@ def build_panel_state(
     agents: list[dict[str, Any]] | None = None,
     agent_sessions: dict[str, list[dict[str, Any]]] | None = None,
     input_guard: list[dict[str, Any]] | None = None,
+    security_alerts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """把插件的内部状态压成面板要的那一份。
 
@@ -96,6 +97,16 @@ def build_panel_state(
             "title": guard_hook.get("title", "输入防护未连接"),
             "detail": guard_hook.get("detail", ""),
             "action": guard_hook.get("action"),
+        })
+
+    alert_rows = list(security_alerts or [])
+    if alert_rows:
+        attention.append({
+            "ts": now,
+            "tone": "danger",
+            "title": f"安全告警：{len(alert_rows)} 条需你知晓",
+            "detail": "请到「喵能力任务」查看；「已知晓」只关闭提醒，不代表操作已执行、已停止或已修复。",
+            "action": None,
         })
 
     guard_rows = list(input_guard or [])

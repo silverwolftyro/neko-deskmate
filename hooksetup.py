@@ -30,6 +30,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -51,6 +52,7 @@ INPUT_GUARD_MARKER = "neko-deskmate-input-guard-relay"
 RELAY_SCRIPT_NAME = "hook_relay.py"
 INPUT_GUARD_SCRIPT_NAME = "input_guard_relay.py"
 INPUT_GUARD_POLICY_NAME = "input_guard.py"
+SECURITY_ALERT_SCRIPT_NAME = "security_alert.py"
 INPUT_GUARD_MATCHER = "^(Bash|PowerShell|Write|Edit|MultiEdit|NotebookEdit|mcp__.*)$"
 INPUT_GUARD_TIMEOUT_SECONDS = 300
 INPUT_GUARD_POST_TIMEOUT_SECONDS = 5
@@ -65,6 +67,9 @@ LEGACY_URL_HOSTS = ("127.0.0.1", "localhost")
 # 自检用的解释器。刻意用 PATH 上的 python 而不是 sys.executable——
 # 宿主进程可能是 Nuitka/mypyc 冻结的，那个"解释器"跑不了独立脚本。
 RELAY_INTERPRETER = "python"
+CLAUDE_CODE_VERSION_TTL_SECONDS = 300.0
+_claude_code_version_lock = threading.Lock()
+_claude_code_version_cache: tuple[float, tuple[int, int, int] | None] | None = None
 
 
 def resolve_relay_interpreter() -> str:
@@ -603,11 +608,14 @@ def input_guard_command(interpreter: str, script: str, port: int, event: str) ->
 
 
 def sync_input_guard(plugin_dir: Any, data_dir: Any) -> tuple[bool, str]:
-    """Copy the standalone detector and fail-closed relay next to the token."""
+    """Copy the standalone detector, alert codec and relay next to the token."""
 
     root = Path(plugin_dir)
     target_dir = Path(data_dir)
-    for name in (INPUT_GUARD_POLICY_NAME, INPUT_GUARD_SCRIPT_NAME):
+    for name in (
+        INPUT_GUARD_POLICY_NAME, SECURITY_ALERT_SCRIPT_NAME,
+        INPUT_GUARD_SCRIPT_NAME,
+    ):
         ok, why = sync_relay(root / name, target_dir / name)
         if not ok:
             return False, why
@@ -615,27 +623,38 @@ def sync_input_guard(plugin_dir: Any, data_dir: Any) -> tuple[bool, str]:
 
 
 def claude_code_version() -> tuple[int, int, int] | None:
-    """Best-effort Claude Code version; None means unknown, not unsupported."""
+    """Best-effort Claude Code version, cached briefly for panel refreshes."""
 
-    # Windows 的 Claude Code 安装通常只提供 POSIX `claude` 脚本与
-    # `claude.cmd`；CreateProcess 不会像 shell 那样自动挑选无扩展名脚本。
-    # 必须先解析成真实可执行路径，否则宿主子进程里会稳定误报版本未知。
-    executable = (
-        shutil.which("claude.cmd")
-        or shutil.which("claude.exe")
-        or shutil.which("claude")
-    )
-    if not executable:
-        return None
-    try:
-        proc = subprocess.run(
-            [executable, "--version"], capture_output=True, text=True,
-            timeout=5, check=False,
+    global _claude_code_version_cache
+    with _claude_code_version_lock:
+        now = time.monotonic()
+        cached = _claude_code_version_cache
+        if cached is not None and now - cached[0] < CLAUDE_CODE_VERSION_TTL_SECONDS:
+            return cached[1]
+
+        # Windows 的 Claude Code 安装通常只提供 POSIX `claude` 脚本与
+        # `claude.cmd`；CreateProcess 不会像 shell 那样自动挑选无扩展名脚本。
+        # 必须先解析成真实可执行路径，否则宿主子进程里会稳定误报版本未知。
+        executable = (
+            shutil.which("claude.cmd")
+            or shutil.which("claude.exe")
+            or shutil.which("claude")
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    match = re.search(r"(\d+)\.(\d+)\.(\d+)", proc.stdout or "")
-    return tuple(int(part) for part in match.groups()) if match else None
+        version: tuple[int, int, int] | None = None
+        if executable:
+            try:
+                proc = subprocess.run(
+                    [executable, "--version"], capture_output=True, text=True,
+                    timeout=5, check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+            else:
+                match = re.search(r"(\d+)\.(\d+)\.(\d+)", proc.stdout or "")
+                if match:
+                    version = tuple(int(part) for part in match.groups())
+        _claude_code_version_cache = (now, version)
+        return version
 
 
 def input_guard_version_supported(version: tuple[int, int, int] | None) -> bool | None:

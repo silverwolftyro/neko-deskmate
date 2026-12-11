@@ -165,7 +165,12 @@ from .events import (
     attribute,
     delegated_server,
 )
-from .final_reply import MODE_INFO, FinalReplyManager, final_reply_mode
+from .final_reply import (
+    FINAL_REPLY_RETRY_SECONDS,
+    MODE_INFO,
+    FinalReplyManager,
+    final_reply_mode,
+)
 from .gated import (
     GATED_DEGRADED_WINDOW_SECONDS,
     MODE_DEGRADED,
@@ -185,6 +190,7 @@ from .hooksetup import (
     INPUT_GUARD_SCRIPT_NAME,
     PRE_SKILL_EVENT_NAME,
     PRE_TOOL_EVENT_NAME,
+    SECURITY_ALERT_SCRIPT_NAME,
     SESSION_END_EVENT_NAME,
     STOP_EVENT_NAME,
     atomic_write_json,
@@ -233,6 +239,11 @@ from .rules import (
     evaluate_transcript_error,
     merge_multi_delete,
 )
+from .security_alert import (
+    SECURITY_ALERT_SPOOL_FILENAME,
+    SecurityAlertManager,
+    SecurityAlertStore,
+)
 from .tracker import (
     BACKGROUND_CLEAR,
     DEFAULT_CONFIG,
@@ -261,12 +272,14 @@ from .waiting_view import (
     INPUT_GUARD_DECIDE_ENTRY,
     INPUT_GUARD_REVOKE_ENTRY,
     MAX_SESSIONS,
+    SECURITY_ALERT_ACK_ENTRY,
     TITLE,
     WAITING_CSS,
     WAITING_RETRY_SECONDS,
     HubDismissal,
     IgnoredCard,
     InputGuardRow,
+    SecurityAlertRow,
     WaitingState,
     build_waiting_actions,
     build_waiting_html,
@@ -1348,6 +1361,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         self._approval: ApprovalGateway | None = None
         self._input_guard: InputControlGuard | None = None
         self._input_guard_store: InputControlStore | None = None
+        self._security_alerts: SecurityAlertManager | None = None
         # 「在等你」常驻面板（0.6.25）。``_waiting_signature`` 记上一次刷新的内容指纹，
         # 没变就不动——年龄每秒在变，跟着刷就是每秒一次 host 投递。
         # ``_waiting_view_id`` 是当前那个视图的 id；None 表示没有。
@@ -1660,6 +1674,18 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 if self._approval is not None else None
             ),
         )
+        security_alert_store = SecurityAlertStore(
+            self.data_path("security-alerts.json"))
+        if security_alert_store.load_error:
+            self.logger.warning(
+                "安全告警快照读取失败（%s）", security_alert_store.load_error)
+        self._security_alerts = SecurityAlertManager(
+            security_alert_store,
+            audit_callback=lambda **fields: (
+                self._approval._record_input_control_audit(**fields)  # noqa: SLF001
+                if self._approval is not None else None
+            ),
+        )
         self._approval = ApprovalGateway(
             self.logger,
             port=port,
@@ -1668,6 +1694,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
             stop_handler=lambda agent, session, status, tasks, crons: self._stop_queue.put(
                 (agent, session, status, tasks, crons, time.time())),
             input_guard=self._input_guard,
+            security_alerts=self._security_alerts,
             timeout_seconds=max(1.0, timeout),
             retention_seconds=max(60.0, retention),
             ai_judgement=_to_bool(section.get("ai_judgement"), False),
@@ -1775,6 +1802,9 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 and relay_matches(
                     self.plugin_dir / INPUT_GUARD_POLICY_NAME,
                     Path(script).with_name(INPUT_GUARD_POLICY_NAME))
+                and relay_matches(
+                    self.plugin_dir / SECURITY_ALERT_SCRIPT_NAME,
+                    Path(script).with_name(SECURITY_ALERT_SCRIPT_NAME))
             )
         health = classify_input_guard_hook(
             installed,
@@ -1794,6 +1824,9 @@ class AgentDeskmatePlugin(NekoPluginBase):
                     and relay_matches(
                         self.plugin_dir / INPUT_GUARD_POLICY_NAME,
                         Path(script).with_name(INPUT_GUARD_POLICY_NAME))
+                    and relay_matches(
+                        self.plugin_dir / SECURITY_ALERT_SCRIPT_NAME,
+                        Path(script).with_name(SECURITY_ALERT_SCRIPT_NAME))
                 )
                 health = classify_input_guard_hook(
                     installed,
@@ -2571,7 +2604,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         overflow = len(order) >= EVENT_ORDER_MAX
         if overflow and not getattr(self, "_event_order_overflow_logged", False):
             self.logger.warning(
-                "全局事件重排缓冲达到上限 %d 条，提前释放并推进水位；"
+                "全局事件重排缓冲达到上限 {} 条，提前释放并推进水位；"
                 "更晚到达的旧事件将按迟到隔离", EVENT_ORDER_MAX)
             self._event_order_overflow_logged = True
         elif len(order) < EVENT_ORDER_MAX:
@@ -2645,9 +2678,14 @@ class AgentDeskmatePlugin(NekoPluginBase):
                         quiet = (self._tracker_cfg.completion_quiet_seconds
                                  if self._tracker_cfg is not None
                                  else DEFAULT_CONFIG.completion_quiet_seconds)
+                        completion_enabled = self._final_reply_completion_enabled(config)
+                        if completion_enabled and str(event_id).startswith("claude-code:"):
+                            self._tracker.mark_completion_summary_retry(
+                                event.agent, event.session, event_id,
+                                now + FINAL_REPLY_RETRY_SECONDS)
                         self._final_reply_manager.activate(
                             event_id, event, self._tracker, quiet,
-                            completion=self._final_reply_completion_enabled(config))
+                            completion=completion_enabled)
                     # 先保存原始通知并标记状态机已推进，再进合并器。
                     # 合并器抛异常时，重放只续做合并/入队，不重复喂 tracker。
                     outbox[event_id] = {
@@ -2712,17 +2750,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
                     count, agent, session or "无")
         except Exception as exc:  # noqa: BLE001 - one phase must not suppress the rest
             self.logger.error("审批闸门结算失败（{}），本轮继续", type(exc).__name__)
-        try:
-            global_notices = self._tracker.tick(time.time(), blocked)
-        except Exception as exc:  # noqa: BLE001 - tick poison must not stop delivery
-            self.logger.error("进度状态机 tick 失败（{}），本轮继续", type(exc).__name__)
-        try:
-            global_notices = self._merger.offer(global_notices, now)
-        except Exception as exc:  # noqa: BLE001 - merger poison must not stop delivery
-            self.logger.error("通知合并失败（{}），本轮继续", type(exc).__name__)
         quiet = (self._tracker_cfg.completion_quiet_seconds
                  if self._tracker_cfg is not None
                  else DEFAULT_CONFIG.completion_quiet_seconds)
+        # 摘要必须先于 tracker.tick：到 due / deadline 时，manager 要么提交模型，
+        # 要么把状态落成 failed；否则 tick 会先发通用保底，摘要失败说明永远赶不上。
         try:
             global_notices.extend(self._final_reply_manager.poll(
                 now, self._tracker, enabled=final_reply_enabled,
@@ -2731,6 +2763,14 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 pool=self._advice_pool))
         except Exception as exc:  # noqa: BLE001 - interpretation must never stop polling
             self.logger.error("最终回复解读轮询失败（{}），本轮继续", type(exc).__name__)
+        try:
+            global_notices.extend(self._tracker.tick(time.time(), blocked))
+        except Exception as exc:  # noqa: BLE001 - tick poison must not stop delivery
+            self.logger.error("进度状态机 tick 失败（{}），本轮继续", type(exc).__name__)
+        try:
+            global_notices = self._merger.offer(global_notices, now)
+        except Exception as exc:  # noqa: BLE001 - merger poison must not stop delivery
+            self.logger.error("通知合并失败（{}），本轮继续", type(exc).__name__)
 
         self._pending_pushes = _prune_pending_jobs(self._pending_pushes, now)
         jobs: list[Callable[[], str]] = list(self._pending_pushes)
@@ -2768,7 +2808,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         overflow_jobs = jobs[len(outcomes):]
         if overflow_jobs:
             self._pending_pushes = self._trim_pending_overflow(overflow_jobs)
-            self.logger.info("本轮推送已达上限 %d 条，余下 %d 条下一轮接着发",
+            self.logger.info("本轮推送已达上限 {} 条，余下 {} 条下一轮接着发",
                              MAX_BROADCAST_PER_TICK, len(self._pending_pushes))
 
         self._maybe_submit_review(reviewer)
@@ -2924,6 +2964,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
         面板要拿它记住"这张视图是绑在哪个角色上的"——见
         ``_sync_waiting_view`` 里 ``target_lanlan`` 那段。
         """
+        if getattr(self, "_security_alerts", None) is not None:
+            self._security_alerts.tick()
+            self._security_alerts.replay_spool(
+                self.data_path(SECURITY_ALERT_SPOOL_FILENAME))
         if getattr(self, "_input_guard", None) is not None:
             self._input_guard.tick()
             for notice in self._input_guard.drain_notices():
@@ -3031,7 +3075,13 @@ class AgentDeskmatePlugin(NekoPluginBase):
         """
         if self._approval is None:
             return
-        if not self._waiting_view_on:
+        security_forced = bool(
+            (getattr(self, "_security_alerts", None) is not None
+             and self._security_alerts.snapshot(open_only=True))
+            or (getattr(self, "_input_guard", None) is not None
+                and self._input_guard.snapshot(unresolved_only=True))
+        )
+        if not self._waiting_view_on and not security_forced:
             if self._waiting_view_id is not None:
                 try:
                     await self.ctx.get_view(
@@ -3114,12 +3164,30 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 if getattr(self, "_input_guard", None) is not None else []
             )
         )
+        security_alert_rows = tuple(
+            SecurityAlertRow(
+                alert_id=str(row.get("alert_id") or ""),
+                agent=str(row.get("agent") or "claude-code"),
+                reason_code=str(row.get("reason_code") or ""),
+                rule=str(row.get("rule") or ""),
+                risk_tier=str(row.get("risk_tier") or ""),
+                count=max(1, int(row.get("count") or 1)),
+                created_at=float(row.get("created_at") or 0),
+                updated_at=float(row.get("updated_at") or 0),
+                version=int(row.get("version") or 1),
+            )
+            for row in (
+                self._security_alerts.snapshot(open_only=True)
+                if getattr(self, "_security_alerts", None) is not None else []
+            )
+        )
         state = WaitingState(
             cards=visible[:MAX_SESSIONS],
             notices=tuple(self._recent_notice_lines()),
             hidden_count=hidden_count,
             ignored=tuple(ignored),
             input_guard=input_guard_rows,
+            security_alerts=security_alert_rows,
             open_cards=tuple(
                 (agent, session, opened)
                 for (agent, session), opened in sorted(card_open.items())
@@ -3154,7 +3222,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
             #
             # **虚报才是滥用，真活着不是**：这里没有任何"把完成的报成运行中"
             # 的成分，收起的依据始终是"确实没有会话、也没有审批了"。
-            if not state.cards and not state.hidden_count and not state.input_guard:
+            if (not state.cards and not state.hidden_count
+                    and not state.input_guard and not state.security_alerts):
                 if self._waiting_view_id is not None:
                     await self.ctx.get_view(
                         self._waiting_view_id,
@@ -3936,6 +4005,33 @@ class AgentDeskmatePlugin(NekoPluginBase):
         await self._sync_waiting_view(time.time(), lanlan=_lanlan_of(_ctx))
         return Ok({"message": "已撤销后续授权；停止状态以可信层确认为准"})
 
+    @ui.action(id=SECURITY_ALERT_ACK_ENTRY, label=tr(
+        "entry.security_alert_ack.name", default="确认已知晓安全告警"))
+    @plugin_entry(
+        id=SECURITY_ALERT_ACK_ENTRY,
+        name=tr("entry.security_alert_ack.name", default="确认已知晓安全告警"),
+        description=tr(
+            "entry.security_alert_ack.description",
+            default="只确认你已看到告警；不代表操作已执行、已停止或已修复。",
+        ),
+    )
+    async def security_alert_ack(self, alert_id: str, version: int, _ctx: dict):
+        if (not isinstance(_ctx, dict) or not self._waiting_view_id
+                or _ctx.get("view_id") != self._waiting_view_id):
+            return Err(SdkError("安全告警确认必须来自当前任务卡视图"))
+        if not isinstance(alert_id, str) or not alert_id or len(alert_id) > 80:
+            return Err(SdkError("安全告警标识无效"))
+        if isinstance(version, bool) or not isinstance(version, int):
+            return Err(SdkError("安全告警版本无效"))
+        if getattr(self, "_security_alerts", None) is None:
+            return Err(SdkError("安全告警服务尚未启动"))
+        result = self._security_alerts.acknowledge(
+            alert_id, expected_version=version)
+        if result != "acknowledged":
+            return Err(SdkError("这条安全告警已失效、版本已变化或审计不可用"))
+        await self._sync_waiting_view(time.time(), lanlan=_lanlan_of(_ctx))
+        return Ok({"message": "已确认知晓；告警不代表操作已停止或已修复"})
+
     @ui.action(id=HUB_TOGGLE_ENTRY, label=tr(
         "entry.hub_toggle_card.name", default="展开或收起任务卡"))
     @plugin_entry(
@@ -4446,6 +4542,9 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 and relay_matches(
                     self.plugin_dir / INPUT_GUARD_POLICY_NAME,
                     Path(guard_script).with_name(INPUT_GUARD_POLICY_NAME))
+                and relay_matches(
+                    self.plugin_dir / SECURITY_ALERT_SCRIPT_NAME,
+                    Path(guard_script).with_name(SECURITY_ALERT_SCRIPT_NAME))
             )
         guard_health = classify_input_guard_hook(
             guard_installed,
@@ -4636,6 +4735,10 @@ class AgentDeskmatePlugin(NekoPluginBase):
             input_guard=(
                 self._input_guard.snapshot(unresolved_only=True)
                 if getattr(self, "_input_guard", None) is not None else []
+            ),
+            security_alerts=(
+                self._security_alerts.snapshot(open_only=True)
+                if getattr(self, "_security_alerts", None) is not None else []
             ),
         )
 
@@ -5254,7 +5357,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
         """
         if self._approval is None:
             return Err(SdkError("审批服务没启动，先启动同桌猫再连接 Claude Code。"))
-        version_supported = input_guard_version_supported(claude_code_version())
+        version_supported = input_guard_version_supported(
+            await asyncio.to_thread(claude_code_version))
         if version_supported is False:
             return Err(SdkError("当前 Claude Code 版本过低；请升级到 2.1.332 或更高版本后重新连接输入防护。"))
         port = self._approval.port
