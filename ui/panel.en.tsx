@@ -1,6 +1,6 @@
-// English locale variant of panel.tsx.
-// Translation is data-driven through t(); keep the functional code in sync
-// with panel.tsx. The host requires this .en.tsx sibling.
+// Generated from panel.tsx by sync_panel_en.py; do not edit manually.
+// Translation stays data-driven through t(); the host requires this .en.tsx sibling.
+// Regenerate after every functional panel change.
 
 import {
   Accordion,
