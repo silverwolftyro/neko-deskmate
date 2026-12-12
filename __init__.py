@@ -349,7 +349,6 @@ from .waiting_view import (
     WAITING_CSS,
     WAITING_RETRY_SECONDS,
     HubDismissal,
-    IgnoredCard,
     InputGuardRow,
     SecurityAlertRow,
     WaitingState,
@@ -360,6 +359,10 @@ from .waiting_view import (
     ignored_card,
     session_cards,
 )
+from .waiting_view import (
+    IgnoredCard as IgnoredCard,
+)
+from .waiting_view_runtime import WaitingViewDeps, sync_waiting_view
 from .warncount import COUNTS_FILENAME
 
 PENDING_COMPLETIONS_FILENAME = "pending-completions.json"
@@ -2100,210 +2103,24 @@ class AgentDeskmatePlugin(NekoPluginBase):
         **不需要 key**：``create_view`` 底层是 ``push_message`` 的 blind 分支，
         不走模型。所以零 key 用户也看得见这一栏——它不是"解释类功能"。
         """
-        if self._approval is None:
-            return
-        security_forced = bool(
-            (getattr(self, "_security_alerts", None) is not None
-             and self._security_alerts.snapshot(open_only=True))
-            or (getattr(self, "_input_guard", None) is not None
-                and self._input_guard.snapshot(unresolved_only=True))
-        )
-        if not self._waiting_view_on and not security_forced:
-            if self._waiting_view_id is not None:
-                try:
-                    await self.ctx.get_view(
-                        self._waiting_view_id,
-                        target_lanlan=self._waiting_lanlan).close()
-                except Exception as exc:  # noqa: BLE001 关闭失败下轮再试
-                    self.logger.warning("关闭「在等你」面板失败（{}）：{}",
-                                        type(exc).__name__, exc)
-                    return
-                self._waiting_view_id = None
-                self._waiting_lanlan = None
-                self._waiting_signature = None
-                self.logger.info("「在等你」面板已关闭（设置中已撤下）")
-            return
-        # 会话状态来自 tracker（谁在跑、灯是什么、这一轮用了什么），
-        # 待决审批来自 gateway（谁在等）。两侧各管一半，拼起来才是那张卡。
-        tracker_sessions = []
-        if self._tracker is not None:
-            tracker_sessions = list(self._tracker.sessions())
-        approvals = self._approval.snapshot()
-        retention = _hub_card_retention(getattr(self, "_last_config", {}) or {})
-        dismissals = getattr(self, "_hub_dismissals", {})
-        for key, dismissal in list(dismissals.items()):
-            if dismissal.mode == "snooze" and dismissal.until <= now:
-                dismissals.pop(key, None)
-        # 先取全量候选，再过滤 / 计数 / 截断：被隐藏的卡片也要计入恢复入口，
-        # 不能因为前 5 张之外还有隐藏卡就让“撤销并恢复”消失。
-        all_cards = session_cards(
-            approvals=approvals, sessions=tracker_sessions, now=now,
-            max_sessions=None, stopped_retention=retention,
-            background_silence_seconds=_background_silence_seconds(
-                getattr(self, "_last_config", {}) or {}))
-        cards_by_key = {(card.agent, card.session): card for card in all_cards}
-        card_open = getattr(self, "_hub_card_open", None)
-        if card_open is None:
-            card_open = self._hub_card_open = {}
-        for key in list(card_open):
-            if key not in cards_by_key:
-                card_open.pop(key, None)
-        while len(card_open) > 256:
-            card_open.pop(next(iter(card_open)))
-        for key, dismissal in list(dismissals.items()):
-            card = cards_by_key.get(key)
-            if (dismissal.mode == "close" and card is not None
-                    and not hub_dismissal_hides(card, dismissal, now)):
-                # 已观察到新活动 / 审批 / 错误：关闭令完成，不再 hysteresis 回吸。
-                dismissals.pop(key, None)
-        visible = tuple(
-            card for card in all_cards
-            if (card.agent, card.session) not in dismissals
-            or not hub_dismissal_hides(
-                card, dismissals[(card.agent, card.session)], now)
-        )
-        hidden_count = len(all_cards) - len(visible)
-        ignored: list[IgnoredCard] = []
-        for card in all_cards:
-            key = (card.agent, card.session)
-            dismissal = dismissals.get(key)
-            if (dismissal is not None and dismissal.mode == "snooze"
-                    and now < dismissal.until and card.manageable
-                    and card.status in {"running", "waiting"}):
-                ignored.append(ignored_card(card, dismissal.until, now))
-        input_guard_rows = tuple(
-            InputGuardRow(
-                incident_id=str(row.get("incident_id") or ""),
-                agent=str(row.get("agent") or "claude-code"),
-                session=str(row.get("session_id") or ""),
-                state=str(row.get("state") or "unconfirmed"),
-                summary=str(row.get("summary") or "检测到键鼠接管操作"),
-                action=str(row.get("action") or "键盘 / 鼠标控制"),
-                target=str(row.get("target") or ""),
-                created_at=float(row.get("created_at") or 0),
-                updated_at=float(row.get("updated_at") or 0),
-                expires_at=float(row.get("expires_at") or 0),
-                input_digest=str(row.get("input_digest") or ""),
-                cancel_result=str(row.get("cancel_result") or ""),
-            )
-            for row in (
-                self._input_guard.snapshot(unresolved_only=True)
-                if getattr(self, "_input_guard", None) is not None else []
-            )
-        )
-        security_alert_rows = tuple(
-            SecurityAlertRow(
-                alert_id=str(row.get("alert_id") or ""),
-                agent=str(row.get("agent") or "claude-code"),
-                reason_code=str(row.get("reason_code") or ""),
-                rule=str(row.get("rule") or ""),
-                risk_tier=str(row.get("risk_tier") or ""),
-                count=max(1, int(row.get("count") or 1)),
-                created_at=float(row.get("created_at") or 0),
-                updated_at=float(row.get("updated_at") or 0),
-                version=int(row.get("version") or 1),
-            )
-            for row in (
-                self._security_alerts.snapshot(open_only=True)
-                if getattr(self, "_security_alerts", None) is not None else []
-            )
-        )
-        state = WaitingState(
-            cards=visible[:MAX_SESSIONS],
-            notices=tuple(self._recent_notice_lines()),
-            hidden_count=hidden_count,
-            ignored=tuple(ignored),
-            input_guard=input_guard_rows,
-            security_alerts=security_alert_rows,
-            open_cards=tuple(
-                (agent, session, opened)
-                for (agent, session), opened in sorted(card_open.items())
-                if (agent, session) in cards_by_key
-            ),
-        )
-        signature = state.signature()
-        if signature == self._waiting_signature:
-            return
-        # 上次提交失败过：**限流重试**（2026-11-28 H 条）。
-        # 签名改成"成功后才记"（见下面 except），于是一次失败之后下一 tick
-        # 就会重试——这是对的，但 approval_tick 是 1 秒一轮，不限流的话
-        # 一次持续失败就是每秒一发提交 + 每秒一条 warning。
-        # 而日志本该是「少播一条的唯一痕迹」，被它自己填满就成了噪音。
-        if self._waiting_failed_at and \
-                now - self._waiting_failed_at < WAITING_RETRY_SECONDS:
-            return
-        previous = self._waiting_signature
-
-        try:
-            # **收起条件改成「一张卡都没有」**（2026-11-29，原来是 ``count == 0``
-            # 即"没有待决审批"）。
-            #
-            # 原来的判据让这个面板退化成了待办清单：会话还在跑，只是恰好没有
-            # 待决审批，整个视图就关了——用户回来看不到"它还在跑"，只看到
-            # 一个空的面孔。而「替你看着 Agent」要回答的正是"现在什么在跑"。
-            #
-            # 新判据下，**会话活着就不收**：``session_cards`` 会把在跑的会话
-            # 排进来；已停下来（done）保留到用户手动关闭，从没跑过的空闲
-            # 会话才靠 ``IDLE_AFTER_SECONDS``（300s）收起。
-            #
-            # **虚报才是滥用，真活着不是**：这里没有任何"把完成的报成运行中"
-            # 的成分，收起的依据始终是"确实没有会话、也没有审批了"。
-            if (not state.cards and not state.hidden_count
-                    and not state.input_guard and not state.security_alerts):
-                if self._waiting_view_id is not None:
-                    await self.ctx.get_view(
-                        self._waiting_view_id,
-                        target_lanlan=self._waiting_lanlan).close()
-                    self.logger.info("「在等你」面板已收起（没有在跑的会话，也没有待决定的审批了）")
-                    self._waiting_view_id = None
-                    self._waiting_lanlan = None
-                # 收起也是成功的一次投递：签名照记，失败计时清掉。
-                # 不记的话下一 tick 又从头跑一遍。
-                self._waiting_signature = signature
-                self._waiting_failed_at = 0.0
-                return
-
-            html_text = build_waiting_html(state)
-            summary = build_waiting_summary(state)
-            # 计数变了才重建：见 docstring 第三条。
-            if previous is None or previous[0] != state.count \
-                    or self._waiting_view_id is None:
-                # **记住这张视图绑在哪个角色上**（2026-11-28 I 条）。
-                # ``create_view`` 的 SDK 原话是"bound to its original
-                # character"——它按创建那一刻的 current_lanlan 绑定。
-                # 而 ``get_view`` 不传 target_lanlan 时用的是**当下**的
-                # current_lanlan。用户中途换了角色，更新就落到另一个人身上，
-                # 而 ``_waiting_view_id`` 还指着旧 id——面板看着不动，
-                # 或者更糟：动到了别人那儿。
-                self._waiting_lanlan = lanlan
-                view = await self.ctx.create_view(
-                    title=TITLE, html=html_text, css=WAITING_CSS,
-                    summary=summary,
-                    actions=build_waiting_actions(state),
-                    target_lanlan=lanlan,
-                )
-                self._waiting_view_id = view.id
-                self.logger.info("「在等你」面板已弹出 {}（{} 条）",
-                                 view.id, state.count)
-            else:
-                await self.ctx.get_view(
-                    self._waiting_view_id,
-                    target_lanlan=self._waiting_lanlan).update(
-                    html=html_text, summary=summary,
-                    actions=build_waiting_actions(state))
-            # **成功之后才记签名**（2026-11-28 H 条）。老实现在 try 之前
-            # 就记了，于是一次提交失败之后，只要别的东西不变就再也不重试——
-            # 有待决审批却没有 HUD，而用户完全看不出是哪一环没成功。
-            self._waiting_signature = signature
-            self._waiting_failed_at = 0.0
-        except CardSubmissionError as exc:
-            # 面板发不出去≠审批不存在：卡片照旧弹、照旧能点。
-            # 这一栏是附赠，不能因为它发不出去就搅了主线。
-            # 签名**不记**、只记失败时刻——上面那道限流靠它。
-            self.logger.warning("「在等你」面板提交失败（{}）：{}",
-                                type(exc).__name__, exc)
-            self._waiting_view_id = None
-            self._waiting_failed_at = now
+        await sync_waiting_view(self, now, lanlan, deps=WaitingViewDeps(
+            hub_card_retention=_hub_card_retention,
+            background_silence_seconds=_background_silence_seconds,
+            session_cards=session_cards,
+            hub_dismissal_hides=hub_dismissal_hides,
+            ignored_card=ignored_card,
+            input_guard_row=InputGuardRow,
+            security_alert_row=SecurityAlertRow,
+            waiting_state=WaitingState,
+            max_sessions=MAX_SESSIONS,
+            waiting_retry_seconds=WAITING_RETRY_SECONDS,
+            build_waiting_html=build_waiting_html,
+            build_waiting_summary=build_waiting_summary,
+            title=TITLE,
+            waiting_css=WAITING_CSS,
+            build_waiting_actions=build_waiting_actions,
+            card_submission_error=CardSubmissionError,
+        ))
 
     async def _announce_auto_allow(self, pending: Any) -> None:
         """自动放行后发一条 blind 通知（规格 §2 硬规则 4）。

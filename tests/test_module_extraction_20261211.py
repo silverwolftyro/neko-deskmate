@@ -24,6 +24,7 @@ from plugin.plugins.agent_deskmate import (
     observation_wiring,
     redact,
     waiting_view,
+    waiting_view_runtime,
 )
 
 MOVED_CALLABLES = (
@@ -513,6 +514,42 @@ def test_approval_service_deps_keep_runtime_patch_seams() -> None:
 
 def test_approval_wiring_does_not_import_the_entry_point() -> None:
     tree = ast.parse(Path(approval_wiring.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}
+        elif isinstance(node, ast.Import):
+            assert all(alias.name != "plugin.plugins.agent_deskmate" for alias in node.names)
+
+def test_entry_point_sync_waiting_view_is_only_a_thin_delegate() -> None:
+    import plugin.plugins.agent_deskmate as entry_point
+
+    tree = ast.parse(Path(entry_point.__file__).read_text(encoding="utf-8"))
+    cls = next(node for node in tree.body
+               if isinstance(node, ast.ClassDef) and node.name == "AgentDeskmatePlugin")
+    method = next(node for node in cls.body
+                  if isinstance(node, ast.AsyncFunctionDef) and node.name == "_sync_waiting_view")
+    assert len(method.body) == 2
+    returned = method.body[1]
+    assert isinstance(returned, ast.Expr)
+    assert isinstance(returned.value, ast.Await)
+    assert isinstance(returned.value.value, ast.Call)
+    assert isinstance(returned.value.value.func, ast.Name)
+    assert returned.value.value.func.id == "sync_waiting_view"
+
+
+def test_waiting_view_deps_keep_runtime_patch_seams() -> None:
+    fields = set(waiting_view_runtime.WaitingViewDeps.__dataclass_fields__)
+    assert {
+        "hub_card_retention", "background_silence_seconds", "session_cards",
+        "hub_dismissal_hides", "ignored_card", "input_guard_row",
+        "security_alert_row", "waiting_state", "max_sessions",
+        "waiting_retry_seconds", "build_waiting_html", "build_waiting_summary",
+        "title", "waiting_css", "build_waiting_actions", "card_submission_error",
+    } <= fields
+
+
+def test_waiting_view_runtime_does_not_import_the_entry_point() -> None:
+    tree = ast.parse(Path(waiting_view_runtime.__file__).read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}
