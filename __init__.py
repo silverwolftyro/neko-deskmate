@@ -307,6 +307,7 @@ from .model_advice import (
     STATE_UNAUTHORIZED,
     ModelAdvisor,
 )
+from .notification_settings import NotificationSettingsDeps, set_notifications
 from .observation_pipeline import ObservationDeps, run_observation_pipeline
 from .observation_wiring import WatcherDeps, ensure_watchers
 from .panel_context_runtime import PanelContextDeps, load_panel_context
@@ -3243,78 +3244,17 @@ class AgentDeskmatePlugin(NekoPluginBase):
     async def settings_set_notifications(
             self, params: NotificationSettingsUpdate, _ctx: dict | None = None):
         """一次保存首屏通知设置；未提供的字段保持不变。"""
-        if params.failure_profile is not None:
-            profile = str(params.failure_profile).strip().lower()
-            if profile not in {"light", "medium", "heavy"}:
-                return Err(SdkError("失败档位只能是 light / medium / heavy"))
-        if params.final_reply_mode is not None:
-            mode = final_reply_mode(params.final_reply_mode)
-            if mode != str(params.final_reply_mode).strip().lower():
-                return Err(SdkError("最终回复解读只能是 off / privacy / info"))
-        config = None
-        if params.voice is True or params.final_reply_completion is True:
-            config = await self._plugin_config()
-        if params.voice is True:
-            if not _has_model_key(config):
-                return Err(SdkError("没配 API key，不能让猫娘念——那需要主模型接一轮。"
-                                    "先在「AI 解释（可选）」里填 key。"))
-        if params.final_reply_completion is True:
-            progress = _tracker_section(config)
-            effective_mode = final_reply_mode(
-                params.final_reply_mode
-                if params.final_reply_mode is not None
-                else progress.get("final_reply_mode"))
-            if effective_mode != MODE_INFO:
-                return Err(SdkError(
-                    "请先把「最终回复解读」切到「信息优先」，再开启完成播报摘要。"))
-            if not _has_model_key(config):
-                return Err(SdkError(
-                    "请先在「AI 解释（可选）」里配置模型 key，再开启完成播报摘要。"))
-            approval = getattr(self, "_approval", None)
-            if (approval is None
-                    or AUTH_SCOPE_FINAL_REPLY_CLOUD not in approval.authorized_scopes()):
-                return Err(SdkError(
-                    "尚未确认最终回复云端授权，请先点击「授权最终回复云端处理」并完成授权。"))
-            effective_boundary = _to_bool(
-                params.boundary_notify
-                if params.boundary_notify is not None
-                else progress.get("boundary_notify"), True)
-            if not effective_boundary:
-                return Err(SdkError("请先开启「完成播报」，再开启完成播报摘要。"))
-        updates = {
-            "boundary_notify": params.boundary_notify,
-            "failure_profile": (str(params.failure_profile).strip().lower()
-                                if params.failure_profile is not None else None),
-            "final_reply_mode": (final_reply_mode(params.final_reply_mode)
-                                 if params.final_reply_mode is not None else None),
-            "final_reply_completion": params.final_reply_completion,
-            "voice": params.voice,
-        }
-        try:
-            for name, value in updates.items():
-                if value is not None:
-                    await self.config.set(f"agent_deskmate.progress.{name}",
-                                          value, timeout=5.0)
-        except Exception as exc:
-            self.logger.error("写通知设置失败：{}", type(exc).__name__)
-            return Err(SdkError("保存失败：{}".format(type(exc).__name__)))
-        config = getattr(self, "_last_config", {}) or {}
-        progress = config.get("progress")
-        if not isinstance(progress, dict):
-            progress = {}
-            config["progress"] = progress
-        for name, value in updates.items():
-            if value is not None:
-                progress[name] = value
-        self._last_config = config
-        if final_reply_mode(progress.get("final_reply_mode")) != MODE_INFO:
-            self._final_reply_manager.clear(getattr(self, "_tracker", None))
-        elif (not _to_bool(progress.get("final_reply_completion"), False)
-              or not _to_bool(progress.get("boundary_notify"), True)):
-            self._final_reply_manager.clear_completion(getattr(self, "_tracker", None))
-        self._sync_tracker_config(config)
-        self.logger.info("通知设置已保存")
-        return Ok({"message": "已保存，下一次播报生效。"})
+        return await set_notifications(self, params, deps=NotificationSettingsDeps(
+            err=Err,
+            ok=Ok,
+            sdk_error=SdkError,
+            final_reply_mode=final_reply_mode,
+            has_model_key=_has_model_key,
+            tracker_section=_tracker_section,
+            mode_info=MODE_INFO,
+            auth_scope_final_reply_cloud=AUTH_SCOPE_FINAL_REPLY_CLOUD,
+            to_bool=_to_bool,
+        ))
 
     @ui.action(id="settings_set_hub_cards",
                label=tr("entry.settings_set_hub_cards.name", default="保存任务卡设置"))

@@ -24,6 +24,7 @@ from plugin.plugins.agent_deskmate import (
     commands,
     configuration,
     delivery,
+    notification_settings,
     observation_pipeline,
     observation_wiring,
     panel_context_runtime,
@@ -835,6 +836,39 @@ def test_approval_explanation_deps_keep_runtime_patch_seams() -> None:
 
 def test_approval_explanation_does_not_import_the_entry_point() -> None:
     tree = ast.parse(Path(approval_explanation.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}
+        elif isinstance(node, ast.Import):
+            assert all(alias.name != "plugin.plugins.agent_deskmate" for alias in node.names)
+
+def test_entry_point_set_notifications_is_only_a_thin_delegate() -> None:
+    import plugin.plugins.agent_deskmate as entry_point
+
+    tree = ast.parse(Path(entry_point.__file__).read_text(encoding="utf-8"))
+    cls = next(node for node in tree.body
+               if isinstance(node, ast.ClassDef) and node.name == "AgentDeskmatePlugin")
+    method = next(node for node in cls.body
+                  if isinstance(node, ast.AsyncFunctionDef) and node.name == "settings_set_notifications")
+    assert len(method.body) == 2
+    returned = method.body[1]
+    assert isinstance(returned, ast.Return)
+    assert isinstance(returned.value, ast.Await)
+    assert isinstance(returned.value.value, ast.Call)
+    assert isinstance(returned.value.value.func, ast.Name)
+    assert returned.value.value.func.id == "set_notifications"
+
+
+def test_notification_settings_deps_keep_runtime_patch_seams() -> None:
+    fields = set(notification_settings.NotificationSettingsDeps.__dataclass_fields__)
+    assert {
+        "err", "ok", "sdk_error", "final_reply_mode", "has_model_key",
+        "tracker_section", "mode_info", "auth_scope_final_reply_cloud", "to_bool",
+    } <= fields
+
+
+def test_notification_settings_does_not_import_the_entry_point() -> None:
+    tree = ast.parse(Path(notification_settings.__file__).read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}
