@@ -10,6 +10,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
+_COMPLETION_RESTORE_MAX_AGE_SECONDS = 600.0
+_COMPLETION_RESTORE_MAX_FUTURE_SKEW_SECONDS = 60.0
+
 
 @dataclass(frozen=True, slots=True)
 class CompletionStoreDeps:
@@ -75,7 +78,12 @@ def restore_pending_completions(host: Any, config: dict[str, Any], deps: Complet
             session = str(record["session"])
         except (KeyError, TypeError, ValueError):
             continue
-        if now - due_at > 600 or due_at > now + 60:
+        # Replay recent completions, but tolerate only a small future clock skew.
+        # The asymmetric windows are intentional: old completions go stale, while
+        # a near-future due_at can be caused by clock adjustment across reload.
+        if now - due_at > _COMPLETION_RESTORE_MAX_AGE_SECONDS:
+            continue
+        if due_at > now + _COMPLETION_RESTORE_MAX_FUTURE_SKEW_SECONDS:
             continue
         mtime = mtimes.get(session)
         if mtime is None or mtime > due_at + 5:

@@ -1095,6 +1095,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
             claude_code_version=claude_code_version,
             outdated=OUTDATED,
             script_missing=SCRIPT_MISSING,
+            ok_state=hookhealth.OK,
             sync_input_guard=sync_input_guard,
         ))
 

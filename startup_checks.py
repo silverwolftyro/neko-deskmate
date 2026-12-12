@@ -41,6 +41,7 @@ class InputGuardCheckDeps:
     claude_code_version: Callable[[], Any]
     outdated: str
     script_missing: str
+    ok_state: str
     sync_input_guard: Callable[[Any, Any], tuple[bool, str]]
 
 
@@ -163,11 +164,11 @@ def check_input_guard_hook(host: Any, port: int, deps: InputGuardCheckDeps) -> N
                 skill_installed=skill_installed,
                 require_skill=True,
             )
-            if health.state == "ok":
+            if health.state == deps.ok_state:
                 host.logger.warning("输入防护中继与检测器副本已自动修复（{}）", script)
         else:
             host.logger.error("输入防护中继与检测器副本修复失败：{}", why)
-    if health.state != "ok":
+    if health.state != deps.ok_state:
         getattr(host.logger, health.log_method)(
             health.log_message, *health.log_args)
 

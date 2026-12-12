@@ -49,7 +49,8 @@ def reset_watch_state(host: Any, deps: WatchStateDeps) -> None:
     if held is not None and len(held):
         host.logger.warning(
             "重载时丢弃 {} 条压在合并窗口里的通知（最晚晚 {}s，"
-            "跨批次合并的代价）", len(held), host._merge_window)
+            "跨批次合并的代价）", len(held),
+            getattr(host, "_merge_window", deps.notice_merge_seconds))
     pending_events = getattr(host, "_event_outbox", None)
     if pending_events:
         host.logger.warning(
@@ -152,4 +153,7 @@ def reset_watch_state(host: Any, deps: WatchStateDeps) -> None:
     host._last_auto_allow_notice_at = 0.0
     host._waiting_signature = None
     host._waiting_failed_at = 0.0
-    getattr(host, "_hub_card_open", {}).clear()
+    card_open = getattr(host, "_hub_card_open", None)
+    if card_open is None:
+        card_open = host._hub_card_open = {}
+    card_open.clear()

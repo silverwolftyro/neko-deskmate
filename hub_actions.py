@@ -39,9 +39,9 @@ async def toggle_card(host: Any, agent: str, session: str, expanded: bool, _ctx:
         card_open = host._hub_card_open = {}
     key = (agent, session)
     previous = card_open.get(key)
-    card_open[key] = not expanded
-    if len(card_open) > 256:
+    if len(card_open) >= 256 and key not in card_open:
         card_open.pop(next(iter(card_open)))
+    card_open[key] = not expanded
     host.logger.info(
         "Hub 卡片切换：agent={} session={} 请求 expanded={} 原状态={} 新状态={}",
         agent, session, expanded, previous, card_open[key])
