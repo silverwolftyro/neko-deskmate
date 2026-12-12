@@ -15,6 +15,7 @@ from plugin.plugins.agent_deskmate import (
     approval_record,
     approval_request,
     approval_store,
+    approval_wiring,
     broadcast,
     commands,
     configuration,
@@ -476,6 +477,42 @@ def test_watcher_deps_keep_runtime_patch_seams() -> None:
 
 def test_watcher_wiring_does_not_import_the_entry_point() -> None:
     tree = ast.parse(Path(observation_wiring.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}
+        elif isinstance(node, ast.Import):
+            assert all(alias.name != "plugin.plugins.agent_deskmate" for alias in node.names)
+
+def test_entry_point_start_approval_service_is_only_a_thin_delegate() -> None:
+    import plugin.plugins.agent_deskmate as entry_point
+
+    tree = ast.parse(Path(entry_point.__file__).read_text(encoding="utf-8"))
+    cls = next(node for node in tree.body
+               if isinstance(node, ast.ClassDef) and node.name == "AgentDeskmatePlugin")
+    method = next(node for node in cls.body
+                  if isinstance(node, ast.FunctionDef) and node.name == "_start_approval_service")
+    assert len(method.body) == 2
+    returned = method.body[1]
+    assert isinstance(returned, ast.Return)
+    assert isinstance(returned.value, ast.Call)
+    assert isinstance(returned.value.func, ast.Name)
+    assert returned.value.func.id == "start_approval_service"
+
+
+def test_approval_service_deps_keep_runtime_patch_seams() -> None:
+    fields = set(approval_wiring.ApprovalServiceDeps.__dataclass_fields__)
+    assert {
+        "thread_pool_executor", "advisor_from_config", "approval_section", "to_number",
+        "hooks_default_port", "default_timeout_seconds", "default_retention_seconds",
+        "auto_off", "auto_low_risk_only", "input_guard_settings", "input_control_store",
+        "input_control_guard", "security_alert_store", "security_alert_manager",
+        "approval_gateway", "ensure_relay_token", "to_bool", "counts_filename",
+        "reviewer_gap", "reviewer_from_config", "hook_timeout_seconds", "time",
+    } <= fields
+
+
+def test_approval_wiring_does_not_import_the_entry_point() -> None:
+    tree = ast.parse(Path(approval_wiring.__file__).read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}

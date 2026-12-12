@@ -124,6 +124,7 @@ from .approval import (
     warning_key,
     warning_mode_for_tier,
 )
+from .approval_wiring import ApprovalServiceDeps, start_approval_service
 from .auto_review import REVIEW_BATCH_MAX, REVIEW_MAX_COMMAND_CHARS, AutoReviewer
 from .broadcast import (
     NOTICE_MERGE_SECONDS,
@@ -1093,97 +1094,30 @@ class AgentDeskmatePlugin(NekoPluginBase):
 
         ``api_key`` 只用来判断"有没有 key"，**不落日志、不进卡片、不给模型**。
         """
-        # 5b：模型建议客户端。零 key（默认）时它是配好的但 enabled=False，
-        # 卡片建议块走降级文案，不会有人去调模型。
-        self._advisor = _advisor_from_config(config)
-        if self._advice_pool is None:
-            # 有界并发：多张审批卡不能互相排到模型建议后面。
-            # 放线程池是因为它是阻塞 IO，不能卡住审批 timer。
-            self._advice_pool = ThreadPoolExecutor(
-                max_workers=4, thread_name_prefix="deskmate-advice")
-        if self._review_pool is None:
-            self._review_pool = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="deskmate-review")
-        section = _approval_section(config)
-        port = int(_to_number(section.get("port"), HOOKS_DEFAULT_PORT))
-        timeout = _to_number(section.get("timeout_mark_expired"), DEFAULT_TIMEOUT_SECONDS)
-        retention = _to_number(section.get("retention_seconds"), DEFAULT_RETENTION_SECONDS)
-        auto_decide = str(section.get("auto_decide") or AUTO_OFF).strip().lower()
-        if auto_decide not in (AUTO_OFF, AUTO_LOW_RISK_ONLY):
-            self.logger.warning(
-                "approval.auto_decide 取值不明（{}），按 off 处理", auto_decide,
-            )
-            auto_decide = AUTO_OFF
-        input_enabled, input_timeout, input_lease = _input_guard_settings(config)
-        self._input_guard_store = InputControlStore(
-            self.data_path("input-control.json"))
-        if self._input_guard_store.load_error:
-            self.logger.warning("输入防护事件快照读取失败（{}），已保留损坏文件副本",
-                                self._input_guard_store.load_error)
-        self._input_guard = InputControlGuard(
-            self._input_guard_store,
-            enabled=input_enabled,
-            timeout_seconds=input_timeout,
-            active_lease_seconds=input_lease,
-            audit_callback=lambda **fields: (
-                self._approval._record_input_control_audit(**fields)  # noqa: SLF001
-                if self._approval is not None else None
-            ),
-        )
-        security_alert_store = SecurityAlertStore(
-            self.data_path("security-alerts.json"))
-        if security_alert_store.load_error:
-            self.logger.warning(
-                "安全告警快照读取失败（%s）", security_alert_store.load_error)
-        self._security_alerts = SecurityAlertManager(
-            security_alert_store,
-            audit_callback=lambda **fields: (
-                self._approval._record_input_control_audit(**fields)  # noqa: SLF001
-                if self._approval is not None else None
-            ),
-        )
-        self._approval = ApprovalGateway(
-            self.logger,
-            port=port,
-            relay_token=ensure_relay_token(self.data_path()),
-            session_end_handler=self._on_agent_session_end,
-            stop_handler=lambda agent, session, status, tasks, crons: self._stop_queue.put(
-                (agent, session, status, tasks, crons, time.time())),
-            input_guard=self._input_guard,
-            security_alerts=self._security_alerts,
-            timeout_seconds=max(1.0, timeout),
-            retention_seconds=max(60.0, retention),
-            ai_judgement=_to_bool(section.get("ai_judgement"), False),
-            auto_decide=auto_decide,
-            auto_decide_max_severity=str(
-                section.get("auto_decide_max_severity") or "notice").strip().lower(),
-            has_api_key=bool(self._advisor.api_key),
-            audit_path=self.data_path("audit.jsonl"),
-            authorization_path=self.data_path("authorization.json"),
-            warning_counts_path=self.data_path(COUNTS_FILENAME),
-            # **建议层的可用性单独传**（规格 Q4）：它跟 L2 的判断后端是两件事。
-            # 曾经这里传的是"judge 在不在"，而 judge 恒为 None，于是模型建议
-            # 明明在工作，启动行一直显示「生效=建议否」。
-            advice_backend_ready=self._advisor.configured(),
-            # B9 自动审查档。默认 None（没配 / 没签字都不接）。
-            reviewer=_reviewer_from_config(config),
-        )
-        if _REVIEWER_GAP[0]:
-            self.logger.warning(
-                "自动审查档已配置但不可用（{}），该档不生效", _REVIEWER_GAP[0],
-            )
-        if not self._approval.start():
-            self._approval = None
-            return
-        self._check_installed_hook_port(port)
-        self._check_input_guard_hook(port)
-        self._check_codex_relay()
-        if timeout >= HOOK_TIMEOUT_SECONDS:
-            self.logger.error(
-                "approval.timeout_mark_expired={}s 不小于 hooks.json 的 hook 超时 {}s，"
-                "我们还没到期宿主就先断开了，pending 会永远等不到标记",
-                timeout, HOOK_TIMEOUT_SECONDS,
-            )
+        return start_approval_service(self, config, ApprovalServiceDeps(
+            thread_pool_executor=ThreadPoolExecutor,
+            advisor_from_config=_advisor_from_config,
+            approval_section=_approval_section,
+            to_number=_to_number,
+            hooks_default_port=HOOKS_DEFAULT_PORT,
+            default_timeout_seconds=DEFAULT_TIMEOUT_SECONDS,
+            default_retention_seconds=DEFAULT_RETENTION_SECONDS,
+            auto_off=AUTO_OFF,
+            auto_low_risk_only=AUTO_LOW_RISK_ONLY,
+            input_guard_settings=_input_guard_settings,
+            input_control_store=InputControlStore,
+            input_control_guard=InputControlGuard,
+            security_alert_store=SecurityAlertStore,
+            security_alert_manager=SecurityAlertManager,
+            approval_gateway=ApprovalGateway,
+            ensure_relay_token=ensure_relay_token,
+            to_bool=_to_bool,
+            counts_filename=COUNTS_FILENAME,
+            reviewer_gap=_REVIEWER_GAP,
+            reviewer_from_config=_reviewer_from_config,
+            hook_timeout_seconds=HOOK_TIMEOUT_SECONDS,
+            time=time,
+        ))
 
     def _check_installed_hook_port(self, port: int) -> None:
         """启动自检：已装进 Claude Code settings 的那条 hook 还好不好用。
