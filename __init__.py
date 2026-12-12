@@ -240,6 +240,7 @@ from .events import (
     delegated_server,
 )
 from .events import EVENT_TURN_END as EVENT_TURN_END
+from .explanation_review import ExplanationReviewDeps, explanation_review
 from .final_reply import FINAL_REPLY_RETRY_SECONDS as FINAL_REPLY_RETRY_SECONDS
 from .final_reply import (
     MODE_INFO,
@@ -2287,113 +2288,20 @@ class AgentDeskmatePlugin(NekoPluginBase):
         上下文只作为本次模型输入，不缓存、不写盘、不进入说明卡。开关开启但
         当前调用无法定位时，不拿模型套话充数，直接保留本地事实。
         """
-        context_enabled = _explain_context_enabled(
-            getattr(self, "_last_config", {}) or {})
-        local_script_summary = heredoc_script_summary(_command_of(pending.request))
-        if local_script_summary:
-            self.logger.info("说明复核请求 {}：本地脚本摘要，未调用模型",
-                             pending.request.request_id)
-            return {
-                "state": STATE_OK,
-                "summary": local_script_summary,
-                "recommendation": "unsure",
-                "origin": "本地脚本摘要（未调用模型）",
-                "detail": "本地脚本摘要（未调用模型）",
-                "context_used": "no",
-                "context_reason": "local_heredoc",
-            }
-        intent = None
-        context_reason = "not_attempted"
-        advisor = self._advisor
-        if advisor is None or not advisor.enabled:
-            context_reason = "advisor_disabled"
-            result = {"state": STATE_DISABLED,
-                      "note": "未开启模型建议，只能展示规则层能讲准的事实。"}
-        elif "ai_judgement" not in self._approval.authorized_scopes():
-            context_reason = "unauthorized"
-            result = {"state": STATE_UNAUTHORIZED,
-                      "note": "尚未授权模型建议，只能展示规则层事实。"}
-        else:
-            gap = advisor.missing()
-            if gap:
-                context_reason = "no_key"
-                result = {"state": STATE_NO_KEY,
-                          "note": "未配 key，无法做语义复核；仍可查看规则事实。"}
-            else:
-                if context_enabled:
-                    context_reasons: list[str] = []
-                    intent = await asyncio.to_thread(
-                        read_agent_intent,
-                        pending.request.agent,
-                        pending.request.transcript_path,
-                        tool_use_id=pending.request.tool_use_id,
-                        tool_name=pending.request.tool_name,
-                        command=_command_of(pending.request),
-                        tool_input_digest=getattr(pending.request,
-                                                  "tool_input_digest", ""),
-                        turn_id=getattr(pending.request, "turn_id", ""),
-                        reason_out=context_reasons,
-                    )
-                    context_reason = (context_reasons[0] if context_reasons
-                                      else ("ok" if intent else "unavailable"))
-                    if intent is None:
-                        result = {
-                            "state": "no_context",
-                            "note": self._context_unavailable_note(context_reason),
-                        }
-                else:
-                    context_reason = "disabled"
-                if not context_enabled or intent is not None:
-                    loop = asyncio.get_running_loop()
-                    explain_kwargs = dict(
-                        tool_name=pending.request.tool_name,
-                        command=_command_of(pending.request),
-                        cwd=pending.request.working_directory or "",
-                        severity=pending.severity,
-                        rule=pending.rule,
-                        action_class=pending.action_class,
-                        facts=await asyncio.to_thread(local_facts_for, pending),
-                        uncertainty_reasons=pending.uncertainty_reasons,
-                        dry_run=bool(getattr(pending.analysis, "dry_run", False)),
-                        intent=intent,
-                    )
-                    try:
-                        if self._advice_pool is not None:
-                            review = await loop.run_in_executor(
-                                self._advice_pool,
-                                lambda: advisor.explain(**explain_kwargs),
-                            )
-                        else:
-                            review = await asyncio.to_thread(
-                                advisor.explain, **explain_kwargs)
-                        result = review.as_dict()
-                        if not intent:
-                            for key in ("task_evidence", "necessity", "alignment"):
-                                result[key] = ""
-                        if (intent and result.get("task_evidence")
-                                and not _task_evidence_supported(
-                                    result["task_evidence"], intent)):
-                            result["task_evidence"] = ""
-                            result["evidence_rejected"] = "yes"
-                        if review.state != STATE_OK:
-                            result["note"] = (
-                                "模型复核失败，只展示规则层能讲准的事实。"
-                            )
-                        elif review.detail:
-                            result["note"] = (
-                                "模型返回格式不完整，已展示可读部分；请勿当作决定依据。"
-                            )
-                    except Exception as exc:  # noqa: BLE001  解释失败不能炸掉审批入口
-                        self.logger.warning("解释复核异常（{}）", type(exc).__name__)
-                        result = {"state": STATE_ERROR,
-                                  "note": "模型复核失败，只展示规则层事实。"}
-        result["context_used"] = "yes" if intent else "no"
-        result["context_reason"] = context_reason
-        self.logger.info("解释复核请求 {}：state={} model={} context={} reason={}",
-                         pending.request.request_id, result.get("state", ""),
-                         result.get("model", ""), result["context_used"],
-                         context_reason)
-        return result
+        return await explanation_review(self, pending, deps=ExplanationReviewDeps(
+            explain_context_enabled=_explain_context_enabled,
+            heredoc_script_summary=heredoc_script_summary,
+            command_of=_command_of,
+            state_ok=STATE_OK,
+            state_disabled=STATE_DISABLED,
+            state_unauthorized=STATE_UNAUTHORIZED,
+            state_no_key=STATE_NO_KEY,
+            state_error=STATE_ERROR,
+            asyncio=asyncio,
+            read_agent_intent=read_agent_intent,
+            local_facts_for=local_facts_for,
+            task_evidence_supported=_task_evidence_supported,
+        ))
 
     async def _settle_approval_card(self, pending: Any) -> None:
         """用户点完（或到期）后把卡片改成结果态，并清掉按钮防重复点。"""
