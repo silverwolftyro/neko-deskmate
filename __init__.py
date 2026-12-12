@@ -130,6 +130,7 @@ from .approval_card_runtime import (
     create_approval_card,
     settle_approval_card,
 )
+from .approval_explanation import ApprovalExplanationDeps, build_approval_explanation
 from .approval_wiring import ApprovalServiceDeps, start_approval_service
 from .auto_review import REVIEW_BATCH_MAX, REVIEW_MAX_COMMAND_CHARS, AutoReviewer
 from .broadcast import (
@@ -2702,126 +2703,23 @@ class AgentDeskmatePlugin(NekoPluginBase):
         pending = self._approval.find(request_id)
         if pending is None:
             return Err(SdkError("找不到这个审批请求（可能已过期并被清理）"))
-        if pending.request.tool_name == PLAN_REVIEW_TOOL:
-            # 计划审核有自己的语义：正文就是上下文，不需要转录定位，也不能
-            # 回退成“未识别命令”。本地摘要零 API，避免模型把 Markdown 当 shell。
-            explanation = plan_review_explanation(
-                plan=pending.request.plan,
-                agent=pending.request.agent,
-                working_directory=pending.request.working_directory,
-                session_id=pending.request.session_id,
-                timeout_seconds=self._approval.timeout_seconds,
-            )
-            await self._show_explain_card(pending, explanation)
-            return Ok(explanation)
-        if not request_has_command(pending.request):
-            # 文件路径、文件内容、搜索关键词都不是 shell 命令；用工具自身的
-            # 语义解释，不再回退到“未识别命令”。
-            explanation = tool_action_explanation(
-                tool_name=pending.request.tool_name,
-                tool_input=pending.request.tool_input,
-                agent=pending.request.agent,
-                working_directory=pending.request.working_directory,
-                session_id=pending.request.session_id,
-                timeout_seconds=self._approval.timeout_seconds,
-            )
-            await self._show_explain_card(pending, explanation)
-            return Ok(explanation)
-        advice = getattr(pending, "advice", None) or {}
-        explanation = await asyncio.to_thread(
-            explain_request,
-            tool_name=pending.request.tool_name,
-            tool_summary=pending.request.tool_summary,
-            working_directory=pending.request.working_directory,
-            rule=pending.rule,
-            severity=pending.severity,
-            command=_command_of(pending.request),
-            # 完整命令原文（A 批 A1）：主卡只显示前 80 字，全文在这里。
-            full_command=_command_of(pending.request),
-            model_reason=advice.get("reason", ""),
-            basis=advice.get("basis", ""),
-            # 没接入模型/没签字时那句陈述。主卡不放它（正文四行），
-            # 但用户点「这是什么」时该看到。
-            model_note=(advice_text(advice.get("state", ADVICE_STATE_FALLBACK))
-                        if advice.get("state") != ADVICE_STATE_READY else ""),
-            # 2026-11-24 真机验收 §5.4：模型的结论从主卡撤到这里。
-            # 主卡正文只留「删哪个文件 + 允许/拒绝分别会怎样」。
-            # advice_state 一并传过来：结论的三道闸门（只有真拿到建议才可能是
-            # "建议允许" / 命令超长时为空 / 第三态不显示）现在守在这个函数里。
-            conclusion=advice.get("conclusion", ""),
-            advice_state=advice.get("state", ADVICE_STATE_FALLBACK),
-            session_id=pending.request.session_id,
-            # E 批：卡片上「谁请求执行」「到期后由谁接手」按来源写。
-            # 接 Codex 的 hooks 之后同一张卡会替 Codex 出现，那时还写着
-            # Claude Code 就是错归因。
-            agent=pending.request.agent,
-            timeout_seconds=self._approval.timeout_seconds,
-            verbosity=_verbosity_of(getattr(self, "_last_config", {}) or {}),
-            # B7：执行者与上游从主卡搬进「这是什么」。
-            subject=describe_actor(
-                executor=pending.request.agent or "claude-code",
-                requester_evidence="", requester=None,
-            ),
-            upstream=pending.request.upstream,
-            uncertainty_reasons=pending.uncertainty_reasons,
-            analysis=pending.analysis,
-            target_missing=pending.target_missing,
-        )
-        # 目标不存在时本地事实已经足够，停止调用模型：让模型去解释一条
-        # 空操作，只会生成“可能用于探针”这类没有证据的废话。
-        if explanation.get("target_missing") == "yes":
-            review: dict[str, str] = {}
-        else:
-            review = await self._explanation_review(pending)
-        explanation["review_state"] = review.get("state", "")
-        explanation["review_detail"] = review.get("detail", "")
-        explanation["review_summary"] = review.get("summary", "")
-        explanation["context_used"] = review.get("context_used", "no")
-        explanation["review_task_evidence"] = review.get("task_evidence", "")
-        explanation["review_necessity"] = review.get("necessity", "")
-        explanation["review_alternative"] = review.get("alternative", "")
-        explanation["review_evidence_rejected"] = review.get("evidence_rejected", "")
-        if review.get("context_used") == "yes":
-            alignment = review.get("alignment")
-            if alignment:
-                explanation["prompt_alignment"] = alignment
-        else:
-            # 没有对话上下文时，这两行不再用“无法核对 / 无法判断”占位。
-            explanation["review_necessity"] = ""
-            explanation.pop("prompt_alignment", None)
-        explanation["review_origin"] = review.get("origin", "")
-        explanation["review_retention"] = review.get("retention", "")
-        explanation["review_reason"] = review.get("reason", "")
-        recommendation = review.get("recommendation", "")
-        explanation["review_model_recommendation"] = recommendation
-        if recommendation in {"allow", "deny", "unsure"}:
-            safe, conflict = safe_conclusion(
-                recommendation, risk=pending.severity,
-                action_class=pending.action_class, rule=pending.rule,
-            )
-            explanation["review_recommendation"] = (
-                "unsure" if conflict or getattr(pending, "uncertain", False)
-                else recommendation
-            )
-            rule_reasons: list[str] = []
-            if conflict:
-                rule_reasons.append("本地规则为高风险，未采纳模型的允许建议。")
-            if getattr(pending, "uncertain", False):
-                rule_reasons.append(
-                    "命令解析不确定，未采纳模型的允许建议。"
-                    if recommendation == "allow"
-                    else "命令解析不确定，模型建议仅供复核。"
-                )
-            if rule_reasons:
-                explanation["review_rule_reason"] = "；".join(rule_reasons)
-        explanation["review_note"] = review.get("note") or (
-            "仅基于命令与本地事实；是否还要保留，只有你能判断。"
-        )
-        explanation["rule_conclusion"] = _rule_conclusion(
-            pending.rule, pending.severity, pending.action_class,
-            unknown=explanation.get("unknown_commands") == "yes",
-            uncertain=explanation.get("uncertain") == "yes",
-        )
+        explanation = await build_approval_explanation(
+            self, pending, deps=ApprovalExplanationDeps(
+                plan_review_tool=PLAN_REVIEW_TOOL,
+                plan_review_explanation=plan_review_explanation,
+                request_has_command=request_has_command,
+                tool_action_explanation=tool_action_explanation,
+                asyncio=asyncio,
+                explain_request=explain_request,
+                command_of=_command_of,
+                advice_text=advice_text,
+                advice_state_fallback=ADVICE_STATE_FALLBACK,
+                advice_state_ready=ADVICE_STATE_READY,
+                verbosity_of=_verbosity_of,
+                describe_actor=describe_actor,
+                safe_conclusion=safe_conclusion,
+                rule_conclusion=_rule_conclusion,
+            ))
         await self._show_explain_card(pending, explanation)
         return Ok(explanation)
 

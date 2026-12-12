@@ -12,6 +12,7 @@ from plugin.plugins.agent_deskmate import (
     approval,
     approval_card_runtime,
     approval_cards,
+    approval_explanation,
     approval_http,
     approval_policy,
     approval_record,
@@ -799,6 +800,41 @@ def test_startup_check_deps_keep_runtime_patch_seams() -> None:
 
 def test_startup_checks_do_not_import_the_entry_point() -> None:
     tree = ast.parse(Path(startup_checks.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}
+        elif isinstance(node, ast.Import):
+            assert all(alias.name != "plugin.plugins.agent_deskmate" for alias in node.names)
+
+def test_entry_point_approval_explain_is_validation_and_submission_only() -> None:
+    import plugin.plugins.agent_deskmate as entry_point
+
+    tree = ast.parse(Path(entry_point.__file__).read_text(encoding="utf-8"))
+    cls = next(node for node in tree.body
+               if isinstance(node, ast.ClassDef) and node.name == "AgentDeskmatePlugin")
+    method = next(node for node in cls.body
+                  if isinstance(node, ast.AsyncFunctionDef) and node.name == "approval_explain")
+    called = {
+        node.func.id for node in ast.walk(method)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert "build_approval_explanation" in called
+    assert "explain_request" not in called
+    assert "safe_conclusion" not in called
+
+
+def test_approval_explanation_deps_keep_runtime_patch_seams() -> None:
+    fields = set(approval_explanation.ApprovalExplanationDeps.__dataclass_fields__)
+    assert {
+        "plan_review_tool", "plan_review_explanation", "request_has_command",
+        "tool_action_explanation", "asyncio", "explain_request", "command_of",
+        "advice_text", "advice_state_fallback", "advice_state_ready", "verbosity_of",
+        "describe_actor", "safe_conclusion", "rule_conclusion",
+    } <= fields
+
+
+def test_approval_explanation_does_not_import_the_entry_point() -> None:
+    tree = ast.parse(Path(approval_explanation.__file__).read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}
