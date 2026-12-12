@@ -145,6 +145,7 @@ from .broadcast import (
 from .broadcast_review_settings import BroadcastReviewSettingsDeps, set_broadcast_review
 from .broadcast_speak_settings import BroadcastSpeakSettingsDeps, set_speak
 from .card_advice import CardAdviceDeps, advice_for_card
+from .codex_hook_install import CodexHookInstallDeps, install_codex_hook
 from .codex_hooksetup import (
     CC_RELAY_SCRIPT_NAME,
     CODEX_RELAY_SCRIPT_NAME,
@@ -3426,83 +3427,23 @@ class AgentDeskmatePlugin(NekoPluginBase):
         偷偷改信任：确认框明确说会写 config.toml 的授信记录，用户点确认
         就是把 Codex 那次 `t` 的同意搬到产品里做一次。
         """
-        if self._approval is None:
-            return Err(SdkError("审批服务没启动，先启动同桌猫再连接 Codex。"))
-        port = self._approval.port
-        # **两份都要同步**：`codex_hook_relay.py` 是个壳，它
-        # `import hook_relay` 拿探活/转发/形状校验/纯 ASCII 输出那一套。
-        # 只同步壳的话，从没装过 Claude Code hook 的用户（数据目录里没有
-        # `hook_relay.py`）一跑就 ImportError——真机 2026-11-30 抓到：
-        # 面板上永远出不了 `ready`，而原因藏在一条没人看的日志里。
-        target = installed_codex_relay_path(self.data_path())
-        for name in (CODEX_RELAY_SCRIPT_NAME, CC_RELAY_SCRIPT_NAME):
-            source = self.plugin_dir / name
-            if not source.is_file():
-                return Err(SdkError(f"插件目录里没有中继脚本：{source}"))
-            ok, why = await asyncio.to_thread(sync_relay, source, target.with_name(name))
-            if not ok:
-                self.logger.error("中继副本同步失败（{}）：{}", name, why)
-                return Err(SdkError(str(why or f"中继脚本 {name} 同步失败")))
-        ok, why = await asyncio.to_thread(relay_selfcheck, target)
-        if not ok:
-            self.logger.error("Codex 中继自检不过：{}", why)
-            return Err(SdkError(str(why or "中继脚本自检失败")))
-        config = codex_hooks_path()
-        result = await asyncio.to_thread(
-            write_config, config, build_config(script=target, port=port),
-            backup_dir=self.data_path("hook-backups"),
-        )
-        if not result.get("ok"):
-            self.logger.error("Codex hook 装配失败：{}", result.get("reason"))
-            return Err(SdkError(str(result.get("reason") or "连接失败")))
-        self.logger.info("Codex hook 已装配到 {}（端口 {}，备份 {}）",
-                         result["config_file"], port,
-                         result.get("backup") or "无（原本没有该文件）")
-
-        trust_result = None
-        if kwargs.get("trust") is True:
-            toml = config.parent / "config.toml"
-            if await asyncio.to_thread(trust_state, result["config_file"], toml_path=toml) == "trusted":
-                # 已经授信且内容没变：别重写用户的全局配置，也别骗人说
-                # "需要重启"——当前进程早就拿着有效授信。
-                trust_result = {"ok": True, "config_file": str(toml),
-                                "backup": None, "requires_restart": False}
-            else:
-                trust_result = await asyncio.to_thread(
-                    grant_trust,
-                    result["config_file"],
-                    toml_path=toml,
-                    backup_dir=self.data_path("hook-backups"),
-                )
-                if not trust_result.get("ok"):
-                    self.logger.error("Codex hook 授信失败：{}", trust_result.get("reason"))
-                    return Err(SdkError(str(trust_result.get("reason") or "授信失败")))
-                self.logger.info("Codex hook 已授信（{}，备份 {}；运行中的 Codex 下次启动加载）",
-                                 trust_result["key"],
-                                 trust_result.get("backup") or "无（原本没有该文件）")
-
-        trust = await asyncio.to_thread(
-            trust_state, result["config_file"], toml_path=config.parent / "config.toml",
-        )
-        if trust == "trusted":
-            message = "已装配并授信。Codex 需要审批的动作会先来问你。"
-            if (trust_result or {}).get("requires_restart"):
-                message += "运行中的 Codex 下次启动加载这条授信。"
-        else:
-            message = ("已装配，但授信记录没生效。请在面板里再点一次"
-                       "「装配并授信」；不需要去 Codex 里按 t。")
-        return Ok({
-            "installed": True,
-            "config_file": result["config_file"],
-            "backup": result.get("backup"),
-            "relay_file": str(target),
-            "port": port,
-            "trust": trust,
-            "trust_config_file": (trust_result or {}).get("config_file"),
-            "trust_backup": (trust_result or {}).get("backup"),
-            "requires_restart": bool((trust_result or {}).get("requires_restart")),
-            "message": message,
-        })
+        return await install_codex_hook(
+            self, kwargs, deps=CodexHookInstallDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                installed_codex_relay_path=installed_codex_relay_path,
+                codex_relay_script_name=CODEX_RELAY_SCRIPT_NAME,
+                cc_relay_script_name=CC_RELAY_SCRIPT_NAME,
+                sync_relay=sync_relay,
+                relay_selfcheck=relay_selfcheck,
+                codex_hooks_path=codex_hooks_path,
+                write_config=write_config,
+                build_config=build_config,
+                trust_state=trust_state,
+                grant_trust=grant_trust,
+                asyncio=asyncio,
+            ))
 
     @ui.action(id="codex_hook_status",
                label=tr("entry.codex_hook_status.name", default="Codex 审批 hook 状态"))
