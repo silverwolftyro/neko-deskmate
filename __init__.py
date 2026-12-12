@@ -346,6 +346,7 @@ from .model_test_runtime import ModelTestDeps, test_model
 from .notification_settings import NotificationSettingsDeps, set_notifications
 from .observation_pipeline import ObservationDeps, run_observation_pipeline
 from .observation_wiring import WatcherDeps, ensure_watchers
+from .onboarding_card_runtime import OnboardingCardDeps, create_onboarding_card
 from .panel_context_runtime import PanelContextDeps, load_panel_context
 from .panel_state import build_panel_state
 from .progress import ROLE_BOUNDARY, ROLE_WAITING, signal_from_event
@@ -2668,33 +2669,14 @@ class AgentDeskmatePlugin(NekoPluginBase):
     )
     async def onboarding_test_card(self, **_):
         """发一张无副作用的展示卡；不进入审批状态机。"""
-        if self._approval is None or not self._approval.running():
-            return Err(SdkError("同桌猫没在运行，先启动插件再发测试卡。"))
-        banner = (
-            '<div style="margin-bottom:8px;padding:8px 10px;border-radius:8px;'
-            'background:var(--neko-hud-subtle-bg,rgba(0,0,0,.06));'
-            'border:1px solid var(--neko-popup-border-color,#e5e7eb);'
-            'font-size:12px;line-height:1.5;overflow-wrap:anywhere">'
-            '<strong>测试卡：不会执行命令，也不会创建待审批。</strong><br>'
-            '只验证 N.E.K.O 卡片显示；下面的审批按钮不可用。'
-            '</div>'
-        )
-        html = banner + build_card_html(
-            subject="测试", tool_summary="Bash: npm test",
-            session_id="onboarding-preview", working_directory=None,
-            command="npm test", risk="notice", interactive=False,
-        )
-        try:
-            card = await self.ctx.create_card(
-                html=html, css=CARD_CSS, summary="同桌猫 · 测试卡",
-            )
-        except CardSubmissionError as exc:
-            self.logger.warning("测试卡提交失败（{}）：{}",
-                                type(exc).__name__, exc)
-            return Err(SdkError(f"测试卡没提交成功：{exc}"))
-        self.logger.info("测试卡已弹出 {}", card.id)
-        return Ok({"message": "测试卡已发送；不会执行命令或创建待审批。",
-                   "card_id": card.id})
+        return await create_onboarding_card(self, deps=OnboardingCardDeps(
+            build_card_html=build_card_html,
+            card_css=CARD_CSS,
+            card_submission_error=CardSubmissionError,
+            err=Err,
+            ok=Ok,
+            sdk_error=SdkError,
+        ))
 
     def _panel_hook_health(self) -> dict[str, object]:
         """同步读取 hook 配置；由 panel_context 丢到线程，避免慢盘卡住事件循环。"""
