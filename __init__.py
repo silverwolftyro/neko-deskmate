@@ -360,6 +360,7 @@ from .tracker import (
 from .tracker import (
     TrackerConfig as TrackerConfig,
 )
+from .view_probe_runtime import ViewProbeDeps, close_probe, create_probe, decide_probe
 from .viewcard import (
     ENTRY_VIEW_CLOSE,
     ENTRY_VIEW_DECIDE,
@@ -2247,30 +2248,18 @@ class AgentDeskmatePlugin(NekoPluginBase):
         **开发开关关着时直接拒绝**：它抢的是每插件每角色唯一的活动视图位，
         误触一次就把「在等你」面板顶掉了。见 ``_probe_enabled``。
         """
-        if not self._probe_enabled():
-            return Err(SdkError(
-                "视图探针没开。它是开发期验证 ctx.create_view 用的，"
-                "开着会占掉 AgentHUD 里唯一的活动视图位（把「在等你」面板"
-                "顶掉）。要验就把 [agent_deskmate.debug].view_probe 设成 "
-                "true，**验完记得关回去**。"))
-        probe_id = new_probe_id()
-        try:
-            view = await self.ctx.create_view(
-                title="同桌猫 · 视图探针",
-                html=build_view_html(probe_id),
-                css=VIEW_CSS,
-                actions=build_view_actions(probe_id),
-                summary=f"AgentHUD 视图探针 {probe_id}",
-            )
-        except CardSubmissionError as exc:
-            # 提交失败≠没执行：宿主本地队列拒了它。探针要把这个分清楚，
-            # 不然"没弹出来"会被误读成"create_view 不好使"。
-            self.logger.warning("视图探针提交失败（{}）：{}",
-                                type(exc).__name__, exc)
-            return Err(SdkError(f"视图没提交成功：{exc}"))
-        self.logger.info("视图探针已弹出 {}（探针 {}）", view.id, probe_id)
-        return Ok({"message": f"探针视图已弹出（编号 {probe_id}）",
-                   "view_id": view.id})
+        return await create_probe(self, deps=ViewProbeDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                new_probe_id=new_probe_id,
+                build_view_html=build_view_html,
+                view_css=VIEW_CSS,
+                build_view_actions=build_view_actions,
+                build_probe_result_html=build_probe_result_html,
+                build_closed_html=build_closed_html,
+                card_submission_error=CardSubmissionError,
+            ))
 
     @ui.action(id=ENTRY_VIEW_DECIDE, label=tr(
         "entry.view_probe_decide.name", default="探针按钮回调"))
@@ -2292,36 +2281,18 @@ class AgentDeskmatePlugin(NekoPluginBase):
         ``update()``，而句柄必须从回调里拿（插件自己不记 view_id：
         视图不持久化，记了下次运行也对不上）。
         """
-        if not self._probe_enabled():
-            # 探针关着的时候，屏幕上不该有它的按钮；真有（宿主缓存了旧视图）
-            # 也让它落空，不要把「在等你」那张顶掉。
-            return Err(SdkError("视图探针没开（见 view_probe 的说明）"))
-        view_id = _ctx.get("view_id") if isinstance(_ctx, dict) else None
-        if not view_id:
-            # 宿主没给 view_id：这是契约被破坏，不是"视图关了"。
-            # 明确报出来，别让按钮显示一个莫名的成功。
-            self.logger.warning("视图回调没拿到 view_id（_ctx={}）",
-                                sorted(_ctx) if isinstance(_ctx, dict) else _ctx)
-            return Err(SdkError("宿主没给 view_id，改不了这张卡"))
-        lanlan = _ctx.get("lanlan_name") if isinstance(_ctx, dict) else None
-        try:
-            view = self.ctx.get_view(view_id, target_lanlan=lanlan)
-            await view.update(
-                html=build_probe_result_html(probe_id=probe_id, decision=decision,
-                                       view_id=view_id,
-                                       lanlan_name=lanlan or ""),
-                summary=f"探针 {probe_id}：{decision}",
-                # actions={} 清空按钮——和审批卡"已决定"同一个形状：
-                # 决定完了还留着一排可点的按钮，用户会以为还能改。
-                actions={},
-            )
-        except CardSubmissionError as exc:
-            self.logger.warning("视图探针更新失败（{}）：{}",
-                                type(exc).__name__, exc)
-            return Err(SdkError(f"参数收到了，但卡片没改成：{exc}"))
-        self.logger.info("视图探针回调 {}：decision={} probe={}",
-                         view_id, decision, probe_id)
-        return Ok({"message": f"已{decision}，卡片已更新"})
+        return await decide_probe(self, probe_id, decision, _ctx, deps=ViewProbeDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                new_probe_id=new_probe_id,
+                build_view_html=build_view_html,
+                view_css=VIEW_CSS,
+                build_view_actions=build_view_actions,
+                build_probe_result_html=build_probe_result_html,
+                build_closed_html=build_closed_html,
+                card_submission_error=CardSubmissionError,
+            ))
 
     @ui.action(id=ENTRY_VIEW_CLOSE, label=tr(
         "entry.view_probe_close.name", default="关掉探针视图"))
@@ -2341,25 +2312,18 @@ class AgentDeskmatePlugin(NekoPluginBase):
         也不会抢焦点。这条探针顺手验这件事——先 close 再 update 一行字，
         用户看不到那行字就说明语义和我们理解的一致。
         """
-        if not self._probe_enabled():
-            return Err(SdkError("视图探针没开（见 view_probe 的说明）"))
-        view_id = _ctx.get("view_id") if isinstance(_ctx, dict) else None
-        if not view_id:
-            return Err(SdkError("宿主没给 view_id，关不掉这张卡"))
-        lanlan = _ctx.get("lanlan_name") if isinstance(_ctx, dict) else None
-        try:
-            view = self.ctx.get_view(view_id, target_lanlan=lanlan)
-            await view.close()
-            # close 之后照样发一次 update：**看不到才对**。
-            # 看得到就说明宿主会因 update 重新打开，那我们对语义的理解是错的。
-            await view.update(html=build_closed_html(probe_id),
-                              summary=f"探针 {probe_id}：已关掉")
-        except CardSubmissionError as exc:
-            self.logger.warning("视图探针关闭失败（{}）：{}",
-                                type(exc).__name__, exc)
-            return Err(SdkError(f"没关成：{exc}"))
-        self.logger.info("视图探针已关闭 {}（探针 {}）", view_id, probe_id)
-        return Ok({"message": "已关掉"})
+        return await close_probe(self, probe_id, _ctx, deps=ViewProbeDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                new_probe_id=new_probe_id,
+                build_view_html=build_view_html,
+                view_css=VIEW_CSS,
+                build_view_actions=build_view_actions,
+                build_probe_result_html=build_probe_result_html,
+                build_closed_html=build_closed_html,
+                card_submission_error=CardSubmissionError,
+            ))
 
     @ui.action(id=INPUT_GUARD_DECIDE_ENTRY, label=tr(
         "entry.input_guard_decide.name", default="决定本次键鼠操作"))
