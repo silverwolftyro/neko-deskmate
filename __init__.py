@@ -300,6 +300,7 @@ from .model_advice import (
 )
 from .observation_pipeline import ObservationDeps, run_observation_pipeline
 from .observation_wiring import WatcherDeps, ensure_watchers
+from .panel_context_runtime import PanelContextDeps, load_panel_context
 from .panel_state import build_panel_state
 from .progress import ROLE_BOUNDARY, ROLE_WAITING, signal_from_event
 from .rules import (
@@ -3469,125 +3470,20 @@ class AgentDeskmatePlugin(NekoPluginBase):
 
         取不到的值**不猜**：塞一个看起来像数据的占位符，比显示"未知"更坏。
         """
-        config = await self._plugin_config()
-        approval_cfg = (config.get("approval")
-                        if isinstance(config.get("approval"), dict) else {})
-        review_cfg = (config.get("auto_review")
-                      if isinstance(config.get("auto_review"), dict) else {})
-        progress_cfg = (config.get("progress")
-                        if isinstance(config.get("progress"), dict) else {})
-        card_retention = _hub_card_retention(config)
-
-        roots = _mine_roots(config)
-        api_key_set = _has_model_key(config)
-        scopes = (list(self._approval.authorized_scopes())
-                  if self._approval is not None else [])
-
-        sessions = []
-        if self._tracker is not None:
-            sessions = [
-                {
-                    "agent": s.agent,
-                    "session": s.session,
-                    "workspace": s.workspace,
-                    "light": str(getattr(s.light, "value", s.light)),
-                    "rounds": s.rounds,
-                    "last_event_at": s.last_event_at,
-                    # fingerprint → 上次播报时间。取不到就 0，面板显示「—」——
-                    # 不拿 last_event_at（最近事件）冒充"最近播报"。
-                    "last_broadcast_at": max(s.fingerprints.values(), default=0.0),
-                }
-                for s in self._tracker.sessions()
-            ]
-
-        approvals = []
-        approval_stats: dict[str, int] = {}
-        if self._approval is not None:
-            try:
-                approvals = self._approval.snapshot()
-                approval_stats = self._approval.stats()
-            except Exception as exc:  # 面板不该因为取不到快照就整个打不开
-                self.logger.warning("面板取审批快照失败：{}", type(exc).__name__)
-                approvals = []
-
-        # 审批服务没起来时**不猜 hook 的状态**（2026-11-29 修）。
-        # 原来是硬编码 {"state": "ok"}，面板于是渲染绿色「已装配」——
-        # 而同一份 panel_context 里 ``running=False`` 又显示「插件已停止」，
-        # 两个陈述互相矛盾，用户不知道该信哪个。
-        # 「假状态比没有状态更糟」：没有状态用户会去查，假状态用户会以为装好了。
-        # 服务起不来的常见原因是端口被占，那时既判不了 hook 装没装，
-        # 也根本收不到审批请求——说"查不了"才是事实。
-        hook_health = {
-            "state": SERVICE_DOWN,
-            "tone": "danger",
-            "title": "审批服务没起来，hook 状态查不了",
-            "detail": ("审批 HTTP 服务没启动（最常见是端口被别的程序占了）。"
-                       "这时候既判不了 hook 装没装，也收不到任何审批请求。"
-                       "先看插件日志里「审批服务」那几行。"),
-            "action": None,
-        }
-        if self._approval is not None:
-            hook_health = await asyncio.to_thread(self._panel_hook_health)
-
-        # 本机 Agent 发现 + 会话清单可能扫目录、读 SQLite；整体移入线程。
-        agents, agent_sessions = await asyncio.to_thread(
-            self._panel_agent_snapshot, config)
-
-        return build_panel_state(
-            running=self._approval is not None and self._approval.running(),
-            hook=hook_health,
-            roots=roots,
-            api_key_set=api_key_set,
-            model_status=self._model_status(),
-            notifications={
-                "boundary_notify": _to_bool(progress_cfg.get("boundary_notify"), True),
-                "failure_profile": str(progress_cfg.get("failure_profile") or "light"),
-                "final_reply_mode": final_reply_mode(
-                    progress_cfg.get("final_reply_mode")),
-                "final_reply_completion": _to_bool(
-                    progress_cfg.get("final_reply_completion"), False),
-                "voice": _to_bool(progress_cfg.get("voice"), True),
-                "closed_user_exit_seconds": card_retention["user_exit"],
-                "closed_session_clear_seconds": card_retention["session_clear"],
-                "closed_unknown_seconds": card_retention["unknown"],
-                "background_silence_seconds": _background_silence_seconds(config),
-                "input_guard_enabled": _to_bool(
-                    progress_cfg.get("input_guard_enabled"), True),
-                "input_guard_timeout_seconds": int(_input_guard_settings(config)[1]),
-                "input_guard_active_lease_seconds": int(_input_guard_settings(config)[2]),
-                "input_guard_emergency_backend": str(
-                    progress_cfg.get("input_guard_emergency_backend") or "off"),
-            },
-            auto_review_enabled=_to_bool(review_cfg.get("enabled"), False),
-            broadcast_review_stats={
-                "submitted": self._review_submitted,
-                "suppressed": self._review_suppressed,
-                "failed": self._review_failed,
-                "attempts": self._review_attempts,
-            },
-            authorized_scopes=scopes,
-            explain_verbosity=str(approval_cfg.get("explain_verbosity") or "brief"),
-            explain_include_context=_explain_context_enabled(
-                getattr(self, "_last_config", {}) or {}),
-            warning_emphasis=str(approval_cfg.get("warning_emphasis") or "first_n"),
-            warning_first_n=int(approval_cfg.get("warning_first_n") or 3),
-            speak=_to_bool(approval_cfg.get("broadcast_speak"), False),
-            sessions=sessions,
-            approvals=approvals,
-            approval_stats=approval_stats,
-            review_log=list(self._review_log),
-            now=time.time(),
-            agents=agents,
-            agent_sessions=agent_sessions,
-            input_guard=(
-                self._input_guard.snapshot(unresolved_only=True)
-                if getattr(self, "_input_guard", None) is not None else []
-            ),
-            security_alerts=(
-                self._security_alerts.snapshot(open_only=True)
-                if getattr(self, "_security_alerts", None) is not None else []
-            ),
-        )
+        return await load_panel_context(self, deps=PanelContextDeps(
+            hub_card_retention=_hub_card_retention,
+            mine_roots=_mine_roots,
+            has_model_key=_has_model_key,
+            service_down=SERVICE_DOWN,
+            asyncio=asyncio,
+            build_panel_state=build_panel_state,
+            to_bool=_to_bool,
+            final_reply_mode=final_reply_mode,
+            background_silence_seconds=_background_silence_seconds,
+            input_guard_settings=_input_guard_settings,
+            explain_context_enabled=_explain_context_enabled,
+            time=time,
+        ))
 
     @ui.action(id="settings_set_model_connection",
                label=tr("entry.settings_set_model_connection.name", default="保存 AI 连接"))
