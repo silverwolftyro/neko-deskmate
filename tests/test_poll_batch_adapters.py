@@ -20,6 +20,9 @@ from plugin.plugins.agent_deskmate.events import UnifiedEvent
 
 
 class _Logger:
+    def info(self, *_args, **_kwargs) -> None:
+        pass
+
     def warning(self, *_args, **_kwargs) -> None:
         pass
 
@@ -227,7 +230,7 @@ def test_claude_end_turn_uses_previous_text_from_earlier_poll(tmp_path: Path) ->
 
 
 def test_claude_cross_poll_lookup_stops_at_intervening_user_record(tmp_path: Path) -> None:
-    adapter = ClaudeCodeAdapter(tmp_path)
+    adapter = ClaudeCodeAdapter(tmp_path, logger=_Logger())
     adapter.capture_final_text = True
     path = tmp_path / "session.jsonl"
     records = [
