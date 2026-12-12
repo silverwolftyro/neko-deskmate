@@ -66,7 +66,11 @@ from .adapters.claude_code import (
 )
 from .adapters.codex import DEFAULT_SESSIONS_DIR
 from .adapters.discovery import discover_agents, observed_data_path
-from .adapters.gateway import GatewayReadError, current_watermark, read_new_gateway_events
+from .adapters.gateway import (
+    GatewayReadError,
+    current_watermark,
+    read_new_gateway_events,
+)
 from .adapters.opencode import OpenCodeReadError
 from .adapters.sessions import (
     gateway_app_types,
@@ -74,7 +78,14 @@ from .adapters.sessions import (
     glance_transcript_sessions,
 )
 from .agent_intent import read_agent_intent
-from .agentquery import TOOL_DESCRIPTION, TOOL_NAME, TOOL_PARAMETERS, TOOL_TIMEOUT, empty_answer, summarize
+from .agentquery import (
+    TOOL_DESCRIPTION,
+    TOOL_NAME,
+    TOOL_PARAMETERS,
+    TOOL_TIMEOUT,
+    empty_answer,
+    summarize,
+)
 from .approval import (
     ADVICE_STATE_FALLBACK,
     ADVICE_STATE_READY,
@@ -152,8 +163,6 @@ from .configuration import (  # noqa: F401
     _REVIEWER_GAP,
     MINE_ROOT_MAX_CHARS,
     MINE_ROOTS_MAX,
-    WORKSPACE_MODE_DIRNAME,
-    WORKSPACE_MODE_LABEL,
     AuditListReply,
     DumpEventsReply,
     ExplainContextUpdate,
@@ -174,7 +183,6 @@ from .configuration import (  # noqa: F401
     _hub_card_retention,
     _input_guard_settings,
     _mine_roots,
-    _model_section,
     _normalize_root,
     _reviewer_from_config,
     _to_bool,
@@ -185,6 +193,15 @@ from .configuration import (  # noqa: F401
     _watch_section,
     _workspace_mode_of,
     resolve_model_config,
+)
+from .configuration import (
+    WORKSPACE_MODE_DIRNAME as WORKSPACE_MODE_DIRNAME,
+)
+from .configuration import (
+    WORKSPACE_MODE_LABEL as WORKSPACE_MODE_LABEL,
+)
+from .configuration import (
+    _model_section as _model_section,
 )
 from .delivery import (
     MAX_PENDING_PUSHES,
