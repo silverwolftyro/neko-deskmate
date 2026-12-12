@@ -125,6 +125,7 @@ from .approval import (
     warning_key,
     warning_mode_for_tier,
 )
+from .approval_authorize_runtime import ApprovalAuthorizeDeps, authorize
 from .approval_card_runtime import (
     ApprovalCardDeps,
     create_approval_card,
@@ -3361,72 +3362,21 @@ class AgentDeskmatePlugin(NekoPluginBase):
            打警告后继续授权。Hub 视图 ID 与聊天卡 ID 可以不同，因此只校验
            凭据存在，不做字符串相等比较。
         """
-        if self._approval is None:
-            return Err(SdkError("审批服务未运行"))
-        requested = [s for s in (scopes or "").replace(" ", ",").split(",") if s]
-        if not requested:
-            # 什么都不授就等于全都授——那正是几行之上禁止的那件事。
-            # 卡片路总是带显式 scopes（build_authorize_actions），
-            # 会走到这里的只有"没说要授什么就点了确认"的调用方。
-            return Err(SdkError(
-                f"要授权就得说清授什么（可用：{'、'.join(AUTH_SCOPES)}）。"
-                "不传范围不等于「全都授」。"))
-        wanted = tuple(s for s in requested if s in AUTH_SCOPES)
-        if not wanted:
-            # 传了却不合法：报错，**不许默认放成全部**——那会把没要求授权的
-            # 范围一起授出去，是静默扩权。
-            return Err(SdkError(
-                f"没有可授权的范围（可用：{'、'.join(AUTH_SCOPES)}）"))
-
-        if not confirm:
-            html = build_authorize_html(scopes=wanted)
-            summary = f"授权确认：{'、'.join(wanted)}"
-            try:
-                card = await self.ctx.create_card(
-                    html=html, css=CARD_CSS, actions=build_authorize_actions(wanted),
-                    summary=summary[:80],
-                )
-                self.logger.info("授权确认卡片已弹出 {}", card.id)
-            except CardSubmissionError as exc:
-                # 卡片发不出去也要让用户看到文案本身——返回体里带全文。
-                self.logger.warning("授权卡片提交失败（{}），仅在返回体里给出文案", exc)
-            snapshot = self._approval.authorization_snapshot()
-            return Ok({
-                "granted": False,
-                "message": ("请在卡片上点「确认授权」；未确认前，"
-                            "模型建议与自动放行都不会生效。"),
-                "text": snapshot["text"],
-                "headline": snapshot["headline"],
-                "scopes": list(wanted),
-            })
-
-        # 签字前的最后一道墙：必须来自卡片。``_ctx['card_id']`` 由宿主
-        # 可信注入；只校验存在，不与 pending.card_id 比较（Hub 视图 ID 不同）。
-        if not isinstance(_ctx, dict) or not str(_ctx.get("card_id") or "").strip():
-            return Err(SdkError("授权签字必须来自卡片（缺少 card_id），已拒绝执行"))
-
-        try:
-            record = await asyncio.to_thread(
-                self._approval.grant_authorization, wanted,
-                preserve_existing=AUTH_SCOPE_FINAL_REPLY_CLOUD in wanted)
-        except ValueError as exc:
-            return Err(SdkError(str(exc)))
-        note = (f"已确认授权：{'、'.join(record.scopes)}（版本 v{record.version}）。"
-                f"{AUTHORIZATION_HEADLINE}")
-        if _ctx and _ctx.get("card_id"):
-            try:
-                card = self.ctx.get_card(_ctx["card_id"],
-                                         target_lanlan=_ctx.get("lanlan_name"))
-                await card.update(html=build_result_html(note), summary=note[:60],
-                                  actions={})
-            except (CardSubmissionError, KeyError) as exc:
-                self.logger.warning("授权结果卡片更新失败（{}）", exc)
-        return Ok({
-            "granted": True,
-            "message": note,
-            "scopes": list(record.scopes),
-            "version": record.version,
-        })
+        return await authorize(
+            self, scopes, confirm, _ctx, deps=ApprovalAuthorizeDeps(
+                auth_scopes=AUTH_SCOPES,
+                auth_scope_final_reply_cloud=AUTH_SCOPE_FINAL_REPLY_CLOUD,
+                authorization_headline=AUTHORIZATION_HEADLINE,
+                card_css=CARD_CSS,
+                build_authorize_html=build_authorize_html,
+                build_authorize_actions=build_authorize_actions,
+                build_result_html=build_result_html,
+                card_submission_error=CardSubmissionError,
+                asyncio=asyncio,
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+            ))
 
     # ── 入口 ───────────────────────────────────────────────────────────────
 
