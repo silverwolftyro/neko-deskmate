@@ -294,6 +294,7 @@ from .hooksetup import (
     selfcheck as relay_selfcheck,
 )
 from .http_transport import validate_http_url
+from .hub_card_settings import HubCardSettingsDeps, set_hub_cards
 from .input_control_guard import InputControlGuard
 from .input_control_store import InputControlStore
 from .mine_roots_settings import MineRootsSettingsDeps, set_roots
@@ -3143,45 +3144,12 @@ class AgentDeskmatePlugin(NekoPluginBase):
     async def settings_set_hub_cards(
             self, params: HubCardSettingsUpdate, _ctx: dict | None = None):
         """保存关闭卡片保留时长与输入防护；不重建 tracker，不丢已有会话状态。"""
-        if params.input_guard_emergency_backend not in (None, "off"):
-            return Err(SdkError("可信急停后端尚未获政策批准，只能保持 off"))
-        updates = {
-            "closed_user_exit_seconds": params.closed_user_exit_seconds,
-            "closed_session_clear_seconds": params.closed_session_clear_seconds,
-            "closed_unknown_seconds": params.closed_unknown_seconds,
-            "background_silence_seconds": params.background_silence_seconds,
-            "input_guard_enabled": params.input_guard_enabled,
-            "input_guard_timeout_seconds": params.input_guard_timeout_seconds,
-            "input_guard_active_lease_seconds": params.input_guard_active_lease_seconds,
-            "input_guard_emergency_backend": params.input_guard_emergency_backend,
-        }
-        try:
-            for name, value in updates.items():
-                if value is not None:
-                    await self.config.set(f"agent_deskmate.progress.{name}",
-                                          value, timeout=5.0)
-        except Exception as exc:
-            self.logger.error("写任务卡设置失败：{}", type(exc).__name__)
-            return Err(SdkError("保存失败：{}".format(type(exc).__name__)))
-
-        # config.set 不触发宿主的 config_change；保留设置由下一次
-        # _sync_waiting_view 现读 _last_config，因此只同步这份内存配置。
-        config = getattr(self, "_last_config", {}) or {}
-        progress = config.get("progress")
-        if not isinstance(progress, dict):
-            progress = {}
-            config["progress"] = progress
-        for name, value in updates.items():
-            if value is not None:
-                progress[name] = value
-        self._last_config = config
-        if getattr(self, "_input_guard", None) is not None:
-            enabled, timeout_seconds, lease_seconds = _input_guard_settings(config)
-            self._input_guard.enabled = enabled
-            self._input_guard.timeout_seconds = timeout_seconds
-            self._input_guard.active_lease_seconds = lease_seconds
-        self.logger.info("任务卡保留时长与输入防护设置已保存")
-        return Ok({"message": "已保存，下一次任务卡刷新生效。"})
+        return await set_hub_cards(self, params, deps=HubCardSettingsDeps(
+            err=Err,
+            ok=Ok,
+            sdk_error=SdkError,
+            input_guard_settings=_input_guard_settings,
+        ))
 
     @ui.action(id="settings_set_explain_context",
                label=tr("entry.settings_set_explain_context.name",
