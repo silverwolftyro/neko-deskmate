@@ -136,6 +136,7 @@ from .broadcast import (
     render_text,
     speak,
 )
+from .card_advice import CardAdviceDeps, advice_for_card
 from .codex_hooksetup import (
     CC_RELAY_SCRIPT_NAME,
     CODEX_RELAY_SCRIPT_NAME,
@@ -2174,86 +2175,17 @@ class AgentDeskmatePlugin(NekoPluginBase):
         调用放在线程池里：模型是阻塞 IO，最坏等 15s，不能卡住审批 timer
         （timer 一轮还要建别的卡、推 HUD）。
         """
-        advisor = self._advisor
-        if advisor is None or not advisor.enabled:
-            return self._degraded_advice(self._approval.advice_state())
-        # 没签字 → 不给建议。授权是 L1 的前提，不是可选项。
-        if "ai_judgement" not in self._approval.authorized_scopes():
-            return self._degraded_advice(ADVICE_STATE_FALLBACK,
-                                         reason_override="unauthorized")
-        gap = advisor.missing()
-        if gap:
-            self.logger.info("模型建议降级：{}", gap)
-            return self._degraded_advice("no_key")
-
-        request = pending.request
-        command = _command_of(request)
-        # 命令超过卡片展示上限时（A 批 A1 第 5 条）：**结论强制「无法判断」**。
-        # 理由：用户只看得到前 80 字，此时任何"建议允许"都是在信息不全的
-        # 情况下替他省掉最不该省的那一步。模型照样调用（它的 prompt 里带头
-        # 尾全文），理由仍进「这是什么」——但结论行必须是第三态。
-        # 字数走 commands.command_length（B5：与播报、审计同一个数）。
-        total_chars = command_length(command)
-        over_limit = total_chars > COMMAND_DISPLAY_MAX
-        if over_limit:
-            self.logger.info(
-                "请求 {} 的命令 {} 字超过展示上限 {}，建议结论按无法判断呈现",
-                request.request_id, total_chars, COMMAND_DISPLAY_MAX,
-            )
-        loop = asyncio.get_running_loop()
-        try:
-            advice = await loop.run_in_executor(
-                self._advice_pool, lambda: advisor.suggest(
-                    tool_name=request.tool_name,
-                    command=command,
-                    cwd=request.working_directory or "",
-                    risk=(f"{pending.severity}；执行方式：dry-run，只预览，不删除"
-                          if getattr(pending.analysis, "dry_run", False)
-                          else pending.severity),
-                ))
-        except Exception as exc:  # noqa: BLE001  建议失败不能炸掉建卡
-            self.logger.warning("模型建议调用异常（{}）：{}", type(exc).__name__, exc)
-            return self._degraded_advice(ADVICE_STATE_FALLBACK)
-
-        if not advice.ok:
-            self.logger.info("模型建议降级：state={} detail={}",
-                             advice.state, advice.detail)
-            degraded = self._degraded_advice(_DISPLAY_STATE_FOR_OUTCOME.get(
-                advice.state, ADVICE_STATE_FALLBACK))
-            # 没有模型结论时，结论行落最保守的第三态——那正是"该有人决定"的
-            # 时刻，插件不替用户判断（规格 §8）。
-            degraded["conclusion"] = CONCLUSION_UNSURE
-            return degraded
-
-        # **高风险不显示「建议允许」**（A 批 A2 第 3 条，规格 §2 硬规则 3）：
-        # critical / 不可恢复的请求上，模型硬说 allow 也压成"无法判断"，
-        # 并把这次冲突写进审计。卡片上只看得到结果，看不到"模型本来想放行"，
-        # 而事后复盘时这两件事的差别很大。
-        conclusion, conflict = safe_conclusion(
-            advice.suggestion, risk=pending.severity,
-            action_class=pending.action_class, rule=pending.rule)
-        if over_limit or getattr(pending, "uncertain", False):
-            # 看不全或解析不确定时不给"建议允许"。
-            conclusion = CONCLUSION_UNSURE
-        if conflict:
-            self.logger.warning(
-                "请求 {}：{}（模型说 {}，风险 {}，类别 {}）",
-                request.request_id, conflict, advice.suggestion,
-                pending.severity, pending.action_class,
-            )
-
-        basis = (f"工具 {request.tool_name or '未知'}；"
-                 f"工作目录 {request.working_directory or '未知'}；"
-                 f"本地规则风险档 {pending.severity}"
-                 f"（{pending.rule or '未命中'}）；模型 {advice.model}")
-        # 结论行只准三种写法（规格 P2）：建议允许 / 建议拒绝 /
-        # 无法判断，需要你决定。模型的 allow / deny / unsure token 在这里
-        # 翻译成人话，绝不上卡片。理由与依据不进主卡（规格 P3：折叠进
-        # 「这是什么」），但它们要留在记录上，解释卡用。
-        return {"state": _DISPLAY_STATE_FOR_OUTCOME[STATE_OK],
-                "conclusion": conclusion,
-                "reason": advice.reason, "basis": basis,
-                "conflict": conflict}
+        return await advice_for_card(self, pending, deps=CardAdviceDeps(
+            advice_state_fallback=ADVICE_STATE_FALLBACK,
+            command_of=_command_of,
+            command_length=command_length,
+            command_display_max=COMMAND_DISPLAY_MAX,
+            asyncio=asyncio,
+            display_state_for_outcome=_DISPLAY_STATE_FOR_OUTCOME,
+            conclusion_unsure=CONCLUSION_UNSURE,
+            safe_conclusion=safe_conclusion,
+            state_ok=STATE_OK,
+        ))
 
     def _degraded_advice(self, state: str,
                          reason_override: str | None = None) -> dict[str, str]:

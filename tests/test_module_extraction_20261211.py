@@ -18,6 +18,7 @@ from plugin.plugins.agent_deskmate import (
     approval_store,
     approval_wiring,
     broadcast,
+    card_advice,
     commands,
     configuration,
     delivery,
@@ -660,6 +661,40 @@ def test_explanation_review_deps_keep_runtime_patch_seams() -> None:
 
 def test_explanation_review_does_not_import_the_entry_point() -> None:
     tree = ast.parse(Path(explanation_review_module.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}
+        elif isinstance(node, ast.Import):
+            assert all(alias.name != "plugin.plugins.agent_deskmate" for alias in node.names)
+
+def test_entry_point_advice_for_card_is_only_a_thin_delegate() -> None:
+    import plugin.plugins.agent_deskmate as entry_point
+
+    tree = ast.parse(Path(entry_point.__file__).read_text(encoding="utf-8"))
+    cls = next(node for node in tree.body
+               if isinstance(node, ast.ClassDef) and node.name == "AgentDeskmatePlugin")
+    method = next(node for node in cls.body
+                  if isinstance(node, ast.AsyncFunctionDef) and node.name == "_advice_for_card")
+    assert len(method.body) == 2
+    returned = method.body[1]
+    assert isinstance(returned, ast.Return)
+    assert isinstance(returned.value, ast.Await)
+    assert isinstance(returned.value.value, ast.Call)
+    assert isinstance(returned.value.value.func, ast.Name)
+    assert returned.value.value.func.id == "advice_for_card"
+
+
+def test_card_advice_deps_keep_runtime_patch_seams() -> None:
+    fields = set(card_advice.CardAdviceDeps.__dataclass_fields__)
+    assert {
+        "advice_state_fallback", "command_of", "command_length",
+        "command_display_max", "asyncio", "display_state_for_outcome",
+        "conclusion_unsure", "safe_conclusion", "state_ok",
+    } <= fields
+
+
+def test_card_advice_does_not_import_the_entry_point() -> None:
+    tree = ast.parse(Path(card_advice.__file__).read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}
