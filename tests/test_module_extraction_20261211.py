@@ -27,6 +27,7 @@ from plugin.plugins.agent_deskmate import (
     observation_wiring,
     panel_context_runtime,
     redact,
+    startup_checks,
     waiting_view,
     waiting_view_runtime,
     watch_state,
@@ -749,6 +750,55 @@ def test_approval_card_deps_keep_runtime_patch_seams() -> None:
 
 def test_approval_card_runtime_does_not_import_the_entry_point() -> None:
     tree = ast.parse(Path(approval_card_runtime.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}
+        elif isinstance(node, ast.Import):
+            assert all(alias.name != "plugin.plugins.agent_deskmate" for alias in node.names)
+
+def test_entry_point_startup_checks_are_only_thin_delegates() -> None:
+    import plugin.plugins.agent_deskmate as entry_point
+
+    tree = ast.parse(Path(entry_point.__file__).read_text(encoding="utf-8"))
+    cls = next(node for node in tree.body
+               if isinstance(node, ast.ClassDef) and node.name == "AgentDeskmatePlugin")
+    expected = {
+        "_check_installed_hook_port": "check_installed_hook_port",
+        "_check_input_guard_hook": "check_input_guard_hook",
+        "_check_codex_relay": "check_codex_relay",
+    }
+    for method_name, function_name in expected.items():
+        method = next(node for node in cls.body
+                      if isinstance(node, ast.FunctionDef) and node.name == method_name)
+        assert len(method.body) == 2
+        returned = method.body[1]
+        assert isinstance(returned, ast.Return)
+        assert isinstance(returned.value, ast.Call)
+        assert isinstance(returned.value.func, ast.Name)
+        assert returned.value.func.id == function_name
+
+
+def test_startup_check_deps_keep_runtime_patch_seams() -> None:
+    assert {
+        "settings_path", "installed_hook", "classify_hook", "refine_with_relay",
+        "session_end_event_name", "classify_session_end_hook", "hookhealth",
+        "stop_event_name", "source_relay_path", "sync_relay",
+    } <= set(startup_checks.InstalledHookCheckDeps.__dataclass_fields__)
+    assert {
+        "settings_path", "installed_hook", "pre_tool_event_name", "pre_skill_event_name",
+        "input_guard_script_name", "input_guard_policy_name", "security_alert_script_name",
+        "relay_matches", "path_type", "classify_input_guard_hook",
+        "input_guard_version_supported", "claude_code_version", "outdated",
+        "script_missing", "sync_input_guard",
+    } <= set(startup_checks.InputGuardCheckDeps.__dataclass_fields__)
+    assert {
+        "codex_hooks_path", "codex_relay_script", "codex_relay_script_name",
+        "cc_relay_script_name", "relay_matches", "sync_relay",
+    } <= set(startup_checks.CodexRelayCheckDeps.__dataclass_fields__)
+
+
+def test_startup_checks_do_not_import_the_entry_point() -> None:
+    tree = ast.parse(Path(startup_checks.__file__).read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}

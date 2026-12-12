@@ -326,6 +326,14 @@ from .security_alert import (
     SecurityAlertManager,
     SecurityAlertStore,
 )
+from .startup_checks import (
+    CodexRelayCheckDeps,
+    InputGuardCheckDeps,
+    InstalledHookCheckDeps,
+    check_codex_relay,
+    check_input_guard_hook,
+    check_installed_hook_port,
+)
 from .tracker import BACKGROUND_CLEAR as BACKGROUND_CLEAR
 from .tracker import (
     Notice,
@@ -1045,110 +1053,38 @@ class AgentDeskmatePlugin(NekoPluginBase):
         本方法保留启动时才有的**副作用**：中继副本过期就自动重写。
         面板是只读消费者，不修，只报告。
         """
-        target = settings_path()
-        installed = installed_hook(target, self.data_path())
-        health = classify_hook(installed, target=target, expected_port=port)
-        health = refine_with_relay(
-            health, script=installed.get("script") if installed else None,
-            plugin_dir=self.plugin_dir,
-        )
-        end_installed = installed_hook(
-            target, self.data_path(), event=SESSION_END_EVENT_NAME)
-        end_health = classify_session_end_hook(
-            end_installed, target=target, expected_port=port)
-        if end_health.state != hookhealth.OK:
-            getattr(self.logger, end_health.log_method)(
-                end_health.log_message, *end_health.log_args)
-
-        stop_installed = installed_hook(
-            target, self.data_path(), event=STOP_EVENT_NAME)
-        stop_health = hookhealth.classify_stop_hook(
-            stop_installed, target=target, expected_port=port)
-        if stop_health.state != hookhealth.OK:
-            getattr(self.logger, stop_health.log_method)(
-                stop_health.log_message, *stop_health.log_args)
-
-        # 过期：启动时自动修（这是启动自检的传统行为），修不好才报错。
-        if health.state == hookhealth.OUTDATED:
-            source = source_relay_path(self.plugin_dir)
-            script = (installed or {}).get("script")
-            ok, why = sync_relay(source, script)
-            if not ok:
-                self.logger.error(
-                    "审批中继副本与插件里的版本不一致，且重写失败：{}。"
-                    "请调一次 hook_install 入口重写这条 hook", why,
-                )
-                return
-            self.logger.warning(
-                "审批中继副本（{}）与插件里的版本不一致，已自动重写。"
-                "这条 hook 指向的就是它，所以下一次权限请求起就用上新版；"
-                "若重写一直不成功，请调一次 hook_install 入口", script,
-            )
-            return
-
-        # 用方法名而不是数字级别：测试桩的 logger 只有 info/warning/error。
-        getattr(self.logger, health.log_method)(
-            health.log_message, *health.log_args)
+        return check_installed_hook_port(self, port, deps=InstalledHookCheckDeps(
+            settings_path=settings_path,
+            installed_hook=installed_hook,
+            classify_hook=classify_hook,
+            refine_with_relay=refine_with_relay,
+            session_end_event_name=SESSION_END_EVENT_NAME,
+            classify_session_end_hook=classify_session_end_hook,
+            hookhealth=hookhealth,
+            stop_event_name=STOP_EVENT_NAME,
+            source_relay_path=source_relay_path,
+            sync_relay=sync_relay,
+        ))
 
     def _check_input_guard_hook(self, port: int) -> None:
         """A2619 hook health; never calls an unknown version connected."""
-
-        target = settings_path()
-        installed = installed_hook(
-            target, self.data_path(), event=PRE_TOOL_EVENT_NAME)
-        skill_installed = installed_hook(
-            target, self.data_path(), event=PRE_SKILL_EVENT_NAME)
-        script = (installed or {}).get("script")
-        current: bool | None = None
-        if script:
-            current = (
-                relay_matches(
-                    self.plugin_dir / INPUT_GUARD_SCRIPT_NAME, script)
-                and relay_matches(
-                    self.plugin_dir / INPUT_GUARD_POLICY_NAME,
-                    Path(script).with_name(INPUT_GUARD_POLICY_NAME))
-                and relay_matches(
-                    self.plugin_dir / SECURITY_ALERT_SCRIPT_NAME,
-                    Path(script).with_name(SECURITY_ALERT_SCRIPT_NAME))
-            )
-        health = classify_input_guard_hook(
-            installed,
-            target=str(target),
-            expected_port=port,
-            version_supported=input_guard_version_supported(claude_code_version()),
-            script_current=current,
-            skill_installed=skill_installed,
-            require_skill=True,
-        )
-        if installed is not None and health.state in {OUTDATED, SCRIPT_MISSING}:
-            ok, why = sync_input_guard(self.plugin_dir, self.data_path())
-            if ok:
-                current = (
-                    relay_matches(
-                        self.plugin_dir / INPUT_GUARD_SCRIPT_NAME, script)
-                    and relay_matches(
-                        self.plugin_dir / INPUT_GUARD_POLICY_NAME,
-                        Path(script).with_name(INPUT_GUARD_POLICY_NAME))
-                    and relay_matches(
-                        self.plugin_dir / SECURITY_ALERT_SCRIPT_NAME,
-                        Path(script).with_name(SECURITY_ALERT_SCRIPT_NAME))
-                )
-                health = classify_input_guard_hook(
-                    installed,
-                    target=str(target),
-                    expected_port=port,
-                    version_supported=input_guard_version_supported(claude_code_version()),
-                    script_current=current,
-                    skill_installed=skill_installed,
-                    require_skill=True,
-                )
-                if health.state == "ok":
-                    self.logger.warning("输入防护中继与检测器副本已自动修复（{}）", script)
-            else:
-                self.logger.error("输入防护中继与检测器副本修复失败：{}", why)
-        if health.state != "ok":
-            getattr(self.logger, health.log_method)(
-                health.log_message, *health.log_args)
+        return check_input_guard_hook(self, port, deps=InputGuardCheckDeps(
+            settings_path=settings_path,
+            installed_hook=installed_hook,
+            pre_tool_event_name=PRE_TOOL_EVENT_NAME,
+            pre_skill_event_name=PRE_SKILL_EVENT_NAME,
+            input_guard_script_name=INPUT_GUARD_SCRIPT_NAME,
+            input_guard_policy_name=INPUT_GUARD_POLICY_NAME,
+            security_alert_script_name=SECURITY_ALERT_SCRIPT_NAME,
+            relay_matches=relay_matches,
+            path_type=Path,
+            classify_input_guard_hook=classify_input_guard_hook,
+            input_guard_version_supported=input_guard_version_supported,
+            claude_code_version=claude_code_version,
+            outdated=OUTDATED,
+            script_missing=SCRIPT_MISSING,
+            sync_input_guard=sync_input_guard,
+        ))
 
     def _check_codex_relay(self) -> None:
         """启动自检 · Codex 那条中继：副本在不在、过不过期。
@@ -1167,52 +1103,14 @@ class AgentDeskmatePlugin(NekoPluginBase):
         **hooks.json 不存在就什么都不做**：没配 codex 观测源是本机的常态，
         不该为一个不存在的配置刷日志。
         """
-        try:
-            config = codex_hooks_path()
-        except OSError as exc:
-            self.logger.warning("读不到 Codex 的 hooks 配置路径（{}）：{}",
-                                type(exc).__name__, exc)
-            return
-        if not config.is_file():
-            return
-        try:
-            referenced = codex_relay_script(config)
-        except (OSError, ValueError) as exc:
-            # 解析不出路径 ≠ 没装。**不许静默**：那是用户装了但装歪了，
-            # 而他看到的症状同样是"Codex 那边什么都不弹"。
-            self.logger.warning(
-                "Codex 的 hooks 配置（{}）解析不出中继脚本路径（{}）：{}。"
-                "同桌猫对 Codex 的审批不会生效", config, type(exc).__name__, exc)
-            return
-        if referenced is None:
-            self.logger.info(
-                "Codex 的 hooks 配置（{}）里没有同桌猫的审批中继，跳过", config)
-            return
-        sources = [(self.plugin_dir / name, referenced.with_name(name))
-                   for name in (CODEX_RELAY_SCRIPT_NAME, CC_RELAY_SCRIPT_NAME)]
-        for source, _target in sources:
-            if not source.is_file():
-                self.logger.error(
-                    "Codex 审批中继的源码不在插件目录里（{}），无法同步", source)
-                return
-        try:
-            for source, target in sources:
-                stale = not relay_matches(source, target)
-                ok, why = sync_relay(source, target)
-                if not ok:
-                    self.logger.error(
-                        "Codex 审批中继副本写不进 {}：{}。Codex 的审批请求会全部落空",
-                        target, why)
-                    return
-                if stale:
-                    self.logger.warning(
-                        "Codex 审批中继副本（{}）与插件里的版本不一致，已自动重写。"
-                        "codex 的 hook 指向的就是它，所以下一次审批起就用上新版",
-                        target)
-        except OSError as exc:
-            self.logger.error(
-                "同步 Codex 审批中继失败（{}）：{}", type(exc).__name__, exc)
-            return
+        return check_codex_relay(self, deps=CodexRelayCheckDeps(
+            codex_hooks_path=codex_hooks_path,
+            codex_relay_script=codex_relay_script,
+            codex_relay_script_name=CODEX_RELAY_SCRIPT_NAME,
+            cc_relay_script_name=CC_RELAY_SCRIPT_NAME,
+            relay_matches=relay_matches,
+            sync_relay=sync_relay,
+        ))
 
     def _log_first_run_hint(self, config: dict[str, Any]) -> None:
         """首启引导：没声明 mine roots 就在日志里提示一次。
