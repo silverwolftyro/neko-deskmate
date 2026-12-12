@@ -31,6 +31,7 @@ from plugin.plugins.agent_deskmate import (
     explain_context_settings,
     explanation_card_runtime,
     hook_install_runtime,
+    hub_actions,
     hub_card_settings,
     mine_roots_settings,
     model_connection_settings,
@@ -1314,6 +1315,48 @@ def test_view_probe_deps_keep_runtime_patch_seams() -> None:
 
 def test_view_probe_runtime_does_not_import_the_entry_point() -> None:
     tree = ast.parse(Path(view_probe_runtime.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}
+        elif isinstance(node, ast.Import):
+            assert all(alias.name != "plugin.plugins.agent_deskmate" for alias in node.names)
+
+def test_entry_point_hub_actions_are_thin_delegates() -> None:
+    import plugin.plugins.agent_deskmate as entry_point
+
+    tree = ast.parse(Path(entry_point.__file__).read_text(encoding="utf-8"))
+    cls = next(node for node in tree.body
+               if isinstance(node, ast.ClassDef) and node.name == "AgentDeskmatePlugin")
+    expected = {
+        "hub_toggle_card": "toggle_card",
+        "hub_dismiss_card": "dismiss_card",
+        "hub_confirm_background_end": "confirm_background_end",
+        "hub_restore_card": "restore_card",
+        "hub_restore_cards": "restore_cards",
+    }
+    for method_name, function_name in expected.items():
+        method = next(node for node in cls.body
+                      if isinstance(node, ast.AsyncFunctionDef) and node.name == method_name)
+        assert len(method.body) == (1 if method_name in {"hub_toggle_card", "hub_restore_card", "hub_restore_cards"} else 2)
+        returned = method.body[-1]
+        assert isinstance(returned, ast.Return)
+        assert isinstance(returned.value, ast.Await)
+        assert isinstance(returned.value.value, ast.Call)
+        assert isinstance(returned.value.value.func, ast.Name)
+        assert returned.value.value.func.id == function_name
+
+
+def test_hub_action_deps_keep_runtime_patch_seams() -> None:
+    fields = set(hub_actions.HubActionDeps.__dataclass_fields__)
+    assert {
+        "err", "ok", "sdk_error", "session_cards", "hub_card_retention",
+        "background_silence_seconds", "hub_dismissal", "hub_snooze_seconds",
+        "time", "lanlan_of",
+    } <= fields
+
+
+def test_hub_actions_do_not_import_the_entry_point() -> None:
+    tree = ast.parse(Path(hub_actions.__file__).read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}

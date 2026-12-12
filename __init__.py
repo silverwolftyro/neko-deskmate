@@ -256,7 +256,11 @@ from .events import (
 )
 from .events import EVENT_TURN_END as EVENT_TURN_END
 from .explain_context_settings import ExplainContextSettingsDeps, set_explain_context
-from .explanation_card_runtime import ExplanationCardDeps, note_button_unavailable, show_explain_card
+from .explanation_card_runtime import (
+    ExplanationCardDeps,
+    note_button_unavailable,
+    show_explain_card,
+)
 from .explanation_review import ExplanationReviewDeps, explanation_review
 from .final_reply import FINAL_REPLY_RETRY_SECONDS as FINAL_REPLY_RETRY_SECONDS
 from .final_reply import (
@@ -304,6 +308,14 @@ from .hooksetup import (
     selfcheck as relay_selfcheck,
 )
 from .http_transport import validate_http_url
+from .hub_actions import (
+    HubActionDeps,
+    confirm_background_end,
+    dismiss_card,
+    restore_card,
+    restore_cards,
+    toggle_card,
+)
 from .hub_card_settings import HubCardSettingsDeps, set_hub_cards
 from .input_control_guard import InputControlGuard
 from .input_control_store import InputControlStore
@@ -2416,24 +2428,18 @@ class AgentDeskmatePlugin(NekoPluginBase):
     )
     async def hub_toggle_card(self, agent: str, session: str,
                               expanded: bool, _ctx: dict):
-        if not isinstance(expanded, bool):
-            return Err(SdkError("任务卡展开状态无效"))
-        if (not isinstance(agent, str) or not isinstance(session, str)
-                or not agent or not session or len(agent) > 256 or len(session) > 256):
-            return Err(SdkError("任务卡会话标识无效"))
-        card_open = getattr(self, "_hub_card_open", None)
-        if card_open is None:
-            card_open = self._hub_card_open = {}
-        key = (agent, session)
-        previous = card_open.get(key)
-        card_open[key] = not expanded
-        if len(card_open) > 256:
-            card_open.pop(next(iter(card_open)))
-        self.logger.info(
-            "Hub 卡片切换：agent={} session={} 请求 expanded={} 原状态={} 新状态={}",
-            agent, session, expanded, previous, card_open[key])
-        await self._sync_waiting_view(time.time(), lanlan=_lanlan_of(_ctx))
-        return Ok({"message": "已展开任务卡" if not expanded else "已收起任务卡"})
+        return await toggle_card(self, agent, session, expanded, _ctx, deps=HubActionDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                session_cards=session_cards,
+                hub_card_retention=_hub_card_retention,
+                background_silence_seconds=_background_silence_seconds,
+                hub_dismissal=HubDismissal,
+                hub_snooze_seconds=HUB_SNOOZE_SECONDS,
+                time=time,
+                lanlan_of=_lanlan_of,
+            ))
 
     @ui.action(id=HUB_DISMISS_ENTRY, label=tr(
         "entry.hub_dismiss_card.name", default="关闭或忽视任务卡"))
@@ -2448,41 +2454,18 @@ class AgentDeskmatePlugin(NekoPluginBase):
     async def hub_dismiss_card(self, agent: str, session: str, mode: str,
                                _ctx: dict):
         """关闭当前卡片，或限时忽视；必须来自当前 Hub 视图。"""
-        if not isinstance(mode, str) or mode not in {"close", "snooze"}:
-            return Err(SdkError("未知的任务卡操作"))
-        if (not isinstance(_ctx, dict) or not self._waiting_view_id
-                or _ctx.get("view_id") != self._waiting_view_id):
-            return Err(SdkError("任务卡操作必须来自当前 Hub 视图"))
-        if (not isinstance(agent, str) or not isinstance(session, str)
-                or not agent or not session or len(agent) > 256 or len(session) > 256):
-            return Err(SdkError("任务卡会话标识无效"))
-        tracker_sessions = list(self._tracker.sessions()) if self._tracker else []
-        cards = session_cards(
-            approvals=self._approval.snapshot() if self._approval else [],
-            sessions=tracker_sessions, now=time.time(), max_sessions=None,
-            stopped_retention=_hub_card_retention(
-                getattr(self, "_last_config", {}) or {}),
-            background_silence_seconds=_background_silence_seconds(
-                getattr(self, "_last_config", {}) or {}))
-        card = next((item for item in cards
-                     if item.agent == agent and item.session == session), None)
-        if card is None:
-            return Ok({"message": "这张卡片已经不在 Hub 中"})
-        if not card.manageable:
-            return Err(SdkError("待决审批与错误卡必须保持可见，不能隐藏"))
-        dismissals = getattr(self, "_hub_dismissals", None)
-        if dismissals is None:
-            dismissals = self._hub_dismissals = {}
-        # 有界保存展示状态；关闭卡在新活动出现时恢复，忽视卡到期恢复。
-        if len(dismissals) >= 256 and (agent, session) not in dismissals:
-            dismissals.pop(next(iter(dismissals)))
-        dismissals[(agent, session)] = HubDismissal(
-            mode=mode, activity=card.activity_signature(),
-            until=time.time() + HUB_SNOOZE_SECONDS if mode == "snooze" else 0.0)
-        self.logger.info("Hub 卡片已{}（agent={}，session={}）",
-                         "关闭" if mode == "close" else "忽视 15 分钟", agent, session)
-        await self._sync_waiting_view(time.time(), lanlan=_lanlan_of(_ctx))
-        return Ok({"message": "已隐藏卡片；可点“撤销并恢复”恢复"})
+        return await dismiss_card(self, agent, session, mode, _ctx, deps=HubActionDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                session_cards=session_cards,
+                hub_card_retention=_hub_card_retention,
+                background_silence_seconds=_background_silence_seconds,
+                hub_dismissal=HubDismissal,
+                hub_snooze_seconds=HUB_SNOOZE_SECONDS,
+                time=time,
+                lanlan_of=_lanlan_of,
+            ))
 
     @ui.action(id=HUB_CONFIRM_BACKGROUND_END_ENTRY, label=tr(
         "entry.hub_confirm_background_end.name", default="确认后台已结束"))
@@ -2497,32 +2480,18 @@ class AgentDeskmatePlugin(NekoPluginBase):
     async def hub_confirm_background_end(self, agent: str, session: str,
                                          _ctx: dict):
         """用户确认静默超时的后台状态；只解除完成闸门，不终止会话。"""
-        if (not isinstance(_ctx, dict) or not self._waiting_view_id
-                or _ctx.get("view_id") != self._waiting_view_id):
-            return Err(SdkError("任务卡操作必须来自当前 Hub 视图"))
-        if (not isinstance(agent, str) or not isinstance(session, str)
-                or not agent or not session or len(agent) > 256 or len(session) > 256):
-            return Err(SdkError("任务卡会话标识无效"))
-        if self._tracker is None:
-            return Err(SdkError("进度状态机还没启动"))
-        config = getattr(self, "_last_config", {}) or {}
-        now = time.time()
-        cards = session_cards(
-            approvals=self._approval.snapshot() if self._approval else [],
-            sessions=list(self._tracker.sessions()), now=now, max_sessions=None,
-            stopped_retention=_hub_card_retention(config),
-            background_silence_seconds=_background_silence_seconds(config))
-        card = next((item for item in cards
-                     if item.agent == agent and item.session == session), None)
-        if card is None or not card.manageable or not card.background_stale:
-            return Err(SdkError("这张卡片没有超时的后台状态可确认"))
-        if not self._tracker.confirm_background_clear(
-                agent, session, now, _background_silence_seconds(config)):
-            return Err(SdkError("后台状态已更新，请以当前卡片为准"))
-        self.logger.info("用户确认后台状态已结束（agent={}，session={}）",
-                         agent, session)
-        await self._sync_waiting_view(now, lanlan=_lanlan_of(_ctx))
-        return Ok({"message": "已确认后台结束；若有未完成的回合，将按正常完成确认规则收尾"})
+        return await confirm_background_end(self, agent, session, _ctx, deps=HubActionDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                session_cards=session_cards,
+                hub_card_retention=_hub_card_retention,
+                background_silence_seconds=_background_silence_seconds,
+                hub_dismissal=HubDismissal,
+                hub_snooze_seconds=HUB_SNOOZE_SECONDS,
+                time=time,
+                lanlan_of=_lanlan_of,
+            ))
 
     @ui.action(id=HUB_RESTORE_CARD_ENTRY, label=tr(
         "entry.hub_restore_card.name", default="恢复这张任务卡"))
@@ -2535,15 +2504,18 @@ class AgentDeskmatePlugin(NekoPluginBase):
         ),
     )
     async def hub_restore_card(self, agent: str, session: str, _ctx: dict):
-        # 恢复只改本地隐藏状态，不终止会话、不抑制通知。Hub 刷新或插件重载后，
-        # 旧卡片可能仍携带上一轮 view_id；不能用它否决用户的恢复意图。
-        if (not isinstance(agent, str) or not isinstance(session, str)
-                or not agent or not session or len(agent) > 256 or len(session) > 256):
-            return Err(SdkError("任务卡会话标识无效"))
-        dismissals = getattr(self, "_hub_dismissals", None)
-        restored = bool(dismissals and dismissals.pop((agent, session), None))
-        await self._sync_waiting_view(time.time(), lanlan=_lanlan_of(_ctx))
-        return Ok({"message": "已恢复这张卡片" if restored else "这张卡片已经恢复"})
+        return await restore_card(self, agent, session, _ctx, deps=HubActionDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                session_cards=session_cards,
+                hub_card_retention=_hub_card_retention,
+                background_silence_seconds=_background_silence_seconds,
+                hub_dismissal=HubDismissal,
+                hub_snooze_seconds=HUB_SNOOZE_SECONDS,
+                time=time,
+                lanlan_of=_lanlan_of,
+            ))
 
     @ui.action(id=HUB_RESTORE_ACTION, label=tr(
         "entry.hub_restore_cards.name", default="恢复隐藏的任务卡"))
@@ -2556,13 +2528,18 @@ class AgentDeskmatePlugin(NekoPluginBase):
         ),
     )
     async def hub_restore_cards(self, _ctx: dict):
-        # 与单张恢复相同：允许重载 / 刷新前的旧 Hub 卡片完成恢复。
-        dismissals = getattr(self, "_hub_dismissals", None)
-        restored = len(dismissals) if dismissals else 0
-        if dismissals is not None:
-            dismissals.clear()
-        await self._sync_waiting_view(time.time(), lanlan=_lanlan_of(_ctx))
-        return Ok({"message": f"已恢复 {restored} 张隐藏卡片"})
+        return await restore_cards(self, _ctx, deps=HubActionDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                session_cards=session_cards,
+                hub_card_retention=_hub_card_retention,
+                background_silence_seconds=_background_silence_seconds,
+                hub_dismissal=HubDismissal,
+                hub_snooze_seconds=HUB_SNOOZE_SECONDS,
+                time=time,
+                lanlan_of=_lanlan_of,
+            ))
 
     @ui.action(id="approval_decide", label=tr("entry.approval_decide.name", default="审批决定"))
     @plugin_entry(
