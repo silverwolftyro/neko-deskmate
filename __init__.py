@@ -29,7 +29,8 @@ import queue
 import subprocess
 import time
 from collections import OrderedDict, deque
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future as Future
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -322,7 +323,9 @@ from .tracker import BACKGROUND_CLEAR as BACKGROUND_CLEAR
 from .tracker import (
     Notice,
     ProgressTracker,
-    TrackerConfig,
+)
+from .tracker import (
+    TrackerConfig as TrackerConfig,
 )
 from .viewcard import (
     ENTRY_VIEW_CLOSE,
@@ -365,6 +368,7 @@ from .waiting_view import (
 )
 from .waiting_view_runtime import WaitingViewDeps, sync_waiting_view
 from .warncount import COUNTS_FILENAME
+from .watch_state import WatchStateDeps, reset_watch_state
 
 PENDING_COMPLETIONS_FILENAME = "pending-completions.json"
 
@@ -940,117 +944,17 @@ class AgentDeskmatePlugin(NekoPluginBase):
         "某个功能没有"，而是那一轮整个抛异常、播报全停——
         而这种故障在日志里只是一行 AttributeError，极容易被忽略。
         """
-        # 压在合并器手里的通知：重载/改配置时会被丢掉。**必须留一行**——
-        # 这个项目的硬规矩是"一条都不许丢"，而这里是唯一一个会丢的地方
-        # （跨批次合并的代价）。不记这一行，用户少了通知却查不到原因。
-        held = getattr(self, "_merger", None)
-        if held is not None and len(held):
-            self.logger.warning(
-                "重载时丢弃 {} 条压在合并窗口里的通知（最晚晚 {}s，"
-                "跨批次合并的代价）", len(held), self._merge_window)
-        pending_events = getattr(self, "_event_outbox", None)
-        if pending_events:
-            self.logger.warning(
-                "重载时有 %d 个观测事件尚未完成播报入队，将随适配器重置丢弃",
-                len(pending_events))
-        # B11：在飞的一批审查。**它回来的结论没人接了**——queue 和 future
-        # 都要重建。必须留一行：用户少看到几条播报，而这里是她唯一能查到
-        # 原因的地方。方向上是 fail-closed（丢了），但范围只有 warn/notice，
-        # 且窗口只有一次审查的时间（最坏 8 秒）。
-        in_flight = getattr(self, "_review_future", None)
-        if in_flight is not None and not in_flight.done():
-            self.logger.warning(
-                "重载时有一批 {} 条播报正在审查，其结论将无人接收"
-                "（那几条不会补播）", len(getattr(self, "_review_queue", ()) or ()))
-        self._watch_paths = None
-        self._transcript_adapter = None
-        self._gateway_adapter = None
-        # Codex 的 rollout tail（2026-11-29 D 批）。**只覆盖三角色**——
-        # `waiting` 拿不到，审批事件只在 app-server / stdin 中继里，rollout 不落。
-        self._codex_adapter = None
-        # opencode 的本地 SQLite（2026-11-29 F 批）。**第四源**，同样只读：
-        # 库里的 credential / account 两张表是本机实测的明文凭据，适配器
-        # 连那两张表都不进 SQL（隐私白名单由投毒测试钉着）。
-        self._opencode_adapter = None
-        self._broadcaster = None
-        # B4：各观测源上一次报错的时间，用于限频（见 ``_poll_source``）。
-        self._source_error_at: dict[str, float] = {}
-        # B6：各观测源的真实就绪状态（见 ``_adapter_status``）。
-        self._source_state: dict[str, str] = {}
-        # C 批 §三：进度/出错状态机。**建在这里而不是 _ensure_watchers**：
-        # 后者开头有 `if self._broadcaster is not None: return` 的缓存早退，
-        # 塞在它后半段的初始化会被缓存路径整条绕过，第一次 poll 就 AttributeError。
-        self._tracker = ProgressTracker()
-        self._tracker_cfg: TrackerConfig | None = None
-        # 最终回复只在内存中短暂停留；重载 / 配置变更全部丢弃。
-        self._final_reply_manager = FinalReplyManager(self.logger)
-        # SessionEnd 来自 HTTP handler 线程；只在 poll 线程排空，避免跨线程改状态机。
-        self._session_end_queue: queue.SimpleQueue = queue.SimpleQueue()
-        # Stop 来自 HTTP handler 线程；同样只在 poll 线程排空，避免跨线程改状态机。
-        self._stop_queue: queue.SimpleQueue = queue.SimpleQueue()
-        # Uncommitted source batches stay cached while the global reorder buffer
-        # holds any of their events; polling them again would only duplicate work.
-        self._pending_source_batches: dict[str, PollBatch] = {}
-        self._event_order: EventOrderBuffer | None = None
-        # 本轮没发完的推送。**这个字段修的是一个已发布 bug**：0.3.2 在
-        # 条数上限处直接 `return`，而适配器的 offset 在那之前已经推进过了，
-        # 于是日志写"余下留待下一轮"、实际那条通知永久消失。
-        # 规则层丢的就是一条删除播报——不可接受。
-        self._pending_pushes: list[Callable[[], str]] = []
-        # 水位事务性：事件 ID → 已喂状态机 / 输出已完成；outbox 最多保留
-        # 一个被 pending 硬顶挡住的候选事件，重放时先续发，不重复喂 tracker。
-        self._event_ledger: OrderedDict[str, int] = OrderedDict()
-        self._event_outbox: dict[str, dict[str, Any]] = {}
-        # P1c(b)：同目录通知的跨批次合并器。**建在这里**而不是 _ensure_watchers，
-        # 理由同 _tracker——那条路有缓存早退，会被整条绕过。
-        # 压在它手里的通知最晚晚一个窗口（默认 20s）发出；重载时会丢掉，
-        # 见 _reset_watch_state 里那条 warning。
-        self._merger = NoticeMerger()
-        self._merge_window = NOTICE_MERGE_SECONDS
-        # P1c：闸门自己造成的失败登记簿。**建在这里**而不是 _ensure_watchers，
-        # 理由同 _tracker——那条路有缓存早退，会被整条绕过。
-        # 审批网关起不起来都不影响它（起不来时这本簿子永远是空的，
-        # 等于"没有自伤失败"，正是没有审批时的正确表现）。
-        self._gated = GatedFailureLog()
-        # P1b：已经"释放"过的审批 request_id → 首次见到它的时刻。
-        # 同一张卡只释放一次（snapshot 会留着已了结记录一小时）。
-        # 审批网关起不起来都不影响它（起不来时这本账永远是空的）。
-        self._gate_released: dict[str, float] = {}
-
-        # ── B11：播报压制审查的状态 ──────────────────────────────────────
-        # 三个容器分工是刻意的：
-        #   _review_queue      本轮排队等送审的命中
-        #   _review_future     正在飞的那一批（None = 闲着）
-        #   _review_survivors  审查说"要播"的，等下一轮 tick 取走
-        # **survivors 用 Queue 不用 list**：它由线程池写、tick 读，
-        # 而 list 的 append/extend 虽然在 GIL 下不会撕裂，读的时候
-        # 可能只看到一半——那会让一条播报凭空消失，而这种故障在日志里
-        # 什么都不留。Queue 的锁是显式的。
-        self._review_queue: list[RuleHit] = []
-        self._review_future: Future | None = None
-        self._review_survivors: queue.SimpleQueue = queue.SimpleQueue()
-        # 三个计数器只进日志与面板，用来回答"这东西花了多少 key"。
-        self._review_submitted = 0
-        self._review_suppressed = 0
-        self._review_failed = 0
-        # 实际问模型的遍数。**单独一个计数器**：它高说明模型在格式上很挣扎，
-        # 是该换模型还是该简化 prompt 的直接依据；混在 failed 里看不出来。
-        self._review_attempts = 0
-        # B11 压掉了什么的**痕迹**。计数器只说"压掉几条"，不说压掉了什么——
-        # 2026-11-26 真机：用户打开「日志」页看到"还没有记录。"，
-        # 而插件刚刚静默吞了两条删除播报。压的时候静默是对的，
-        # 静默到无迹可查就是另一回事了。
-        # ``deque(maxlen=…)`` 自带淘汰，``append`` 原子，工作线程直接写不用加锁。
-        self._review_log: deque[dict[str, Any]] = deque(maxlen=REVIEW_LOG_LIMIT)
-        # 恢复/重载不继承旧播报队列与 Hub 流水，避免打开瞬间集中释放。
-        self._recent_notices.clear()
-        records = getattr(self, "_recent_notice_records", None)
-        if records is not None:
-            records.clear()
-        self._last_auto_allow_notice_at = 0.0
-        self._waiting_signature = None
-        self._waiting_failed_at = 0.0
-        getattr(self, "_hub_card_open", {}).clear()
+        return reset_watch_state(self, WatchStateDeps(
+            progress_tracker=ProgressTracker,
+            final_reply_manager=FinalReplyManager,
+            notice_merger=NoticeMerger,
+            gated_failure_log=GatedFailureLog,
+            queue_module=queue,
+            ordered_dict_factory=OrderedDict,
+            deque_factory=deque,
+            notice_merge_seconds=NOTICE_MERGE_SECONDS,
+            review_log_limit=REVIEW_LOG_LIMIT,
+        ))
 
     # ── 生命周期 ───────────────────────────────────────────────────────────
     # startup 用 async def、shutdown 用 def，刻意对齐官方 memo_reminder 的写法：
