@@ -298,6 +298,7 @@ from .model_advice import (
     ModelAdvisor,
 )
 from .observation_pipeline import ObservationDeps, run_observation_pipeline
+from .observation_wiring import WatcherDeps, ensure_watchers
 from .panel_state import build_panel_state
 from .progress import ROLE_BOUNDARY, ROLE_WAITING, signal_from_event
 from .rules import (
@@ -1523,127 +1524,23 @@ class AgentDeskmatePlugin(NekoPluginBase):
 
     def _ensure_watchers(self, config: dict[str, Any]) -> Broadcaster | None:
         """按当前配置建好适配器与播报器。配置没给路径就返回 None（不猜默认值）。"""
-        if self._broadcaster is not None:
-            return self._broadcaster
-
-        section = _watch_section(config)
-        projects_dir = _expand(section.get("claude_projects_dir"))
-        db_path = _expand(section.get("cc_switch_db"))
-        # Codex 的 rollout 根目录。**配了就用配的；没配就自己去发现。**
-        #
-        # 2026-11-30 改（用户反馈）：「他们不可能为此翻我自己都不知道的地方的」。
-        # 原口径是"没有配置就没有适配器、要开的人自己加一行"——那要求用户
-        # 先知道 `~/.codex/sessions` 在哪，而这个知识不该是门槛。
-        #
-        # 现在走发现层（`adapters/discovery.py` 的登记表）：**面板和装配用
-        # 同一份表**，不会再出现"面板说看得见、装配说没配"。
-        #
-        # 当初反对兜底的两条理由，逐条再看：
-        # ① "会让用户没想开 codex 的机器上多一个源"——不存在了，
-        #    `observed_data_path` 有**存在性门槛**，目录不在就返回 None；
-        # ② "测试会意外读到开发者的真数据"——那是测试隔离问题，
-        #    现在测试显式传 home（见 tests/test_discovery.py），
-        #    不再靠"代码不兜底"来间接实现隔离。
-        codex_dir = _expand(section.get("codex_sessions_dir"))             or observed_data_path("codex")
-        transcript_ok = projects_dir is not None and projects_dir.is_dir()
-        gateway_ok = db_path is not None and db_path.is_file()
-        # **Codex 不算"两个观测源"之一**：它 absent 不代表插件没东西可看，
-        # 所以不参与下面那个"两个都不可用就跳过"的判断——只在真配了时才建。
-        codex_ok = codex_dir is not None and codex_dir.is_dir()
-        # opencode 的本地 SQLite。与 codex 同口径：配了用配的，没配自己发现
-        # （发现层有存在性门槛，没装就什么都不建）。
-        opencode_db = _expand(section.get("opencode_db"))             or observed_data_path("opencode")
-        opencode_ok = opencode_db is not None and opencode_db.is_file()
-        if not transcript_ok and not gateway_ok and not codex_ok and not opencode_ok:
-            self.logger.warning(
-                "所有观测源都不可用（transcript={} gateway={} codex={} opencode={}），本轮跳过",
-                projects_dir or "未配置", db_path or "未配置",
-                codex_dir or "未配置", opencode_db or "未配置",
-            )
-            # 一个都配不了也要记状态：否则 status 永远显示"未启动"，
-            # 而真实原因是没配路径（B6）。
-            self._source_state["claude_code_transcript"] = (
-                "path_missing" if projects_dir is not None else "unconfigured")
-            self._source_state["gateway_metadata"] = (
-                "path_missing" if db_path is not None else "unconfigured")
-            self._source_state["codex_rollout"] = (
-                "path_missing" if codex_dir is not None else "unconfigured")
-            self._source_state["opencode_db"] = (
-                "path_missing" if opencode_db is not None else "unconfigured")
-            return None
-
-        coalesce_seconds = _to_number(config.get("coalesce_seconds"), 60.0)
-        # 路径配了但不存在时同样不建适配器——建了也只会 poll 出空，还误导日志。
-        # **每一源各自记一份真实状态**（B6）：老实现 status 里写死 "ready"，
-        # 用户看到 ready 就以为删除播报一定在，而适配器可能从没建起来。
-        # 假状态比没有状态更糟——它让排查从正确的方向开始错起。
-        self._transcript_adapter = ClaudeCodeAdapter(projects_dir) if transcript_ok else None
-        self._source_state["claude_code_transcript"] = (
-            "ready" if transcript_ok else
-            ("path_missing" if projects_dir is not None else "unconfigured"))
-        # B4：网关适配器**单独兜**。它的构造就要读库（取当前 rowid 水位），
-        # 库被锁 / 表被改名 / WAL 缺 -shm 都会在这里抛。
-        # 老实现没有这一层：GatewayAdapter 一抛，_ensure_watchers 整轮失败，
-        # 转录适配器永远建不起来——**网关坏了，删了什么都不播**。
-        self._gateway_adapter = None
-        self._source_state["gateway_metadata"] = (
-            "ready" if gateway_ok else
-            ("path_missing" if db_path is not None else "unconfigured"))
-        if gateway_ok:
-            try:
-                self._gateway_adapter = GatewayAdapter(db_path)
-            except GatewayReadError as exc:
-                self._source_state["gateway_metadata"] = "init_failed"
-                self.logger.warning(
-                    "网关观测源建不起来（{}），本轮起只有转录生效：{}",
-                    type(exc).__name__, exc)
-        # D 批：Codex 的 rollout tail。**第三源，单独兜**——和网关同一个理由：
-        # 它建不起来不该让另两个源也塌。absent 是常态（本机没装 codex），
-        # 所以只在真配了且目录存在时才建，否则记 unconfigured 但不告警。
-        self._codex_adapter = None
-        self._source_state["codex_rollout"] = (
-            "ready" if codex_ok else
-            ("path_missing" if codex_dir is not None else "unconfigured"))
-        if codex_ok:
-            try:
-                self._codex_adapter = CodexAdapter(codex_dir, logger=self.logger)
-            except OSError as exc:
-                self._source_state["codex_rollout"] = "init_failed"
-                self.logger.warning(
-                    "Codex 观测源建不起来（{}），本轮起只有转录与网关生效：{}",
-                    type(exc).__name__, exc)
-        # opencode 的本地 SQLite。**第四源，单独兜**——和网关同一个理由：
-        # 它建不起来不该让另三个源也塌。构造就要读库（取 rowid 水位 + 判版本），
-        # 库被锁 / 表被改名 / 读撕裂都在这里抛。
-        self._opencode_adapter = None
-        self._source_state["opencode_db"] = (
-            "ready" if opencode_ok else
-            ("path_missing" if opencode_db is not None else "unconfigured"))
-        if opencode_ok:
-            try:
-                self._opencode_adapter = OpenCodeAdapter(
-                    opencode_db, logger=self.logger)
-            except OpenCodeReadError as exc:
-                self._source_state["opencode_db"] = "init_failed"
-                self.logger.warning(
-                    "opencode 观测源建不起来（{}），本轮起只有前三个源生效：{}",
-                    type(exc).__name__, exc)
-        self._broadcaster = Broadcaster(
-            self.push_message, self.logger, source=SOURCE,
-            coalescer=Coalescer(window_seconds=coalesce_seconds),
-            log_commands=_to_bool(config.get("log_commands"), False),
-            # 「让猫娘说一说」。默认关——见 Broadcaster.__init__ 的理由。
-            speak=_to_bool(_approval_section(config).get("broadcast_speak"), False),
-            detail_card_resolver=self._detail_card_for_hit,
-        )
-        self.logger.info(
-            "观测适配器就绪 transcript={} gateway={} codex={} opencode={} "
-            "合并窗口={}s 播报方式={}",
-            projects_dir, db_path, codex_dir or "未配置",
-            opencode_db or "未配置", coalesce_seconds,
-            "猫娘复述" if self._broadcaster.speak else "只出文字",
-        )
-        return self._broadcaster
+        return ensure_watchers(self, config, WatcherDeps(
+            watch_section=_watch_section,
+            expand=_expand,
+            observed_data_path=observed_data_path,
+            to_number=_to_number,
+            to_bool=_to_bool,
+            approval_section=_approval_section,
+            claude_code_adapter=ClaudeCodeAdapter,
+            gateway_adapter=GatewayAdapter,
+            gateway_read_error=GatewayReadError,
+            codex_adapter=CodexAdapter,
+            opencode_adapter=OpenCodeAdapter,
+            opencode_read_error=OpenCodeReadError,
+            broadcaster=Broadcaster,
+            coalescer=Coalescer,
+            source=SOURCE,
+        ))
 
     def _poll_source(self, name: str, adapter: Any) -> PollBatch:
         """轮询一个观测源，失败只降级**这一个**源（B4）。
