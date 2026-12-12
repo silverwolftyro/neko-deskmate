@@ -256,6 +256,7 @@ from .events import (
 )
 from .events import EVENT_TURN_END as EVENT_TURN_END
 from .explain_context_settings import ExplainContextSettingsDeps, set_explain_context
+from .explanation_card_runtime import ExplanationCardDeps, note_button_unavailable, show_explain_card
 from .explanation_review import ExplanationReviewDeps, explanation_review
 from .final_reply import FINAL_REPLY_RETRY_SECONDS as FINAL_REPLY_RETRY_SECONDS
 from .final_reply import (
@@ -2709,38 +2710,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
         **刻意不传 ``target_lanlan``**：审批卡是网关线程建的，那边也没有
         lanlan 可传，两边都用宿主的 current_lanlan 才不会指向不同的人。
         """
-        html = build_explain_html(explanation)
-        card_id = getattr(pending, "explain_card_id", None)
-        try:
-            if card_id:
-                card = self.ctx.get_card(card_id)
-                await card.update(html=html, summary=explanation["title"])
-            else:
-                card = await self.ctx.create_card(
-                    html=html, css=CARD_CSS, summary=explanation["title"],
-                )
-                pending.explain_card_id = card.id
-            return
-        except Exception as exc:  # noqa: BLE001  见 docstring：绝不外泄内部报错
-            # 日志里**连异常消息一起写**：``UI action ... is not exposed``
-            # 这类信息只写类型名（RuntimeError）等于没写，排查时还是要去猜。
-            self.logger.warning(
-                "说明卡片{}失败（{}）：{}，尝试新开一张",
-                "更新" if card_id else "创建", type(exc).__name__, exc,
-            )
-        if not card_id:
-            # 第一次就失败：没有旧卡可更新，只能告诉用户"这个按钮暂时不可用"。
-            await self._note_button_unavailable()
-            return
-        try:
-            card = await self.ctx.create_card(
-                html=html, css=CARD_CSS, summary=explanation["title"],
-            )
-            pending.explain_card_id = card.id
-        except Exception as exc:  # noqa: BLE001  宿主层面的事，我们只能记
-            self.logger.warning("说明卡片创建失败（{}）：{}",
-                                type(exc).__name__, exc)
-            await self._note_button_unavailable()
+        await show_explain_card(self, pending, explanation, deps=ExplanationCardDeps(
+            build_explain_html=build_explain_html,
+            card_css=CARD_CSS,
+            build_result_html=build_result_html,
+        ))
 
     async def _note_button_unavailable(self) -> None:
         """按钮点不动时，界面上只出现一句人话。
@@ -2749,14 +2723,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
         **不许直接显示给用户**：那是给我们排查用的，甩到界面上只会让人慌，
         而且什么都做不了。所以这里另发一张只有一句话的卡，真实原因进日志。
         """
-        try:
-            await self.ctx.create_card(
-                html=build_result_html("这个按钮暂时不可用，请稍后再试。"),
-                css=CARD_CSS, summary="同桌猫",
-            )
-        except Exception as exc:  # noqa: BLE001  连这句话都发不出去就只能记日志
-            self.logger.warning("连「按钮不可用」提示都发不出去（{}）：{}",
-                                type(exc).__name__, exc)
+        await note_button_unavailable(self, deps=ExplanationCardDeps(
+            build_explain_html=build_explain_html,
+            card_css=CARD_CSS,
+            build_result_html=build_result_html,
+        ))
 
     # ── hook 装配（5a 实测：没人装 hook，卡片永远不来） ────────────────────
 
