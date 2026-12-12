@@ -283,6 +283,7 @@ from .guard_actions import (
     revoke_input,
 )
 from .hook_install_runtime import HookInstallDeps, install_claude_hook
+from .hook_uninstall_runtime import HookUninstallDeps, uninstall_claude_hook, uninstall_codex_hook
 from .hookhealth import (
     OUTDATED,
     SCRIPT_MISSING,
@@ -3145,23 +3146,16 @@ class AgentDeskmatePlugin(NekoPluginBase):
     )
     async def hook_uninstall(self, **_):
         """卸载。同样只动 settings.json，先备份再写。"""
-        result = await asyncio.to_thread(
-            uninstall_hook,
-            settings=settings_path(),
-            backup_dir=self.data_path("hook-backups"),
-        )
-        if not result.get("ok"):
-            self.logger.error("hook 卸载失败：{}", result.get("reason"))
-            return Err(SdkError(str(result.get("reason") or "断开失败")))
-        self.logger.info("hook 已卸载（{}，移除 {} 条）",
-                         result["settings_file"], result.get("removed", 0))
-        return Ok({
-            "installed": False,
-            "settings_file": result["settings_file"],
-            "backup": result.get("backup"),
-            "removed": result.get("removed", 0),
-            "message": "已断开。Claude Code 恢复原生权限流程。",
-        })
+        return await uninstall_claude_hook(self, deps=HookUninstallDeps(
+                uninstall_hook=uninstall_hook,
+                settings_path=settings_path,
+                uninstall_config=uninstall_config,
+                codex_hooks_path=codex_hooks_path,
+                asyncio=asyncio,
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+            ))
 
     # ── 5a-2：Codex 的审批 hook ──────────────────────────────────────────
     #
@@ -3251,28 +3245,16 @@ class AgentDeskmatePlugin(NekoPluginBase):
     )
     async def codex_hook_uninstall(self, **_):
         """卸载 Codex hook 与对应授信；只动我们自己的记录。"""
-        config = codex_hooks_path()
-        result = await asyncio.to_thread(
-            uninstall_config,
-            config,
-            toml_path=config.parent / "config.toml",
-            backup_dir=self.data_path("hook-backups"),
-        )
-        if not result.get("ok"):
-            self.logger.error("Codex hook 卸载失败：{}", result.get("reason"))
-            return Err(SdkError(str(result.get("reason") or "卸载失败")))
-        self.logger.info("Codex hook 已卸载（{}，移除 {} 条，授信移除 {}）",
-                         result["config_file"], result.get("removed", 0),
-                         result.get("trust_removed", False))
-        return Ok({
-            "installed": False,
-            "config_file": result["config_file"],
-            "backup": result.get("backup"),
-            "trust_backup": result.get("trust_backup"),
-            "removed": result.get("removed", 0),
-            "trust_removed": result.get("trust_removed", False),
-            "message": "已摘掉同桌猫的 Codex hook 与对应授信记录。重启 Codex 后生效。",
-        })
+        return await uninstall_codex_hook(self, deps=HookUninstallDeps(
+                uninstall_hook=uninstall_hook,
+                settings_path=settings_path,
+                uninstall_config=uninstall_config,
+                codex_hooks_path=codex_hooks_path,
+                asyncio=asyncio,
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+            ))
 
     # ── 5b：模型建议 + 测试连接 ────────────────────────────────────────────
 

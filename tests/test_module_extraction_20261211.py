@@ -35,6 +35,7 @@ from plugin.plugins.agent_deskmate import (
     explanation_card_runtime,
     guard_actions,
     hook_install_runtime,
+    hook_uninstall_runtime,
     hub_actions,
     hub_card_settings,
     mine_roots_settings,
@@ -1588,6 +1589,44 @@ def test_onboarding_card_deps_keep_runtime_patch_seams() -> None:
 
 def test_onboarding_card_runtime_does_not_import_the_entry_point() -> None:
     tree = ast.parse(Path(onboarding_card_runtime.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}
+        elif isinstance(node, ast.Import):
+            assert all(alias.name != "plugin.plugins.agent_deskmate" for alias in node.names)
+
+def test_entry_point_hook_uninstall_methods_are_thin_delegates() -> None:
+    import plugin.plugins.agent_deskmate as entry_point
+
+    tree = ast.parse(Path(entry_point.__file__).read_text(encoding="utf-8"))
+    cls = next(node for node in tree.body
+               if isinstance(node, ast.ClassDef) and node.name == "AgentDeskmatePlugin")
+    expected = {
+        "hook_uninstall": "uninstall_claude_hook",
+        "codex_hook_uninstall": "uninstall_codex_hook",
+    }
+    for method_name, function_name in expected.items():
+        method = next(node for node in cls.body
+                      if isinstance(node, ast.AsyncFunctionDef) and node.name == method_name)
+        assert len(method.body) == 2
+        returned = method.body[1]
+        assert isinstance(returned, ast.Return)
+        assert isinstance(returned.value, ast.Await)
+        assert isinstance(returned.value.value, ast.Call)
+        assert isinstance(returned.value.value.func, ast.Name)
+        assert returned.value.value.func.id == function_name
+
+
+def test_hook_uninstall_deps_keep_runtime_patch_seams() -> None:
+    fields = set(hook_uninstall_runtime.HookUninstallDeps.__dataclass_fields__)
+    assert {
+        "uninstall_hook", "settings_path", "uninstall_config", "codex_hooks_path",
+        "asyncio", "err", "ok", "sdk_error",
+    } <= fields
+
+
+def test_hook_uninstall_runtime_does_not_import_the_entry_point() -> None:
+    tree = ast.parse(Path(hook_uninstall_runtime.__file__).read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}
