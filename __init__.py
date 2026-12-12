@@ -273,6 +273,12 @@ from .gated import (
     MODE_DEGRADED,
     GatedFailureLog,
 )
+from .guard_actions import (
+    GuardActionDeps,
+    ack_security_alert,
+    decide_input,
+    revoke_input,
+)
 from .hook_install_runtime import HookInstallDeps, install_claude_hook
 from .hookhealth import (
     OUTDATED,
@@ -2349,23 +2355,13 @@ class AgentDeskmatePlugin(NekoPluginBase):
     )
     async def input_guard_decide(self, incident_id: str, decision: str,
                                  input_digest: str, _ctx: dict):
-        if (not isinstance(_ctx, dict) or not self._waiting_view_id
-                or _ctx.get("view_id") != self._waiting_view_id):
-            return Err(SdkError("键鼠授权必须来自当前任务卡视图"))
-        if decision not in {"allow", "deny"}:
-            return Err(SdkError("未知的键鼠授权决定"))
-        if getattr(self, "_input_guard", None) is None:
-            return Err(SdkError("输入防护尚未启动"))
-        if decision == "allow":
-            result = self._input_guard.authorize_once(
-                incident_id, expected_digest=input_digest)
-        else:
-            result = self._input_guard.deny(incident_id)
-        if result in {"unknown", "expired", "audit-failed"} or (
-                decision == "allow" and result != "resolved"):
-            return Err(SdkError("这次键鼠请求未获允许：已失效、摘要不匹配、超时或审计不可用"))
-        await self._sync_waiting_view(time.time(), lanlan=_lanlan_of(_ctx))
-        return Ok({"message": "已允许这一次" if decision == "allow" else "已拒绝并停止本轮"})
+        return await decide_input(self, incident_id, decision, input_digest, _ctx, deps=GuardActionDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                time=time,
+                lanlan_of=_lanlan_of,
+            ))
 
     @ui.action(id=INPUT_GUARD_REVOKE_ENTRY, label=tr(
         "entry.input_guard_revoke.name", default="撤销键鼠授权"))
@@ -2378,16 +2374,13 @@ class AgentDeskmatePlugin(NekoPluginBase):
         ),
     )
     async def input_guard_revoke(self, incident_id: str, _ctx: dict):
-        if (not isinstance(_ctx, dict) or not self._waiting_view_id
-                or _ctx.get("view_id") != self._waiting_view_id):
-            return Err(SdkError("键鼠收权必须来自当前任务卡视图"))
-        if getattr(self, "_input_guard", None) is None:
-            return Err(SdkError("输入防护尚未启动"))
-        result = self._input_guard.revoke(incident_id, reason="用户从任务卡撤销授权")
-        if result == "unknown":
-            return Err(SdkError("这次键鼠请求已结束"))
-        await self._sync_waiting_view(time.time(), lanlan=_lanlan_of(_ctx))
-        return Ok({"message": "已撤销后续授权；停止状态以可信层确认为准"})
+        return await revoke_input(self, incident_id, _ctx, deps=GuardActionDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                time=time,
+                lanlan_of=_lanlan_of,
+            ))
 
     @ui.action(id=SECURITY_ALERT_ACK_ENTRY, label=tr(
         "entry.security_alert_ack.name", default="确认已知晓安全告警"))
@@ -2400,21 +2393,13 @@ class AgentDeskmatePlugin(NekoPluginBase):
         ),
     )
     async def security_alert_ack(self, alert_id: str, version: int, _ctx: dict):
-        if (not isinstance(_ctx, dict) or not self._waiting_view_id
-                or _ctx.get("view_id") != self._waiting_view_id):
-            return Err(SdkError("安全告警确认必须来自当前任务卡视图"))
-        if not isinstance(alert_id, str) or not alert_id or len(alert_id) > 80:
-            return Err(SdkError("安全告警标识无效"))
-        if isinstance(version, bool) or not isinstance(version, int):
-            return Err(SdkError("安全告警版本无效"))
-        if getattr(self, "_security_alerts", None) is None:
-            return Err(SdkError("安全告警服务尚未启动"))
-        result = self._security_alerts.acknowledge(
-            alert_id, expected_version=version)
-        if result != "acknowledged":
-            return Err(SdkError("这条安全告警已失效、版本已变化或审计不可用"))
-        await self._sync_waiting_view(time.time(), lanlan=_lanlan_of(_ctx))
-        return Ok({"message": "已确认知晓；告警不代表操作已停止或已修复"})
+        return await ack_security_alert(self, alert_id, version, _ctx, deps=GuardActionDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                time=time,
+                lanlan_of=_lanlan_of,
+            ))
 
     @ui.action(id=HUB_TOGGLE_ENTRY, label=tr(
         "entry.hub_toggle_card.name", default="展开或收起任务卡"))
