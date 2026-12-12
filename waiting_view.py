@@ -175,8 +175,9 @@ section { padding: 8px; font-size: 13px; line-height: 1.4; max-width: 100%;
 .manage-menu.expanded > .capsule { margin-bottom: 4px; }
 .session.waiting { border-color: var(--neko-popup-accent, #2a7bc4); }
 .session.error { border-color: var(--neko-popup-error, #dc2626); }
-.session.done { border-color: var(--neko-popup-border-color, #a1a1aa);
-                background: var(--neko-hud-subtle-bg, #f8fafc); }
+.session.complete { border-color: var(--neko-popup-success, #16a34a);
+                   background: var(--neko-popup-complete-bg, rgba(22,163,74,.08)); }
+.session.complete .capsule-chevron { color: var(--neko-popup-success, #16a34a); }
 .session.stopped { border-style: dashed;
                    background: var(--neko-hud-subtle-bg, #f4f4f5); }
 .who { font-weight: 600; margin: 0 0 2px; display: flex;
@@ -197,6 +198,8 @@ section { padding: 8px; font-size: 13px; line-height: 1.4; max-width: 100%;
               color: var(--neko-popup-text-sub, #52525b); }
 .badge.done { background: var(--neko-popup-accent-bg, #eef2ff);
               color: var(--neko-popup-accent, #3730a3); }
+.badge.complete { background: var(--neko-popup-success-bg, #dcfce7);
+                  color: var(--neko-popup-success, #166534); }
 .badge.stopped { background: transparent;
                  border: 1px solid var(--neko-popup-border-color, #a1a1aa);
                  color: var(--neko-popup-text-sub, #71717a); }
@@ -316,7 +319,7 @@ _STATUS = {
     "waiting": ("等你回话", "wait"),
     "error": ("出事了", "err"),
     "idle": ("闲着", "idle"),
-    "done": ("已停下来", "done"),
+    "done": ("✓ 已停下来", "complete"),
     "stopped": ("已关闭", "stopped"),
 }
 

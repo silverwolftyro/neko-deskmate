@@ -711,7 +711,10 @@ def test_a_finished_round_is_labelled_done_not_idle() -> None:
     """
     done = _cards(sessions=[_session(light="idle", rounds=3)])[0]
     assert done.status == "done"
-    assert "已停下来" in build_waiting_html(_state([done]))
+    html = build_waiting_html(_state([done]))
+    assert "已停下来" in html
+    assert "badge complete" in html
+    assert "session collapsed manage-menu complete" in html
 
     never = _cards(sessions=[_session(light="idle", rounds=0)])[0]
     assert never.status == "idle"

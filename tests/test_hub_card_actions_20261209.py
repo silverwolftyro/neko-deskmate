@@ -183,13 +183,13 @@ def test_done_card_past_grace_window_can_still_be_expanded() -> None:
     asyncio.run(host._sync_waiting_view(time.time()))
     view_id = host._waiting_view_id
     view = host.ctx.get_view(view_id)
-    assert 'class="session collapsed manage-menu done"' in view.created["html"]
+    assert 'class="session collapsed manage-menu complete"' in view.created["html"]
 
     result = asyncio.run(host.hub_toggle_card(
         "claude-code", "s1", False, {"view_id": view_id}))
     assert isinstance(result, Ok)
     assert host._hub_card_open[("claude-code", "s1")] is True
-    assert 'class="session expanded manage-menu done"' in view.updates[-1]["html"]
+    assert 'class="session expanded manage-menu complete"' in view.updates[-1]["html"]
 
 
 def test_dismiss_action_refreshes_immediately() -> None:
