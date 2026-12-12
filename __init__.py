@@ -248,6 +248,7 @@ from .events import (
     delegated_server,
 )
 from .events import EVENT_TURN_END as EVENT_TURN_END
+from .explain_context_settings import ExplainContextSettingsDeps, set_explain_context
 from .explanation_review import ExplanationReviewDeps, explanation_review
 from .final_reply import FINAL_REPLY_RETRY_SECONDS as FINAL_REPLY_RETRY_SECONDS
 from .final_reply import (
@@ -3170,33 +3171,15 @@ class AgentDeskmatePlugin(NekoPluginBase):
             self, params: ExplainContextUpdate | bool = False,
             _ctx: dict | None = None):
         """写 ``[agent_deskmate.approval].explain_include_context``。"""
-        want = params.enabled if isinstance(params, ExplainContextUpdate) \
-            else _to_bool(params, False)
-        try:
-            await self.config.set("agent_deskmate.approval.explain_include_context",
-                                  want, timeout=5.0)
-        except Exception as exc:
-            self.logger.error("写复核上下文开关失败：{}", type(exc).__name__)
-            return Err(SdkError("保存失败：{}".format(type(exc).__name__)))
-        # config.set 不触发宿 config_change；复核现读 self._last_config，必须当场同步。
-        config = getattr(self, "_last_config", {}) or {}
-        approval = config.get("approval")
-        if not isinstance(approval, dict):
-            approval = {}
-            config["approval"] = approval
-        approval["explain_include_context"] = want
-        self._last_config = config
-        self.logger.info("复核附带对话上下文已改为：{}", "开启" if want else "关闭")
-        return Ok({
-            "enabled": want,
-            "message": tr(
-                "entry.settings_set_explain_context.saved_on" if want
-                else "entry.settings_set_explain_context.saved_off",
-                default="已保存。下一次点「这是什么」生效；开启时会发送最近消息与"
-                        "agent 调用前说明，不保存。" if want else
-                        "已保存。插件完全不读 Claude Code / Codex 转录文件。",
-            ),
-        })
+        return await set_explain_context(
+            self, params, deps=ExplainContextSettingsDeps(
+                explain_context_update=ExplainContextUpdate,
+                to_bool=_to_bool,
+                tr=tr,
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+            ))
 
     @ui.action(id="settings_set_broadcast_review",
                label=tr("entry.settings_set_broadcast_review.name",
