@@ -52,7 +52,7 @@ def test_poll_batch_is_list_compatible_and_commit_is_idempotent() -> None:
 
 
 def test_claude_batch_commits_offsets_and_has_stable_ids(tmp_path: Path) -> None:
-    adapter = ClaudeCodeAdapter(tmp_path)
+    adapter = ClaudeCodeAdapter(tmp_path, logger=_Logger())
     path = tmp_path / "session.jsonl"
     first = {
         "type": "assistant", "uuid": "record-1", "sessionId": "s",
@@ -83,7 +83,7 @@ def test_claude_batch_commits_offsets_and_has_stable_ids(tmp_path: Path) -> None
 
 
 def test_claude_final_reply_sidecar_is_opt_in_and_memory_only(tmp_path: Path) -> None:
-    adapter = ClaudeCodeAdapter(tmp_path)
+    adapter = ClaudeCodeAdapter(tmp_path, logger=_Logger())
     path = tmp_path / "session.jsonl"
     record = {
         "type": "assistant", "uuid": "final-1", "sessionId": "s",
@@ -110,7 +110,7 @@ def test_claude_final_reply_sidecar_is_opt_in_and_memory_only(tmp_path: Path) ->
 
 
 def test_claude_end_turn_uses_previous_visible_text_in_same_batch(tmp_path: Path) -> None:
-    adapter = ClaudeCodeAdapter(tmp_path)
+    adapter = ClaudeCodeAdapter(tmp_path, logger=_Logger())
     adapter.capture_final_text = True
     path = tmp_path / "session.jsonl"
     text_record = {
@@ -145,7 +145,7 @@ def test_claude_final_reply_miss_reason_distinguishes_tool_and_thinking() -> Non
 
 
 def test_claude_thinking_only_end_turn_does_not_race_visible_summary(tmp_path: Path) -> None:
-    adapter = ClaudeCodeAdapter(tmp_path)
+    adapter = ClaudeCodeAdapter(tmp_path, logger=_Logger())
     adapter.capture_final_text = True
     path = tmp_path / "session.jsonl"
     thinking_end = {
@@ -173,7 +173,7 @@ def test_claude_thinking_only_end_turn_does_not_race_visible_summary(tmp_path: P
 
 
 def test_claude_end_turn_does_not_reuse_text_across_other_records(tmp_path: Path) -> None:
-    adapter = ClaudeCodeAdapter(tmp_path)
+    adapter = ClaudeCodeAdapter(tmp_path, logger=_Logger())
     adapter.capture_final_text = True
     path = tmp_path / "session.jsonl"
     records = [
@@ -202,7 +202,7 @@ def test_claude_end_turn_does_not_reuse_text_across_other_records(tmp_path: Path
 
 
 def test_claude_end_turn_uses_previous_text_from_earlier_poll(tmp_path: Path) -> None:
-    adapter = ClaudeCodeAdapter(tmp_path)
+    adapter = ClaudeCodeAdapter(tmp_path, logger=_Logger())
     adapter.capture_final_text = True
     path = tmp_path / "session.jsonl"
     text_record = {
