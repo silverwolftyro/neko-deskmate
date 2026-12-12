@@ -355,6 +355,7 @@ from .observation_pipeline import ObservationDeps, run_observation_pipeline
 from .observation_wiring import WatcherDeps, ensure_watchers
 from .onboarding_card_runtime import OnboardingCardDeps, create_onboarding_card
 from .panel_context_runtime import PanelContextDeps, load_panel_context
+from .panel_hook_health import PanelHookHealthDeps, panel_hook_health
 from .panel_state import build_panel_state
 from .progress import ROLE_BOUNDARY, ROLE_WAITING, signal_from_event
 from .rules import (
@@ -2687,66 +2688,26 @@ class AgentDeskmatePlugin(NekoPluginBase):
 
     def _panel_hook_health(self) -> dict[str, object]:
         """同步读取 hook 配置；由 panel_context 丢到线程，避免慢盘卡住事件循环。"""
-        approval = self._approval
-        installed = installed_hook(settings_path(), self.data_path())
-        health = classify_hook(installed, target=settings_path(),
-                               expected_port=approval.port)
-        health = refine_with_relay(
-            health,
-            script=installed.get("script") if installed else None,
-            plugin_dir=self.plugin_dir,
-        )
-        hook_health = health.as_dict()
-        end_installed = installed_hook(
-            settings_path(), self.data_path(), event=SESSION_END_EVENT_NAME)
-        end_health = classify_session_end_hook(
-            end_installed, target=settings_path(),
-            expected_port=approval.port)
-        end_health = refine_with_relay(
-            end_health,
-            script=end_installed.get("script") if end_installed else None,
-            plugin_dir=self.plugin_dir, feature="会话关闭",
-        )
-        hook_health["session_end"] = end_health.as_dict()
-        stop_installed = installed_hook(
-            settings_path(), self.data_path(), event=STOP_EVENT_NAME)
-        stop_health = hookhealth.classify_stop_hook(
-            stop_installed, target=settings_path(),
-            expected_port=approval.port)
-        stop_health = refine_with_relay(
-            stop_health,
-            script=stop_installed.get("script") if stop_installed else None,
-            plugin_dir=self.plugin_dir, feature="后台任务",
-        )
-        hook_health["stop"] = stop_health.as_dict()
-        guard_installed = installed_hook(
-            settings_path(), self.data_path(), event=PRE_TOOL_EVENT_NAME)
-        skill_installed = installed_hook(
-            settings_path(), self.data_path(), event=PRE_SKILL_EVENT_NAME)
-        guard_script = (guard_installed or {}).get("script")
-        guard_current: bool | None = None
-        if guard_script:
-            guard_current = (
-                relay_matches(
-                    self.plugin_dir / INPUT_GUARD_SCRIPT_NAME, guard_script)
-                and relay_matches(
-                    self.plugin_dir / INPUT_GUARD_POLICY_NAME,
-                    Path(guard_script).with_name(INPUT_GUARD_POLICY_NAME))
-                and relay_matches(
-                    self.plugin_dir / SECURITY_ALERT_SCRIPT_NAME,
-                    Path(guard_script).with_name(SECURITY_ALERT_SCRIPT_NAME))
-            )
-        guard_health = classify_input_guard_hook(
-            guard_installed,
-            target=str(settings_path()),
-            expected_port=approval.port,
-            version_supported=input_guard_version_supported(claude_code_version()),
-            script_current=guard_current,
-            skill_installed=skill_installed,
-            require_skill=True,
-        )
-        hook_health["input_guard"] = guard_health.as_dict()
-        return hook_health
+        return panel_hook_health(self, deps=PanelHookHealthDeps(
+            installed_hook=installed_hook,
+            settings_path=settings_path,
+            classify_hook=classify_hook,
+            refine_with_relay=refine_with_relay,
+            session_end_event_name=SESSION_END_EVENT_NAME,
+            classify_session_end_hook=classify_session_end_hook,
+            stop_event_name=STOP_EVENT_NAME,
+            hookhealth=hookhealth,
+            pre_tool_event_name=PRE_TOOL_EVENT_NAME,
+            pre_skill_event_name=PRE_SKILL_EVENT_NAME,
+            input_guard_script_name=INPUT_GUARD_SCRIPT_NAME,
+            input_guard_policy_name=INPUT_GUARD_POLICY_NAME,
+            security_alert_script_name=SECURITY_ALERT_SCRIPT_NAME,
+            relay_matches=relay_matches,
+            path_type=Path,
+            classify_input_guard_hook=classify_input_guard_hook,
+            input_guard_version_supported=input_guard_version_supported,
+            claude_code_version=claude_code_version,
+        ))
 
     def _panel_agent_snapshot(self, config: dict[str, Any]) -> tuple[list[dict[str, object]], dict[str, list[dict[str, object]]]]:
         """同步扫描本机 Agent 与会话元数据；只读，但可能碰慢盘/SQLite 锁。"""
