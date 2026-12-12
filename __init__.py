@@ -142,6 +142,7 @@ from .broadcast import (
     render_text,
     speak,
 )
+from .broadcast_review_settings import BroadcastReviewSettingsDeps, set_broadcast_review
 from .broadcast_speak_settings import BroadcastSpeakSettingsDeps, set_speak
 from .card_advice import CardAdviceDeps, advice_for_card
 from .codex_hooksetup import (
@@ -3211,31 +3212,14 @@ class AgentDeskmatePlugin(NekoPluginBase):
         ``_poll_once`` 现读配置造的，所以写进配置就生效，没有
         "配置写进去了、对象还是旧的"那种断层。
         """
-        want = bool(enabled)
-        if want:
-            config = await self._plugin_config()
-            connection = resolve_model_config(config, purpose="review")
-            reviewer = AutoReviewer(enabled=True, **connection)
-            gap = reviewer.missing()
-            if gap:
-                return Err(SdkError(
-                    f"审查配置不完整：{gap}。先在「AI 解释（可选）」里补完整连接，再来开这个。"))
-        try:
-            await self.config.set("agent_deskmate.auto_review.enabled",
-                                  want, timeout=5.0)
-        except Exception as exc:
-            self.logger.error("写审查开关失败：{}", type(exc).__name__)
-            return Err(SdkError("保存失败：{}".format(type(exc).__name__)))
-
-        self.logger.info("播报审查已{}：{}", "开启" if want else "关闭",
-                         "【警告】与【提示】先送审" if want else "全部照旧播")
-        return Ok({
-            "enabled": want,
-            "message": ("已保存。下一次播报生效；"
-                        + ("【警告】与【提示】会先送模型审一句，"
-                           "它说不值一提的就不再播。【严重】永远不送审。"
-                           if want else "所有档位照旧播，不花 key。")),
-        })
+        return await set_broadcast_review(
+            self, enabled, deps=BroadcastReviewSettingsDeps(
+                resolve_model_config=resolve_model_config,
+                auto_reviewer=AutoReviewer,
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+            ))
 
     @ui.action(id="speak_test",
                label=tr("entry.speak_test.name", default="让她念一句"))
