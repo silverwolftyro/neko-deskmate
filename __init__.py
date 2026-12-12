@@ -130,6 +130,7 @@ from .approval_card_runtime import (
     create_approval_card,
     settle_approval_card,
 )
+from .approval_decide_runtime import ApprovalDecideDeps, decide_approval
 from .approval_explanation import ApprovalExplanationDeps, build_approval_explanation
 from .approval_wiring import ApprovalServiceDeps, start_approval_service
 from .auto_review import REVIEW_BATCH_MAX, REVIEW_MAX_COMMAND_CHARS, AutoReviewer
@@ -2553,24 +2554,15 @@ class AgentDeskmatePlugin(NekoPluginBase):
         `.git` 一律不进（`allowrules.rule_key` 里那道墙）。所以对那些点
         「始终允许」，这一次照旧放行，下一次照旧问。
         """
-        if self._approval is None:
-            return Err(SdkError("审批服务未运行"))
-        if not isinstance(_ctx, dict) or not str(_ctx.get("card_id") or "").strip():
-            return Err(SdkError("审批决定必须来自卡片（缺少 card_id），已拒绝执行"))
-        outcome = self._approval.resolve(request_id, decision, decided_by=DECIDED_BY_USER,
-                                         option=option)
-        if outcome == "resolved" and decision == APPROVE_ALLOW:
-            # 只在真的解决了之后记。``grant_rule`` 自己还会再判一次类别，
-            # 不够格的它会原样返回 resolved——那正是"放行但不记"。
-            self._approval.grant_rule(request_id, scope)
-        if outcome == "unknown":
-            return Err(SdkError("找不到这个审批请求（可能已过期并被清理）"))
-        if outcome == "expired":
-            # 过期卡片：不回填，明确告诉用户这条已经不算数了。
-            return Ok({"message": "这条已过期（宿主已自行处理），不再回填"})
-        if outcome == "already-resolved":
-            return Ok({"message": "这个请求已经决定过了"})
-        return Ok({"message": "已允许" if decision == APPROVE_ALLOW else "已拒绝"})
+        return await decide_approval(
+            self, request_id, decision, _ctx, scope, option,
+            deps=ApprovalDecideDeps(
+                decided_by_user=DECIDED_BY_USER,
+                approve_allow=APPROVE_ALLOW,
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+            ))
 
     @ui.action(id="approval_explain", label=tr("entry.approval_explain.name", default="这是什么"))
     @plugin_entry(
