@@ -307,6 +307,7 @@ from .model_advice import (
     STATE_UNAUTHORIZED,
     ModelAdvisor,
 )
+from .model_connection_settings import ModelConnectionSettingsDeps, set_model_connection
 from .notification_settings import NotificationSettingsDeps, set_notifications
 from .observation_pipeline import ObservationDeps, run_observation_pipeline
 from .observation_wiring import WatcherDeps, ensure_watchers
@@ -2984,63 +2985,15 @@ class AgentDeskmatePlugin(NekoPluginBase):
     async def settings_set_model_connection(
             self, params: ModelConnectionUpdate, _ctx: dict | None = None):
         """保存唯一模型连接；密钥不回显、不记日志。"""
-        protocol = str(params.protocol or "openai").strip().lower()
-        if protocol not in {"openai", "anthropic"}:
-            return Err(SdkError("接口类型只能是 openai 或 anthropic"))
-        try:
-            base_url = validate_http_url(str(params.base_url or "").strip())
-        except ValueError as exc:
-            return Err(SdkError(str(exc)))
-        model = str(params.model or "").strip() or "deepseek-chat"
-        key = str(params.api_key or "").strip()
-        if params.clear_api_key and key:
-            return Err(SdkError("不能同时填写新密钥和清除密钥"))
-        if len(key) > 4096:
-            return Err(SdkError("接口密钥过长"))
-
-        try:
-            await self.config.set("agent_deskmate.model.protocol", protocol, timeout=5.0)
-            await self.config.set("agent_deskmate.model.base_url", base_url, timeout=5.0)
-            await self.config.set("agent_deskmate.model.model", model, timeout=5.0)
-            if params.clear_api_key:
-                for path in (
-                    "agent_deskmate.model.api_key",
-                    "agent_deskmate.approval.api_key",
-                    "agent_deskmate.auto_review.api_key",
-                ):
-                    await self.config.set(path, "", timeout=5.0)
-            elif key:
-                await self.config.set("agent_deskmate.model.api_key", key, timeout=5.0)
-        except Exception as exc:
-            self.logger.error("写模型连接失败：{}", type(exc).__name__)
-            return Err(SdkError("保存失败：{}".format(type(exc).__name__)))
-
-        config = getattr(self, "_last_config", {}) or {}
-        model_cfg = config.get("model")
-        if not isinstance(model_cfg, dict):
-            model_cfg = {}
-            config["model"] = model_cfg
-        model_cfg.update({"protocol": protocol, "base_url": base_url, "model": model})
-        if params.clear_api_key:
-            model_cfg["api_key"] = ""
-            for section_name in ("approval", "auto_review"):
-                section = config.get(section_name)
-                if isinstance(section, dict):
-                    section["api_key"] = ""
-        elif key:
-            model_cfg["api_key"] = key
-        self._last_config = config
-        self._advisor = _advisor_from_config(config)
-        if self._approval is not None:
-            self._approval.set_reviewer(_reviewer_from_config(config))
-        configured = self._advisor.configured()
-        self.logger.info("模型连接已保存：configured={} model={}",
-                         configured, self._advisor.model)
-        return Ok({
-            "configured": configured,
-            "message": ("已保存。建议、解释与审查共用这一份连接。"
-                        if configured else "已保存地址与模型名；填写接口密钥后即可使用 AI 功能。"),
-        })
+        return await set_model_connection(
+            self, params, deps=ModelConnectionSettingsDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                validate_http_url=validate_http_url,
+                advisor_from_config=_advisor_from_config,
+                reviewer_from_config=_reviewer_from_config,
+            ))
 
     @ui.action(id="settings_set_roots",
                label=tr("entry.settings_set_roots.name", default="保存目录声明"))
