@@ -295,6 +295,7 @@ from .hooksetup import (
 from .http_transport import validate_http_url
 from .input_control_guard import InputControlGuard
 from .input_control_store import InputControlStore
+from .mine_roots_settings import MineRootsSettingsDeps, set_roots
 from .model_advice import (
     STATE_AUTH_FAILED,
     STATE_BAD_RESPONSE,
@@ -3026,46 +3027,15 @@ class AgentDeskmatePlugin(NekoPluginBase):
         就归到不同的盘里去（可能只匹配一个子目录，也可能匹配整个 C:）。
         顺带 ``"/"`` 也因为后面的 ``or text`` 逃过归一化，原样存成 ``/``。
         """
-        if roots is None:
-            raw: list[Any] = []
-        elif isinstance(roots, list):
-            raw = roots
-        else:
-            return Err(SdkError("目录声明必须是列表；空列表等于撤销声明。"))
-        cleaned: list[str] = []
-        for item in raw:
-            if not isinstance(item, str):
-                return Err(SdkError("目录声明里的每一项都必须是路径字符串。"))
-            text = item.strip()
-            if not text:
-                continue
-            if len(text) > MINE_ROOT_MAX_CHARS:
-                return Err(SdkError(
-                    f"单个目录路径过长（上限 {MINE_ROOT_MAX_CHARS} 字）。"))
-            if "\x00" in text:
-                return Err(SdkError("目录路径不能包含 NUL 字符。"))
-            if not Path(text).is_absolute():
-                return Err(SdkError(f"目录必须是绝对路径：{text}"))
-            path = _normalize_root(text)
-            if path not in cleaned:
-                cleaned.append(path)
-        if len(cleaned) > MINE_ROOTS_MAX:
-            return Err(SdkError(f"目录声明最多 {MINE_ROOTS_MAX} 条。"))
-        # 不存在的目录也收：用户可能先声明、后建目录。
-        # 但**不**帮它 expanduser/expandvars——那会让配置里出现
-        # 一个用户没写过的路径，回来看时不认得。
-        try:
-            await self.config.set("agent_deskmate.mine.roots", cleaned, timeout=5.0)
-        except Exception as exc:
-            self.logger.error("写 roots 失败：{}", type(exc).__name__)
-            return Err(SdkError("保存失败：{}".format(type(exc).__name__)))
-        self.logger.info("已声明 {} 个目录为「我自己开的会话」所在处", len(cleaned))
-        return Ok({
-            "roots": cleaned,
-            "count": len(cleaned),
-            "message": ("已保存 {} 个目录。下一次播报就用新声明；"
-                        "不声明时高危通知显示「发起者未知」。".format(len(cleaned))),
-        })
+        return await set_roots(self, roots, deps=MineRootsSettingsDeps(
+            err=Err,
+            ok=Ok,
+            sdk_error=SdkError,
+            mine_root_max_chars=MINE_ROOT_MAX_CHARS,
+            mine_roots_max=MINE_ROOTS_MAX,
+            path_type=Path,
+            normalize_root=_normalize_root,
+        ))
 
     @ui.action(id="settings_set_speak",
                label=tr("entry.settings_set_speak.name", default="保存播报方式"))
