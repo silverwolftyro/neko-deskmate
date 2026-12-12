@@ -358,6 +358,7 @@ from .viewcard import (
     build_view_html,
     new_probe_id,
 )
+from .voice_settings import VoiceSettingsDeps, set_voice
 from .waiting_view import (
     HUB_CONFIRM_BACKGROUND_END_ENTRY,
     HUB_DISMISS_ENTRY,
@@ -3095,33 +3096,12 @@ class AgentDeskmatePlugin(NekoPluginBase):
         红线 3 是零 key 只跑 L0。返回 Err 让面板说明原因，
         而不是假装保存成功、下次静默失效。
         """
-        want = bool(voice)
-        if want:
-            config = await self._plugin_config()
-            if not _has_model_key(config):
-                return Err(SdkError(
-                    "没配 API key，不能让猫娘念——那需要主模型接一轮。"
-                    "先在「AI 解释（可选）」里填 key，再来开这个。"))
-        try:
-            await self.config.set("agent_deskmate.progress.voice",
-                                  want, timeout=5.0)
-        except Exception as exc:
-            self.logger.error("写语音提醒失败：{}", type(exc).__name__)
-            return Err(SdkError("保存失败：{}".format(type(exc).__name__)))
-
-        # 同 ``settings_set_speak``：``config.set`` 不触发宿主的
-        # config_change，必须当场改生效的那个值，否则按钮在说谎。
-        # ``voice_on`` 是 ``_poll_once`` 每轮现读的局部变量，
-        # 写进配置就够了；这里只留一条日志。
-        self.logger.info("跑完/出事/在等的语音提醒已改为：{}",
-                         "让猫娘念" if want else "只出文字")
-        return Ok({
-            "voice": want,
-            "message": ("已保存。下一次这类通知生效；"
-                        + ("跑完 / 出事 / 在等会让猫娘念出来。"
-                           if want else "这三类只出文字，角色不开口。"
-                                        "（普通播报的复述另有一个开关。）")),
-        })
+        return await set_voice(self, voice, deps=VoiceSettingsDeps(
+            err=Err,
+            ok=Ok,
+            sdk_error=SdkError,
+            has_model_key=_has_model_key,
+        ))
 
     @ui.action(id="settings_set_notifications",
                label=tr("entry.settings_set_notifications.name", default="保存通知设置"))
