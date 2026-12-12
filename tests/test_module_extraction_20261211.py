@@ -12,6 +12,7 @@ from plugin.plugins.agent_deskmate import (
     approval_cards,
     approval_http,
     approval_policy,
+    approval_request,
     approval_store,
     broadcast,
     commands,
@@ -356,3 +357,51 @@ def test_configuration_does_not_import_the_entry_point() -> None:
             assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}
         elif isinstance(node, ast.Import):
             assert all(alias.name != "plugin.plugins.agent_deskmate" for alias in node.names)
+
+MOVED_REQUEST_CALLABLES = (
+    "ApprovalRequest",
+    "_field_text",
+    "_tool_summary",
+    "_primary_key",
+    "_full_command",
+    "build_request",
+    "_clean_upstream",
+)
+
+
+def test_old_approval_imports_are_the_same_request_objects() -> None:
+    for name in MOVED_REQUEST_CALLABLES:
+        assert getattr(approval, name) is getattr(approval_request, name)
+
+
+def test_request_callable_signatures_stay_compatible() -> None:
+    for name in MOVED_REQUEST_CALLABLES:
+        assert inspect.signature(getattr(approval, name)) == inspect.signature(
+            getattr(approval_request, name)
+        )
+
+
+def test_request_definitions_are_not_duplicated_in_approval() -> None:
+    tree = ast.parse(Path(approval.__file__).read_text(encoding="utf-8"))
+    defined = {
+        node.name
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+    assert not defined.intersection(MOVED_REQUEST_CALLABLES)
+
+
+def test_request_module_does_not_import_stateful_approval() -> None:
+    tree = ast.parse(Path(approval_request.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom) or node.level != 1:
+            continue
+        assert (node.module or "").split(".")[0] not in {
+            "approval", "waiting_view", "broadcast",
+        }
+
+
+def test_request_runtime_patch_seams_stay_compatible() -> None:
+    assert approval.ApprovalGateway.submit.__globals__["build_request"] is approval.build_request
+    assert approval_request.uuid is approval.uuid
+    assert approval_request.time is approval.time
