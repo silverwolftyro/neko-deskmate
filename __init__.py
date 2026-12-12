@@ -148,6 +148,8 @@ from .broadcast_review_settings import BroadcastReviewSettingsDeps, set_broadcas
 from .broadcast_speak_settings import BroadcastSpeakSettingsDeps, set_speak
 from .card_advice import CardAdviceDeps, advice_for_card
 from .codex_hook_install import CodexHookInstallDeps, install_codex_hook
+from .codex_hook_status_runtime import CodexHookStatusDeps
+from .codex_hook_status_runtime import codex_hook_status as run_codex_hook_status
 from .codex_hooksetup import (
     CC_RELAY_SCRIPT_NAME,
     CODEX_RELAY_SCRIPT_NAME,
@@ -283,7 +285,11 @@ from .guard_actions import (
     revoke_input,
 )
 from .hook_install_runtime import HookInstallDeps, install_claude_hook
-from .hook_uninstall_runtime import HookUninstallDeps, uninstall_claude_hook, uninstall_codex_hook
+from .hook_uninstall_runtime import (
+    HookUninstallDeps,
+    uninstall_claude_hook,
+    uninstall_codex_hook,
+)
 from .hookhealth import (
     OUTDATED,
     SCRIPT_MISSING,
@@ -3222,15 +3228,14 @@ class AgentDeskmatePlugin(NekoPluginBase):
     )
     async def codex_hook_status(self, **_):
         """只读体检。面板是消费者，修的事归 `codex_hook_install`。"""
-        if self._approval is None:
-            return Err(SdkError("审批服务未运行"))
-        result = await asyncio.to_thread(
-            codex_hook_status_of,
-            config_path=codex_hooks_path(),
-            data_dir=self.data_path(),
-            plugin_dir=self.plugin_dir,
-        )
-        return Ok(result)
+        return await run_codex_hook_status(self, deps=CodexHookStatusDeps(
+            codex_hook_status_of=codex_hook_status_of,
+            codex_hooks_path=codex_hooks_path,
+            asyncio=asyncio,
+            err=Err,
+            ok=Ok,
+            sdk_error=SdkError,
+        ))
 
     @ui.action(id="codex_hook_uninstall",
                label=tr("entry.codex_hook_uninstall.name", default="卸载 Codex 审批 hook"))
