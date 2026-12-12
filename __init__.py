@@ -372,6 +372,7 @@ from .startup_checks import (
     check_input_guard_hook,
     check_installed_hook_port,
 )
+from .status_runtime import StatusDeps, build_status
 from .tracker import BACKGROUND_CLEAR as BACKGROUND_CLEAR
 from .tracker import (
     Notice,
@@ -3396,23 +3397,14 @@ class AgentDeskmatePlugin(NekoPluginBase):
         注意：这个入口本身不观测——观测在 ``watch_tick`` 的 3 秒 timer 里跑。
         这句话容易读反，所以 i18n 文案里刻意写清了"观测在后台轮询中"。
         """
-        uptime = round(time.time() - self._started_at, 1) if self._started_at is not None else None
-        build = await asyncio.to_thread(code_fingerprint, self.plugin_dir)
-        hook = await asyncio.to_thread(self._hook_status)
-        return StatusReply(
-            status="running" if self._started_at is not None else "stopped",
-            plugin_id=self.plugin_id,
+        return await build_status(self, deps=StatusDeps(
+            time=time,
+            asyncio=asyncio,
+            code_fingerprint=code_fingerprint,
             source=SOURCE,
             stage=STAGE,
-            uptime_sec=uptime,
-            adapters=self._adapter_status(),
-            approval=self._approval.stats() if self._approval is not None else {"running": 0},
-            authorization=(self._approval.authorization_snapshot()
-                           if self._approval is not None else None),
-            build=build,
-            hook=hook,
-            model=self._model_status(),
-        )
+            status_reply=StatusReply,
+        ))
 
     # 观测源的真实状态（B6）。老实现 status 里写死 "ready"，
     # 那是**假状态**：用户看到 ready 就以为删除播报一定在，

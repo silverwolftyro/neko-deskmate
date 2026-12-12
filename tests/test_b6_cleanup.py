@@ -74,7 +74,9 @@ def test_the_status_entry_uses_the_real_states() -> None:
     """入口不能再把那两个键写死成 "ready"——源码级盯着，别改回去。"""
     import inspect
 
-    source = inspect.getsource(AgentDeskmatePlugin.status)
+    from plugin.plugins.agent_deskmate import status_runtime
+
+    source = inspect.getsource(status_runtime.build_status)
     assert '"ready"' not in source, "status 里又出现写死的 ready 了"
     assert "_adapter_status" in source
 
