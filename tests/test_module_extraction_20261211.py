@@ -12,6 +12,7 @@ from plugin.plugins.agent_deskmate import (
     approval_cards,
     approval_http,
     approval_policy,
+    approval_record,
     approval_request,
     approval_store,
     broadcast,
@@ -405,3 +406,43 @@ def test_request_runtime_patch_seams_stay_compatible() -> None:
     assert approval.ApprovalGateway.submit.__globals__["build_request"] is approval.build_request
     assert approval_request.uuid is approval.uuid
     assert approval_request.time is approval.time
+
+MOVED_RECORD_CALLABLES = ("PendingApproval",)
+
+
+def test_old_approval_imports_are_the_same_record_object() -> None:
+    assert approval.PendingApproval is approval_record.PendingApproval
+
+
+def test_record_signature_stays_compatible() -> None:
+    assert inspect.signature(approval.PendingApproval) == inspect.signature(
+        approval_record.PendingApproval
+    )
+
+
+def test_record_is_not_redefined_in_approval() -> None:
+    tree = ast.parse(Path(approval.__file__).read_text(encoding="utf-8"))
+    defined = {
+        node.name
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+    assert "PendingApproval" not in defined
+
+
+def test_record_module_does_not_import_stateful_approval() -> None:
+    tree = ast.parse(Path(approval_record.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom) or node.level != 1:
+            continue
+        assert (node.module or "").split(".")[0] not in {
+            "approval", "waiting_view", "broadcast",
+        }
+
+
+def test_record_runtime_patch_seams_stay_compatible() -> None:
+    assert approval.ApprovalGateway.submit.__globals__["PendingApproval"] is approval.PendingApproval
+    assert approval_record.threading is approval.threading
+    assert approval_record._iso is approval._iso
+    assert approval_record._target_is_opaque is approval._target_is_opaque
+    assert approval_record._is_git_clean_dry_run is approval._is_git_clean_dry_run
