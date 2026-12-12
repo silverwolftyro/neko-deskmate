@@ -335,6 +335,8 @@ from .security_alert import (
     SecurityAlertManager,
     SecurityAlertStore,
 )
+from .speak_test_runtime import SpeakTestDeps
+from .speak_test_runtime import speak_test as run_speak_test
 from .startup_checks import (
     CodexRelayCheckDeps,
     InputGuardCheckDeps,
@@ -3249,64 +3251,15 @@ class AgentDeskmatePlugin(NekoPluginBase):
         （见 ``broadcast.RESPOND_COOLDOWN``），调试入口不例外。
         被挡了就明说还差几秒，不假装发了。
         """
-        body = str(text or "").strip()
-        if not body:
-            return Err(SdkError("要给一句让她念的话。"))
-        if len(body) > SPEAK_TEST_MAX:
-            return Err(SdkError(
-                "太长了（{} 字，上限 {}）。句子越长她越容易跑偏，"
-                "这不是保守，是实测出来的。".format(len(body), SPEAK_TEST_MAX)))
-
-        config = await self._plugin_config()
-        if not _has_model_key(config):
-            return Err(SdkError(
-                "没配 API key——让她念需要主模型接一轮。"
-                "先在「AI 解释（可选）」里填 key。"))
-
-        # 只解析一次，念和留底都用这个结果：拆成两次调用会让第二次
-        # 看到的是第一次刚刷新的时间戳，凭空多出一段冷却。
-        # **手动入口也照算**——用户 2026-11-26 明确要求保留这 30 秒限制，
-        # 前提是它必须写在 UI 上（见面板那段文案），不能静默挡人。
-        speak_on = bool(getattr(self._broadcaster, "speak", False))
-        behavior = "respond" if speak_on else "blind"
-        reservation = previous = 0.0
-        if self._broadcaster is not None and speak_on:
-            reserve = getattr(self._broadcaster, "reserve_ai_behavior", None)
-            if reserve is not None:
-                behavior, reservation, previous = reserve()
-            else:
-                behavior = self._broadcaster.resolve_ai_behavior()
-
-        spoken, precise = speak(
-            self.push_message, body, source=SOURCE, logger=self.logger,
-            tag="speak_test", ai_behavior=behavior,
-        )
-        if behavior == "respond":
-            if spoken == "sent":
-                self._broadcaster.mark_respond_sent()
-            else:
-                refund = getattr(self._broadcaster, "refund_respond_reservation", None)
-                if refund is not None:
-                    refund(reservation, previous)
-        if not speak_on:
-            spoken = "skipped"
-            message = "精确文字已提交；总开关关闭，这一轮没让她念。"
-        elif behavior != "respond":
-            message = ("精确文字已提交，但这一轮没让她念——"
-                       "30 秒内不重复发，上一条还没过冷却。再等一会儿。")
-        else:
-            message = "语音与精确文字均已提交。"
-        if precise != "sent":
-            return Err(SdkError(
-                "精确文字留底失败（{}）；{}".format(
-                    precise, "语音已提交" if spoken == "sent" else "语音未提交")))
-        if behavior == "respond" and spoken != "sent":
-            return Err(SdkError("语音提交失败（{}）；精确文字已提交。".format(spoken)))
-        return Ok({
-            "spoken": spoken,
-            "precise": precise,
-            "message": message,
-        })
+        return await run_speak_test(self, text, deps=SpeakTestDeps(
+            speak=speak,
+            source=SOURCE,
+            speak_test_max=SPEAK_TEST_MAX,
+            has_model_key=_has_model_key,
+            err=Err,
+            ok=Ok,
+            sdk_error=SdkError,
+        ))
 
     # 暴露成 ui.action 是为了设置面板能一键调用（API 规定「A surface cannot
     # call arbitrary entries」）。入口点 tab 仍可用——两个装饰器叠加，
