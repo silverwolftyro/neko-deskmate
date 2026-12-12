@@ -248,6 +248,7 @@ from .delivery import (
 from .delivery import (
     _speak_notice as _speak_notice,
 )
+from .dump_events_runtime import DumpEventsDeps, dump_events
 from .event_order import EventOrderBuffer
 from .events import (
     AGENT_CLAUDE_CODE,
@@ -3480,40 +3481,12 @@ class AgentDeskmatePlugin(NekoPluginBase):
         刻意不做增量：这是给人确认"解析对不对劲"的入口，不是常驻轮询。
         常驻轮询（M0-lite-4）用适配器的 offset / rowid 水位。
         """
-        count = max(1, min(int(count), 100))
-        config = await self._plugin_config()
-        section = _watch_section(config)
-        sources: dict[str, str] = {}
-        events: list[UnifiedEvent] = []
-
-        projects_dir = _expand(section.get("claude_projects_dir"))
-        if projects_dir is not None and projects_dir.is_dir():
-            events.extend(await asyncio.to_thread(
-                self._recent_transcript_events, projects_dir, count))
-            sources["claude_code_transcript"] = str(projects_dir)
-        else:
-            sources["claude_code_transcript"] = "未配置或目录不存在"
-
-        db_path = _expand(section.get("cc_switch_db"))
-        if db_path is not None and db_path.is_file():
-            events.extend(await asyncio.to_thread(
-                self._recent_gateway_events, db_path, count))
-            sources["gateway_metadata"] = str(db_path)
-        else:
-            sources["gateway_metadata"] = "未配置或文件不存在"
-
-        trimmed = events[-count:]
-        self.logger.info(
-            "dump_events：读到的源 transcript={} gateway={}，解析 {} 条，返回 {} 条",
-            sources.get("claude_code_transcript", "?"),
-            sources.get("gateway_metadata", "?"),
-            len(events), len(trimmed),
-        )
-        return DumpEventsReply(
-            count=len(trimmed),
-            events=[e.model_dump() for e in trimmed],
-            sources=sources,
-        )
+        return await dump_events(self, count, deps=DumpEventsDeps(
+            watch_section=_watch_section,
+            expand=_expand,
+            asyncio=asyncio,
+            dump_events_reply=DumpEventsReply,
+        ))
 
     @plugin_entry(
         id="scan_now",
