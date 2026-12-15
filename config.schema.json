@@ -1,0 +1,869 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "This schema only shapes the settings form in the plugin manager. It is NOT a validation boundary: every value is still parsed and clamped by the plugin code at runtime, so an out-of-range, missing or malformed value degrades gracefully instead of stopping the plugin from loading.",
+  "type": "object",
+  "properties": {
+    "plugin_runtime": {
+      "type": "object",
+      "title": "Runtime settings",
+      "description": "Plugin enablement and automatic startup.",
+      "x-title-i18n": {
+        "en": "Runtime settings",
+        "zh-CN": "运行设置"
+      },
+      "x-description-i18n": {
+        "en": "Plugin enablement and automatic startup.",
+        "zh-CN": "插件的启用与自动启动。"
+      },
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "title": "Enable plugin",
+          "description": "When off, the plugin does not run at all.",
+          "x-title-i18n": {
+            "en": "Enable plugin",
+            "zh-CN": "启用插件"
+          },
+          "x-description-i18n": {
+            "en": "When off, the plugin does not run at all.",
+            "zh-CN": "关闭后插件完全不再运行。"
+          },
+          "default": true
+        },
+        "auto_start": {
+          "type": "boolean",
+          "title": "Start automatically",
+          "description": "Run automatically when the plugin system starts, without starting it by hand each time.",
+          "x-title-i18n": {
+            "en": "Start automatically",
+            "zh-CN": "自动启动"
+          },
+          "x-description-i18n": {
+            "en": "Run automatically when the plugin system starts, without starting it by hand each time.",
+            "zh-CN": "插件系统启动时自动运行，不用每次手动点启动。"
+          },
+          "default": false
+        }
+      }
+    },
+    "agent_deskmate": {
+      "type": "object",
+      "title": "Neko Deskmate",
+      "description": "Settings for observation, broadcasts and approvals.",
+      "x-title-i18n": {
+        "en": "Neko Deskmate",
+        "zh-CN": "同桌猫"
+      },
+      "x-description-i18n": {
+        "en": "Settings for observation, broadcasts and approvals.",
+        "zh-CN": "观测、播报与审批的相关设置。"
+      },
+      "properties": {
+        "coalesce_seconds": {
+          "type": "integer",
+          "title": "Broadcast merge window (seconds)",
+          "description": "The same event is announced only once within this window, to avoid flooding the chat.",
+          "x-title-i18n": {
+            "en": "Broadcast merge window (seconds)",
+            "zh-CN": "播报合并间隔（秒）"
+          },
+          "x-description-i18n": {
+            "en": "The same event is announced only once within this window, to avoid flooding the chat.",
+            "zh-CN": "同一件事在这个时间内只播一次，防止刷屏。"
+          },
+          "default": 60,
+          "minimum": 1,
+          "maximum": 3600
+        },
+        "log_commands": {
+          "type": "boolean",
+          "title": "Keep command text in logs",
+          "description": "Off by default: logs keep only the command length and its first few characters. Either way, secrets are masked before anything is written.",
+          "x-title-i18n": {
+            "en": "Keep command text in logs",
+            "zh-CN": "日志里保留命令原文"
+          },
+          "x-description-i18n": {
+            "en": "Off by default: logs keep only the command length and its first few characters. Either way, secrets are masked before anything is written.",
+            "zh-CN": "默认关闭：日志只记命令长度和前几十个字；两种情况都会先给敏感信息打码。"
+          },
+          "default": false
+        },
+        "watch": {
+          "type": "object",
+          "title": "Observation sources",
+          "description": "Where the plugin reads session records from. Supports ~ and environment variables.",
+          "x-title-i18n": {
+            "en": "Observation sources",
+            "zh-CN": "观测位置"
+          },
+          "x-description-i18n": {
+            "en": "Where the plugin reads session records from. Supports ~ and environment variables.",
+            "zh-CN": "插件从哪里读会话记录。支持 ~ 和环境变量。"
+          },
+          "properties": {
+            "claude_projects_dir": {
+              "type": "string",
+              "title": "Claude Code records directory",
+              "description": "Directory that holds the session records, as jsonl files.",
+              "x-title-i18n": {
+                "en": "Claude Code records directory",
+                "zh-CN": "Claude Code 记录目录"
+              },
+              "x-description-i18n": {
+                "en": "Directory that holds the session records, as jsonl files.",
+                "zh-CN": "存放会话记录的目录，里面是 jsonl 文件。"
+              },
+              "default": "~/.claude/projects"
+            },
+            "codex_sessions_dir": {
+              "type": "string",
+              "title": "Codex sessions directory",
+              "description": "Where Codex CLI keeps its rollout logs. Leave the default unless Codex lives elsewhere. This source covers running / finished / failed only — approvals are not intercepted through it.",
+              "x-title-i18n": {
+                "en": "Codex sessions directory",
+                "zh-CN": "Codex 会话目录"
+              },
+              "x-description-i18n": {
+                "en": "Where Codex CLI keeps its rollout logs. Leave the default unless Codex lives elsewhere. This source covers running / finished / failed only — approvals are not intercepted through it.",
+                "zh-CN": "Codex CLI 的 rollout 记录目录（`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`）。留着默认就行；只有把 Codex 装到别处才需要改。这个源只覆盖\"在跑/跑完了/失败了\"三类，审批拦截不走它。"
+              },
+              "default": "~/.codex/sessions"
+            },
+            "opencode_db": {
+              "type": "string",
+              "title": "opencode database file",
+              "description": "The opencode local SQLite database. Opened read-only; the plugin never writes to it. This source covers session start / finish / failure plus tokens and cost — tool calls are not visible on opencode below v2.4.0.",
+              "x-title-i18n": {
+                "en": "opencode database file",
+                "zh-CN": "opencode 数据库文件"
+              },
+              "x-description-i18n": {
+                "en": "The opencode local SQLite database. Opened read-only; the plugin never writes to it. This source covers session start / finish / failure plus tokens and cost — tool calls are not visible on opencode below v2.4.0.",
+                "zh-CN": "opencode 的本地 SQLite 库，只读打开，插件不写它。这个源只覆盖「会话开始/结束/成败」与 token、花费；opencode 低于 v2.4.0 时看不到工具调用。"
+              },
+              "default": "~/.local/share/opencode/opencode.db"
+            },
+            "cc_switch_db": {
+              "type": "string",
+              "title": "Gateway ledger file",
+              "description": "The cc-switch database file. Opened read-only.",
+              "x-title-i18n": {
+                "en": "Gateway ledger file",
+                "zh-CN": "网关账本文件"
+              },
+              "x-description-i18n": {
+                "en": "The cc-switch database file. Opened read-only.",
+                "zh-CN": "cc-switch 的数据库文件，只读打开。"
+              },
+              "default": "~/.cc-switch/cc-switch.db"
+            }
+          }
+        },
+        "mine": {
+          "type": "object",
+          "title": "Sessions you started",
+          "description": "Sessions you started yourself inside these directories. This decides how broadcasts are worded; if nothing is declared, everything is treated as unknown.",
+          "x-title-i18n": {
+            "en": "Sessions you started",
+            "zh-CN": "自己开的会话"
+          },
+          "x-description-i18n": {
+            "en": "Sessions you started yourself inside these directories. This decides how broadcasts are worded; if nothing is declared, everything is treated as unknown.",
+            "zh-CN": "你亲自在这些目录下开过的会话。用来决定播报怎么说；不声明就全部按未知处理。"
+          },
+          "properties": {
+            "roots": {
+              "type": "array",
+              "title": "Directory list",
+              "description": "One directory per entry. Sessions inside them are announced as started by you.",
+              "x-title-i18n": {
+                "en": "Directory list",
+                "zh-CN": "目录列表"
+              },
+              "x-description-i18n": {
+                "en": "One directory per entry. Sessions inside them are announced as started by you.",
+                "zh-CN": "每项一个目录。落在里面的会话，播报会说「你自己开的」。"
+              },
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "progress": {
+          "type": "object",
+          "title": "Progress, task cards and failure alerts",
+          "description": "Task-card retention and how long counts as \"something is wrong\" when the agent goes quiet, loops, or fails. These only change what is displayed and when you are told; they never affect approvals or any safety decision.",
+          "x-title-i18n": {
+            "en": "Progress, task cards and failure alerts",
+            "zh-CN": "进度、任务卡与出错提醒"
+          },
+          "x-description-i18n": {
+            "en": "Task-card retention and how long counts as \"something is wrong\" when the agent goes quiet, loops, or fails. These only change what is displayed and when you are told; they never affect approvals or any safety decision.",
+            "zh-CN": "包括任务卡保留时长，以及它安静了、兜圈子了、失败了，多久算「不对劲」。这些值只改变显示与提醒，不影响审批，也不影响任何安全判断。"
+          },
+          "properties": {
+            "wait_escalate_seconds": {
+              "type": "integer",
+              "title": "Ask again after (seconds)",
+              "description": "When the agent stops and waits for you, the first reminder is immediate; this sets how long until it asks a second time.",
+              "x-title-i18n": {
+                "en": "Ask again after (seconds)",
+                "zh-CN": "再次提醒等待（秒）"
+              },
+              "x-description-i18n": {
+                "en": "When the agent stops and waits for you, the first reminder is immediate; this sets how long until it asks a second time.",
+                "zh-CN": "它停下来等你的时候，第一次会马上说；这里设定再过多久提醒第二次。"
+              },
+              "default": 180,
+              "minimum": 10,
+              "maximum": 3600
+            },
+            "unclosed_action_seconds": {
+              "type": "integer",
+              "title": "No reply for (seconds)",
+              "description": "An action that has not come back within this long counts as stuck, and is announced.",
+              "x-title-i18n": {
+                "en": "No reply for (seconds)",
+                "zh-CN": "多久没回包算卡住（秒）"
+              },
+              "x-description-i18n": {
+                "en": "An action that has not come back within this long counts as stuck, and is announced.",
+                "zh-CN": "一个动作发出去这么久还没结果，就算它卡住了，会播报。"
+              },
+              "default": 300,
+              "minimum": 30,
+              "maximum": 7200
+            },
+            "boundary_round_seconds": {
+              "type": "integer",
+              "title": "Quiet gap that ends a round (seconds)",
+              "description": "When two rounds are this far apart, the earlier round is considered finished, and actions still waiting there stop counting as stuck.",
+              "x-title-i18n": {
+                "en": "Quiet gap that ends a round (seconds)",
+                "zh-CN": "多长的安静算一轮结束（秒）"
+              },
+              "x-description-i18n": {
+                "en": "When two rounds are this far apart, the earlier round is considered finished, and actions still waiting there stop counting as stuck.",
+                "zh-CN": "两轮之间安静这么久就算上一轮结束了；那一轮里还没回包的动作不再算卡住。"
+              },
+              "default": 600,
+              "minimum": 60,
+              "maximum": 86400
+            },
+            "completion_quiet_seconds": {
+              "type": "integer",
+              "title": "Quiet confirmation before completion notice (seconds)",
+              "description": "After an Agent explicitly ends a turn, wait this long without new activity before announcing completion once.",
+              "x-title-i18n": {
+                "en": "Quiet confirmation before completion notice (seconds)",
+                "zh-CN": "完成播报前的安静确认（秒）"
+              },
+              "x-description-i18n": {
+                "en": "After an Agent explicitly ends a turn, wait this long without new activity before announcing completion once.",
+                "zh-CN": "Agent 明确结束一个回合后，安静这么久才播报一次完成；期间有新活动就取消。"
+              },
+              "default": 30,
+              "minimum": 0,
+              "maximum": 600
+            },
+            "final_reply_mode": {
+              "type": "string",
+              "title": "Final reply interpretation",
+              "description": "Off reads no final reply. Privacy uses structured status only. Info reads a redacted user-visible final reply only when a model key and separate cloud authorization are present; interpretation never replaces the original or changes runtime status.",
+              "x-title-i18n": {
+                "en": "Final reply interpretation",
+                "zh-CN": "最终回复自然语言解读"
+              },
+              "x-description-i18n": {
+                "en": "Off reads no final reply. Privacy uses structured status only. Info reads a redacted user-visible final reply only when a model key and separate cloud authorization are present; interpretation never replaces the original or changes runtime status.",
+                "zh-CN": "关闭不读最终回复；隐私优先只用结构化状态；信息优先仅在已有 key 且单独确认云端授权后读取脱敏的用户可见最终回复。解读不替换原文，也不改变运行状态。"
+              },
+              "default": "off",
+              "enum": ["off", "privacy", "info"]
+            },
+            "final_reply_completion": {
+              "type": "boolean",
+              "title": "Use a final-reply summary for completion notices",
+              "description": "Default off. When enabled, completion text and speech use a model summary only in info mode with a model key, final_reply_cloud authorization, and completion notices enabled. Failures fall back to structured completion notices.",
+              "x-title-i18n": {
+                "en": "Use a final-reply summary for completion notices",
+                "zh-CN": "完成播报使用最终回复摘要"
+              },
+              "x-description-i18n": {
+                "en": "Default off. When enabled, completion text and speech use a model summary only in info mode with a model key, final_reply_cloud authorization, and completion notices enabled. Failures fall back to structured completion notices.",
+                "zh-CN": "默认关闭。开启后，完成播报的文字与语音都使用模型摘要；仅在信息优先、有 key、已授权 final_reply_cloud 且完成播报开启时生效。失败时回退结构化完成播报。"
+              },
+              "default": false
+            },
+            "closed_user_exit_seconds": {
+              "type": "integer",
+              "title": "Keep cards after user exit or logout (seconds)",
+              "description": "How long a closed session card stays in the Hub after the user exits or logs out. 0 hides it on the next refresh.",
+              "x-title-i18n": {
+                "en": "Keep cards after user exit or logout (seconds)",
+                "zh-CN": "用户退出或登出后保留卡片（秒）"
+              },
+              "x-description-i18n": {
+                "en": "How long a closed session card stays in the Hub after the user exits or logs out. 0 hides it on the next refresh.",
+                "zh-CN": "用户退出或登出后，已关闭卡片在任务卡 Hub 中保留多久；0 表示下次刷新立即隐藏。"
+              },
+              "default": 15,
+              "minimum": 0,
+              "maximum": 86400
+            },
+            "closed_session_clear_seconds": {
+              "type": "integer",
+              "title": "Keep cards after clearing a session (seconds)",
+              "description": "How long a closed session card stays after its conversation is cleared. 0 hides it on the next refresh.",
+              "x-title-i18n": {
+                "en": "Keep cards after clearing a session (seconds)",
+                "zh-CN": "清空会话后保留卡片（秒）"
+              },
+              "x-description-i18n": {
+                "en": "How long a closed session card stays after its conversation is cleared. 0 hides it on the next refresh.",
+                "zh-CN": "清空会话后，已关闭卡片在任务卡 Hub 中保留多久；0 表示下次刷新立即隐藏。"
+              },
+              "default": 60,
+              "minimum": 0,
+              "maximum": 86400
+            },
+            "closed_unknown_seconds": {
+              "type": "integer",
+              "title": "Keep cards after an unknown session end (seconds)",
+              "description": "Conservative retention when the session-end reason is missing or unfamiliar. 0 hides it on the next refresh.",
+              "x-title-i18n": {
+                "en": "Keep cards after an unknown session end (seconds)",
+                "zh-CN": "结束原因不明时保留卡片（秒）"
+              },
+              "x-description-i18n": {
+                "en": "Conservative retention when the session-end reason is missing or unfamiliar. 0 hides it on the next refresh.",
+                "zh-CN": "SessionEnd 原因缺失或无法识别时的保守保留时长；0 表示下次刷新立即隐藏。"
+              },
+              "default": 300,
+              "minimum": 0,
+              "maximum": 86400
+            },
+            "background_silence_seconds": {
+              "type": "integer",
+              "title": "Mark stale background status after silence (seconds)",
+              "description": "After this long without a Stop background snapshot, Hub marks the status unconfirmed and offers manual confirmation. It never auto-completes the session. 0 disables the stale marker.",
+              "x-title-i18n": {
+                "en": "Mark stale background status after silence (seconds)",
+                "zh-CN": "后台状态静默多久后标记未确认（秒）"
+              },
+              "x-description-i18n": {
+                "en": "After this long without a Stop background snapshot, Hub marks the status unconfirmed and offers manual confirmation. It never auto-completes the session. 0 disables the stale marker.",
+                "zh-CN": "超过此时长未收到 Stop 后台快照后，Hub 标记“后台状态未确认”并提供手动确认；不会自动判定会话结束。0 表示不标记超时。"
+              },
+              "default": 1800,
+              "minimum": 0,
+              "maximum": 86400
+            },
+            "input_guard_enabled": {
+              "type": "boolean",
+              "title": "Enable keyboard/mouse input guard",
+              "description": "Default on. Detects keyboard, mouse, touch and UI-automation calls before execution and requires explicit single-use authorization. No model or API key is used.",
+              "x-title-i18n": {
+                "en": "Enable keyboard/mouse input guard",
+                "zh-CN": "启用键鼠接管防护"
+              },
+              "x-description-i18n": {
+                "en": "Default on. Detects keyboard, mouse, touch and UI-automation calls before execution and requires explicit single-use authorization. No model or API key is used.",
+                "zh-CN": "默认开。在执行前检测键鼠、触控与 UI 自动化调用，并要求用户当场单次授权；不调用模型，也不需要 key。"
+              },
+              "default": true
+            },
+            "input_guard_timeout_seconds": {
+              "type": "integer",
+              "title": "Input authorization timeout (seconds)",
+              "description": "After this long without an explicit decision, the input-control call is denied and the whole turn stops.",
+              "x-title-i18n": {
+                "en": "Input authorization timeout (seconds)",
+                "zh-CN": "键鼠授权等待超时（秒）"
+              },
+              "x-description-i18n": {
+                "en": "After this long without an explicit decision, the input-control call is denied and the whole turn stops.",
+                "zh-CN": "超过此时长仍未明确决定，拒绝本次键鼠操作并停止整轮。"
+              },
+              "default": 120,
+              "minimum": 1,
+              "maximum": 240
+            },
+            "input_guard_active_lease_seconds": {
+              "type": "integer",
+              "title": "Active input lease (seconds)",
+              "description": "If an approved tool call has no host completion signal after this long, Hub marks the end state unconfirmed. It never claims the operation stopped.",
+              "x-title-i18n": {
+                "en": "Active input lease (seconds)",
+                "zh-CN": "已授权键鼠操作时限（秒）"
+              },
+              "x-description-i18n": {
+                "en": "If an approved tool call has no host completion signal after this long, Hub marks the end state unconfirmed. It never claims the operation stopped.",
+                "zh-CN": "已授权调用超过此时长仍未收到宿主结束信号时，Hub 标记“结束状态未确认”，不会宣称操作已停止。"
+              },
+              "default": 600,
+              "minimum": 1,
+              "maximum": 3600
+            },
+            "input_guard_emergency_backend": {
+              "type": "string",
+              "title": "Trusted emergency-stop backend",
+              "description": "Keep off until host security policy approves global hotkey and process cancellation. Off can revoke future authorization only.",
+              "x-title-i18n": {
+                "en": "Trusted emergency-stop backend",
+                "zh-CN": "可信急停后端"
+              },
+              "x-description-i18n": {
+                "en": "Keep off until host security policy approves global hotkey and process cancellation. Off can revoke future authorization only.",
+                "zh-CN": "宿主安全政策批准全局热键与进程取消前保持 off；off 只能撤销后续授权，不能硬停外部进程。"
+              },
+              "default": "off",
+              "enum": ["off"]
+            },
+            "failure_profile": {
+              "type": "string",
+              "title": "Failure alert profile",
+              "description": "Light only confirms unrecovered failures; medium adds 5/10 retry notices; heavy flashes red immediately and adds 3/5 retry notices.",
+              "x-title-i18n": {
+                "en": "Failure alert profile",
+                "zh-CN": "失败提醒档位"
+              },
+              "x-description-i18n": {
+                "en": "Light only confirms unrecovered failures; medium adds 5/10 retry notices; heavy flashes red immediately and adds 3/5 retry notices.",
+                "zh-CN": "轻度只确认未恢复失败；中度增加 5/10 次重试提醒；重度立即标红并增加 3/5 次重试提醒。"
+              },
+              "default": "light",
+              "enum": ["light", "medium", "heavy"]
+            },
+            "boundary_notify": {
+              "type": "boolean",
+              "title": "Announce when a round finishes",
+              "description": "When on, finishing a round is announced with what that round did (categories only: bash 7 times, edit 4 times). With an API key she says it out loud; without one it is text only.",
+              "x-title-i18n": {
+                "en": "Announce when a round finishes",
+                "zh-CN": "一轮跑完了要不要说"
+              },
+              "x-description-i18n": {
+                "en": "When on, finishing a round is announced with what that round did (categories only: bash 7 times, edit 4 times). With an API key she says it out loud; without one it is text only.",
+                "zh-CN": "开着的时候，一轮跑完会说一声，并带上这一轮用了什么（只报类别：bash 7 次、edit 4 次）。填了 key 就让她开口说；没填 key 只出文字。"
+              },
+              "default": true
+            },
+            "voice": {
+              "type": "boolean",
+              "title": "Let her say it out loud",
+              "description": "Master switch for Yui's voice. On: a finished round, a failure it did not recover from, and 'it is waiting for you' are spoken aloud (still written to chat either way). Off: everything is text only. Speaking needs an API key; without one it is text only regardless.",
+              "x-title-i18n": {
+                "en": "Let her say it out loud",
+                "zh-CN": "让 Yui 开口说"
+              },
+              "x-description-i18n": {
+                "en": "Master switch for Yui's voice. On: a finished round, a failure it did not recover from, and 'it is waiting for you' are spoken aloud (still written to chat either way). Off: everything is text only. Speaking needs an API key; without one it is text only regardless.",
+                "zh-CN": "Yui 语音的总开关。开着：一轮跑完了、出事没自己好、它停下来等你了——这三类会念出来（念不念都照样写进聊天）。关着：一律只出文字。开口需要 key，没填 key 时无论如何只出文字。"
+              },
+              "default": true
+            },
+            "fail_coalesce_seconds": {
+              "type": "integer",
+              "title": "Same failure not repeated within (seconds)",
+              "description": "The same failure is not announced again inside this window.",
+              "x-title-i18n": {
+                "en": "Same failure not repeated within (seconds)",
+                "zh-CN": "同一个失败多久内不重复说（秒）"
+              },
+              "x-description-i18n": {
+                "en": "The same failure is not announced again inside this window.",
+                "zh-CN": "同一个失败在这个时间内不重复播报。"
+              },
+              "default": 120,
+              "minimum": 1,
+              "maximum": 3600
+            },
+            "failure_confirm_seconds": {
+              "type": "integer",
+              "title": "Wait before reporting a failure (seconds)",
+              "description": "After a failure, wait this long for it to recover on its own before saying anything. Measured: most failures recover within a quarter of a minute, so waiting here removes most false alarms. Set 0 to be told immediately.",
+              "x-title-i18n": {
+                "en": "Wait before reporting a failure (seconds)",
+                "zh-CN": "失败后等多久才说（秒）"
+              },
+              "x-description-i18n": {
+                "en": "After a failure, wait this long for it to recover on its own before saying anything. Measured: most failures recover within a quarter of a minute, so waiting here removes most false alarms. Set 0 to be told immediately.",
+                "zh-CN": "失败之后等这么久，它要是自己好了就不打扰你。实测九成以上的失败在一分钟内自己恢复，所以等这一下能挡掉绝大多数假警报。设 0 表示立刻说。"
+              },
+              "default": 120,
+              "minimum": 0,
+              "maximum": 3600
+            },
+            "waiting_view": {
+              "type": "boolean",
+              "title": "Keep a standing 'waiting for you' panel",
+              "description": "While any approval is still undecided, a standing panel in the AgentHUD plugin-content tab reads 'N approvals waiting - oldest has waited X minutes', refreshed every minute. It closes itself once nothing is waiting. Read-only with no buttons: approve or deny from the original card in chat. Needs no API key.",
+              "x-title-i18n": {
+                "en": "Keep a standing 'waiting for you' panel",
+                "zh-CN": "「在等你」常驻面板"
+              },
+              "x-description-i18n": {
+                "en": "While any approval is still undecided, a standing panel in the AgentHUD plugin-content tab reads 'N approvals waiting - oldest has waited X minutes', refreshed every minute. It closes itself once nothing is waiting. Read-only with no buttons: approve or deny from the original card in chat. Needs no API key.",
+                "zh-CN": "只要还有没决定的审批，右侧「喵能力任务」里就常驻一行「N 个审批在等你 · 最久的已等 X 分钟」，按分钟更新；没有待决定的就自己收起。只读、没有按钮——批还是不批回聊天窗点原来的卡片。不需要 API key。"
+              },
+              "default": true
+            },
+            "workspace_mode": {
+              "type": "string",
+              "enum": [
+                "dirname",
+                "label"
+              ],
+              "title": "How the project name reaches the model",
+              "description": "When you ask Yui what your coding agents are doing, the answer names the project so she can say which one you are in. 'dirname' sends the last path component (agent_deskmate); 'label' sends only 'project A' / 'project B' and no real directory name at all. Either way the home-directory prefix is replaced with ~ first, and the full path never goes to the model.",
+              "x-title-i18n": {
+                "en": "How the project name reaches the model",
+                "zh-CN": "项目名怎么送给模型"
+              },
+              "x-description-i18n": {
+                "en": "When you ask Yui what your coding agents are doing, the answer names the project so she can say which one you are in. 'dirname' sends the last path component (agent_deskmate); 'label' sends only 'project A' / 'project B' and no real directory name at all. Either way the home-directory prefix is replaced with ~ first, and the full path never goes to the model.",
+                "zh-CN": "你问「我的 CC 在干嘛」时，回答里要带项目名，不然她只能说「有几个会话在跑」。dirname（默认）送**末级目录名**，例如 agent_deskmate；label 只说「项目 A」「项目 B」，一个字节的真实目录名都不送。两种档都会先把家目录换成 ~，完整路径始终不送给模型。"
+              },
+              "default": "dirname"
+            }
+          }
+        },
+        "approval": {
+          "type": "object",
+          "title": "Approvals",
+          "description": "How you are asked, and how decisions are made, when permission is needed.",
+          "x-title-i18n": {
+            "en": "Approvals",
+            "zh-CN": "审批"
+          },
+          "x-description-i18n": {
+            "en": "How you are asked, and how decisions are made, when permission is needed.",
+            "zh-CN": "需要权限时怎么问你怎么决定。"
+          },
+          "properties": {
+            "port": {
+              "type": "integer",
+              "title": "Local service port",
+              "description": "Listens on this machine only. After changing it, re-install the approval link once from the authorization entry.",
+              "x-title-i18n": {
+                "en": "Local service port",
+                "zh-CN": "本地服务端口"
+              },
+              "x-description-i18n": {
+                "en": "Listens on this machine only. After changing it, re-install the approval link once from the authorization entry.",
+                "zh-CN": "只听本机。改完之后要去授权入口重装一次审批连接。"
+              },
+              "default": 48921,
+              "minimum": 1024,
+              "maximum": 65535
+            },
+            "timeout_mark_expired": {
+              "type": "integer",
+              "title": "Time to wait for a decision (seconds)",
+              "description": "Past this time with no decision, the request counts as undecided; the plugin never decides for you. Must be below 600.",
+              "x-title-i18n": {
+                "en": "Time to wait for a decision (seconds)",
+                "zh-CN": "等待决定的时间（秒）"
+              },
+              "x-description-i18n": {
+                "en": "Past this time with no decision, the request counts as undecided; the plugin never decides for you. Must be below 600.",
+                "zh-CN": "超过这个时间没有人决定，这条就视为未决定——插件不替你决定。必须小于 600。"
+              },
+              "default": 570,
+              "minimum": 1,
+              "maximum": 599
+            },
+            "retention_seconds": {
+              "type": "integer",
+              "title": "Record retention (seconds)",
+              "description": "How long expired approval records are kept, so they can still be looked up afterwards.",
+              "x-title-i18n": {
+                "en": "Record retention (seconds)",
+                "zh-CN": "记录保留时长（秒）"
+              },
+              "x-description-i18n": {
+                "en": "How long expired approval records are kept, so they can still be looked up afterwards.",
+                "zh-CN": "过期的审批记录保留多久，供事后查。"
+              },
+              "default": 3600,
+              "minimum": 60,
+              "maximum": 86400
+            },
+            "ai_judgement": {
+              "type": "boolean",
+              "title": "Enable model suggestions",
+              "description": "After turning this on you also need to fill in the model settings below and confirm once in the authorization entry. Without that confirmation no suggestion is shown.",
+              "x-title-i18n": {
+                "en": "Enable model suggestions",
+                "zh-CN": "启用模型建议"
+              },
+              "x-description-i18n": {
+                "en": "After turning this on you also need to fill in the model settings below and confirm once in the authorization entry. Without that confirmation no suggestion is shown.",
+                "zh-CN": "打开后还要填好下面的模型信息，并且去授权入口确认一次；不确认的话建议不会出现。"
+              },
+              "default": false
+            },
+            "auto_decide": {
+              "type": "string",
+              "title": "Auto-approval scope",
+              "description": "Off: you decide every time. Low risk only: low-risk actions may be approved automatically, high-risk ones still need you every time, and nothing is ever refused automatically.",
+              "x-title-i18n": {
+                "en": "Auto-approval scope",
+                "zh-CN": "自动放行范围"
+              },
+              "x-description-i18n": {
+                "en": "Off: you decide every time. Low risk only: low-risk actions may be approved automatically, high-risk ones still need you every time, and nothing is ever refused automatically.",
+                "zh-CN": "关闭：每次都由你点。仅低风险：低风险动作可以自动放行，高风险仍然每次都要你点，任何时候都不会自动拒绝。"
+              },
+              "default": "off",
+              "enum": [
+                "off",
+                "low_risk_only"
+              ]
+            },
+            "auto_decide_max_severity": {
+              "type": "string",
+              "title": "Highest risk allowed for auto-approval",
+              "description": "Four levels from low to high. Even the top level does not auto-approve high-risk actions; that layer is not governed by this option.",
+              "x-title-i18n": {
+                "en": "Highest risk allowed for auto-approval",
+                "zh-CN": "自动放行的风险上限"
+              },
+              "x-description-i18n": {
+                "en": "Four levels from low to high. Even the top level does not auto-approve high-risk actions; that layer is not governed by this option.",
+                "zh-CN": "从低到高四档。开到最高也不会自动放行高风险动作——那一层不归这个选项管。"
+              },
+              "default": "notice",
+              "enum": [
+                "info",
+                "notice",
+                "warn",
+                "critical"
+              ]
+            },
+            "explain_verbosity": {
+              "type": "string",
+              "title": "Detail level for explanations",
+              "description": "How much the What-is-this card explains. Brief: only the conclusion and the worst outcome. Standard: adds the scope and the risk warning. Detailed: also adds the model's reason and the evidence it cited.",
+              "x-title-i18n": {
+                "en": "Detail level for explanations",
+                "zh-CN": "解释的详细程度"
+              },
+              "x-description-i18n": {
+                "en": "How much the What-is-this card explains. Brief: only the conclusion and the worst outcome. Standard: adds the scope and the risk warning. Detailed: also adds the model's reason and the evidence it cited.",
+                "zh-CN": "点「这是什么」时讲多细。简短：只讲结论和最坏结果。标准：再加上影响范围和风险提示。详细：再叠加模型给的理由和依据。"
+              },
+              "default": "standard",
+              "enum": [
+                "brief",
+                "standard",
+                "detailed"
+              ]
+            },
+            "explain_include_context": {
+              "type": "boolean",
+              "title": "Use task context in explanations",
+              "description": "Claude Code and Codex. When on, explanations can use your latest message and the agent's preceding explanation (up to 500 characters each). Nothing is saved or cached. When off, conversation records are not read.",
+              "x-title-i18n": {
+                "en": "Use task context in explanations",
+                "zh-CN": "解释时参考任务上下文"
+              },
+              "x-description-i18n": {
+                "en": "Claude Code and Codex. When on, explanations can use your latest message and the agent's preceding explanation (up to 500 characters each). Nothing is saved or cached. When off, conversation records are not read.",
+                "zh-CN": "支持 Claude Code 与 Codex。开启后，解释时会参考你最近的消息和 Agent 调用前的说明（各最多 500 字）；不保存、不缓存、不写盘。关闭时不读取对话记录。"
+              },
+              "default": false
+            },
+            "broadcast_speak": {
+              "type": "boolean",
+              "title": "Broadcast style",
+              "description": "false (default) = ai_behavior blind, plain text only, the character stays silent. true = respond, the main model takes a turn for every broadcast and restates it in her own words. It does NOT guarantee voice: whether that turn is spoken aloud depends on whether character voice is enabled in N.E.K.O. Cannot be turned on without an API key, because respond needs a model turn.",
+              "x-title-i18n": {
+                "en": "Broadcast style",
+                "zh-CN": "播报方式"
+              },
+              "x-description-i18n": {
+                "en": "false (default) = ai_behavior blind, plain text only, the character stays silent. true = respond, the main model takes a turn for every broadcast and restates it in her own words. It does NOT guarantee voice: whether that turn is spoken aloud depends on whether character voice is enabled in N.E.K.O. Cannot be turned on without an API key, because respond needs a model turn.",
+                "zh-CN": "false（默认）= ai_behavior blind，只出文字，角色不开口。true = respond，每条播报让主模型接一轮，用角色自己的话复述。它不保证语音：那一轮话会不会被念出来，取决于在 N.E.K.O 里有没有开角色语音。没配 API key 时不能开——respond 需要主模型接一轮。"
+              },
+              "default": false
+            },
+            "warning_emphasis": {
+              "type": "string",
+              "title": "High-risk warning emphasis",
+              "description": "How loudly the high-risk warning is shown. First few times: the full red line for the first few requests of each kind, then a small badge. Always: the red line every time. Never: only the badge. This only changes how the warning looks, never whether a request can be allowed automatically.",
+              "x-title-i18n": {
+                "en": "High-risk warning emphasis",
+                "zh-CN": "高风险警示的强调程度"
+              },
+              "x-description-i18n": {
+                "en": "How loudly the high-risk warning is shown. First few times: the full red line for the first few requests of each kind, then a small badge. Always: the red line every time. Never: only the badge. This only changes how the warning looks, never whether a request can be allowed automatically.",
+                "zh-CN": "高风险警示显示得多醒目。前几次：同一类操作的前几次显示整行红字，之后缩成一个徽标。每次：每次都显示整行红字。从不：只显示徽标。这只改变警示长什么样，不改变任何操作能不能被自动放行——高危操作始终必须你亲自点。"
+              },
+              "default": "first_n",
+              "enum": [
+                "first_n",
+                "always",
+                "never"
+              ]
+            },
+            "warning_first_n": {
+              "type": "integer",
+              "title": "How many times to show the full red line",
+              "description": "Only used when the emphasis above is set to the first few times. The full red line appears for the first N requests of each kind; after that it becomes a small badge.",
+              "x-title-i18n": {
+                "en": "How many times to show the full red line",
+                "zh-CN": "整行红字显示几次"
+              },
+              "x-description-i18n": {
+                "en": "Only used when the emphasis above is set to the first few times. The full red line appears for the first N requests of each kind; after that it becomes a small badge.",
+                "zh-CN": "只在上面的强调程度选「前几次」时有效。同一类操作的前 N 次显示整行红字，第 N+1 次起缩成一个徽标。"
+              },
+              "default": 3,
+              "minimum": 1,
+              "maximum": 20
+            }
+          }
+        },
+        "model": {
+          "type": "object",
+          "title": "Model",
+          "description": "Which model to connect. The model only advises; it never decides for you.",
+          "x-title-i18n": {
+            "en": "Model",
+            "zh-CN": "模型"
+          },
+          "x-description-i18n": {
+            "en": "Which model to connect. The model only advises; it never decides for you.",
+            "zh-CN": "接入哪个模型。模型只给建议，永远不替你决定。"
+          },
+          "properties": {
+            "protocol": {
+              "type": "string",
+              "title": "Interface type",
+              "description": "Two request formats. Pick the one your provider expects.",
+              "x-title-i18n": {
+                "en": "Interface type",
+                "zh-CN": "接口类型"
+              },
+              "x-description-i18n": {
+                "en": "Two request formats. Pick the one your provider expects.",
+                "zh-CN": "两种请求格式，按你用的服务商要求选。"
+              },
+              "default": "openai",
+              "enum": [
+                "openai",
+                "anthropic"
+              ]
+            },
+            "base_url": {
+              "type": "string",
+              "title": "Interface address",
+              "description": "Root address of the service, without a trailing path.",
+              "x-title-i18n": {
+                "en": "Interface address",
+                "zh-CN": "接口地址"
+              },
+              "x-description-i18n": {
+                "en": "Root address of the service, without a trailing path.",
+                "zh-CN": "服务的根地址，末尾不要带路径。"
+              },
+              "default": "https://api.deepseek.com"
+            },
+            "api_key": {
+              "type": "string",
+              "title": "API key",
+              "description": "The only model key you need to configure. It is shared by advice, explanations and review. Never shown in logs, cards or any echo.",
+              "x-title-i18n": {
+                "en": "API key",
+                "zh-CN": "接口密钥"
+              },
+              "x-description-i18n": {
+                "en": "The only model key you need to configure. It is shared by advice, explanations and review. Never shown in logs, cards or any echo.",
+                "zh-CN": "唯一需要填写的模型密钥，建议、解释与审查共用。不会显示在日志、卡片或任何回显里。"
+              },
+              "default": "",
+              "writeOnly": true
+            },
+            "model": {
+              "type": "string",
+              "title": "Model name",
+              "description": "Name of the model to call.",
+              "x-title-i18n": {
+                "en": "Model name",
+                "zh-CN": "模型名称"
+              },
+              "x-description-i18n": {
+                "en": "Name of the model to call.",
+                "zh-CN": "要调用的模型名。"
+              },
+              "default": "deepseek-chat"
+            }
+          }
+        },
+        "auto_review": {
+          "type": "object",
+          "title": "Automatic review (experimental, off by default)",
+          "description": "Stated plainly: with an API key the experience is noticeably better. The same switch also sends warn/notice broadcasts to your own model with one question — is this worth mentioning? The ones it calls not worth it are dropped, which in day-to-day use is mostly the agent cleaning up inside its own project. The only gate is a key and connectivity; without one this path does not exist. Critical never goes to review, and any failure broadcasts as usual.",
+          "x-title-i18n": {
+            "en": "Automatic review (experimental, off by default)",
+            "zh-CN": "自动审查档（实验性，默认关）"
+          },
+          "x-description-i18n": {
+            "en": "Let a model classify each request from four narrow inputs, and auto-allow only when it says low risk plus allow. Off by default and needs its own authorization.",
+            "zh-CN": "明说：填了 API key 会有明显更好的体验。同一个开关还管「播报压制」——【警告】/【提示】会先送你自己的模型问一句「这事值不值得说」，它认为不值一提的就不再播，日常被压掉的大半是 agent 在自己项目里清理那类。唯一的门槛是 key 与连通性，没有 key 这条路整个不存在。【严重】永远不送审，任何失败一律照旧播。"
+          },
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "title": "Enable automatic review",
+              "description": "Off by default. Turning it on is not enough on its own: the separate authorization must also be confirmed.",
+              "x-title-i18n": {
+                "en": "Enable automatic review",
+                "zh-CN": "开启自动审查"
+              },
+              "x-description-i18n": {
+                "en": "Off by default. Turning it on is not enough on its own: the separate authorization must also be confirmed.",
+                "zh-CN": "默认关。光改成 true 还不够，还要单独确认授权。"
+              },
+              "default": false
+            }
+          }
+        },
+        "debug": {
+          "type": "object",
+          "title": "Developer switches",
+          "description": "Development-time switches. All off by default; none of them are for everyday use.",
+          "x-title-i18n": {
+            "en": "Developer switches",
+            "zh-CN": "开发期开关"
+          },
+          "x-description-i18n": {
+            "en": "Development-time switches. All off by default; none of them are for everyday use.",
+            "zh-CN": "开发期才用的东西，默认全关。日常使用不用碰这一节。"
+          },
+          "properties": {
+            "view_probe": {
+              "type": "boolean",
+              "title": "Enable the AgentHUD view probe",
+              "description": "Opens the view_probe entry, which pops a fake approval card in the AgentHUD plugin-content tab to verify ctx.create_view. Off by default: the SDK allows only ONE active view per plugin per character, so calling it kicks the standing 'waiting for you' panel out of that slot. Turn it on for real-machine verification and turn it back off afterwards.",
+              "x-title-i18n": {
+                "en": "Enable the AgentHUD view probe",
+                "zh-CN": "打开 AgentHUD 视图探针"
+              },
+              "x-description-i18n": {
+                "en": "Opens the view_probe entry, which pops a fake approval card in the AgentHUD plugin-content tab to verify ctx.create_view. Off by default: the SDK allows only ONE active view per plugin per character, so calling it kicks the standing 'waiting for you' panel out of that slot. Turn it on for real-machine verification and turn it back off afterwards.",
+                "zh-CN": "打开之后才能调 view_probe：它会在 AgentHUD 的插件内容页签里弹一张假审批卡，用来验证 ctx.create_view（视图能不能弹出、按钮回调拿不拿得到 args）。**默认关**——SDK 里每插件每角色只有一个活动视图，谁调它都会把「在等你」面板从那个位子上顶掉。要真机验证就打开，**验完记得关回去**。"
+              },
+              "default": false
+            }
+          }
+        }
+      }
+    }
+  }
+}

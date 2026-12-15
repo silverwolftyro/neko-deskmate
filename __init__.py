@@ -1,0 +1,3789 @@
+"""同桌猫（agent_deskmate）—— N.E.K.O 被动监听插件。
+
+基本版（M0-lite）路线：骨架能加载 → Claude Code 转录 tail + 网关元数据观测 →
+L0 规则层 → SDK 播报 → 审批中继 → 零 key 行为。
+当前进度：**M0-lite-4 播报**（观测轮询跑在 3 秒 timer 上，scan_now 是只读诊断入口）。
+
+三条红线（详见 AGENTS.md）：
+  1. 播报只能走 push_message(source=..., visibility=[...], ai_behavior=...)，
+     source 必须显式，纯播报必须 ai_behavior="blind"（默认 respond 会让角色开口）；
+  2. 审批交互只能走 create_card + data-neko-action；
+  3. 零 key 只跑 L0 规则层，解释/建议类必须提示"需配 key"。
+
+宿主约束（AGENTS.md，违反会返工）：
+  - 只 import plugin.sdk.plugin，不碰 utils.* / plugin.core / plugin.sdk.shared；
+  - 不用 print，日志走 self.logger（{} 占位符风格）；
+  - 不硬编码路径：被观测目录/数据库来自配置，代码只做 expanduser；
+  - startup 快进快出（默认 10s 预算，返回时它创建的任务会被取消）；
+  - 永不 await push_message——它入队后就会抛 TypeError，重试等于发两条。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import html as _html
+import json
+import os
+import queue
+import subprocess
+import threading
+import time
+from collections import OrderedDict, deque
+from concurrent.futures import Future as Future
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Callable
+from urllib.parse import urlsplit, urlunsplit
+
+from plugin.sdk.plugin import (
+    CardSubmissionError,
+    Err,
+    NekoPluginBase,
+    Ok,
+    SdkError,
+    lifecycle,
+    llm_tool,
+    neko_plugin,
+    plugin_entry,
+    timer_interval,
+    tr,
+    ui,
+)
+
+from . import hookhealth
+from .adapters import (
+    ClaudeCodeAdapter,
+    CodexAdapter,
+    GatewayAdapter,
+    OpenCodeAdapter,
+    PollBatch,
+)
+from .adapters.claude_code import (
+    CwdCache,
+    iter_transcript_files,
+    read_new_transcript_events,
+)
+from .adapters.codex import DEFAULT_SESSIONS_DIR
+from .adapters.discovery import discover_agents, observed_data_path
+from .adapters.gateway import (
+    GatewayReadError,
+    current_watermark,
+    read_new_gateway_events,
+)
+from .adapters.opencode import OpenCodeReadError
+from .adapters.sessions import (
+    gateway_app_types,
+    glance_gateway_sessions,
+    glance_transcript_sessions,
+)
+from .agent_intent import read_agent_intent
+from .agentquery import (
+    TOOL_DESCRIPTION,
+    TOOL_NAME,
+    TOOL_PARAMETERS,
+    TOOL_TIMEOUT,
+    empty_answer,
+    summarize,
+)
+from .approval import (
+    ADVICE_STATE_FALLBACK,
+    ADVICE_STATE_READY,
+    APPROVE_ALLOW,
+    AUTH_SCOPE_FINAL_REPLY_CLOUD,
+    AUTH_SCOPES,
+    AUTHORIZATION_HEADLINE,
+    AUTO_LOW_RISK_ONLY,
+    AUTO_OFF,
+    CARD_CSS,
+    DECIDED_BY_AI,
+    DECIDED_BY_TERMINAL,
+    DECIDED_BY_USER,
+    DEFAULT_WARNING_FIRST_N,
+    PLAN_REVIEW_TOOL,
+    RULE_DISCARD,
+    ApprovalGateway,
+    WarningPolicy,
+    advice_text,
+    auto_allow_notice,
+    auto_allow_setting_line,
+    build_authorize_actions,
+    build_authorize_html,
+    build_card_actions,
+    build_card_html,
+    build_explain_html,
+    build_result_html,
+    explain_request,
+    is_known_advice_state,
+    local_facts_for,
+    plan_review_explanation,
+    request_has_command,
+    safe_conclusion,
+    tool_action_explanation,
+    tool_action_summary,
+    warning_key,
+    warning_mode_for_tier,
+)
+from .approval_authorize_runtime import ApprovalAuthorizeDeps, authorize
+from .approval_card_runtime import (
+    ApprovalCardDeps,
+    create_approval_card,
+    settle_approval_card,
+)
+from .approval_contracts import (
+    DEFAULT_RETENTION_SECONDS as DEFAULT_RETENTION_SECONDS,
+)
+from .approval_contracts import (
+    DEFAULT_TIMEOUT_SECONDS as DEFAULT_TIMEOUT_SECONDS,
+)
+from .approval_contracts import (
+    HOOK_TIMEOUT_SECONDS as HOOK_TIMEOUT_SECONDS,
+)
+from .approval_contracts import (
+    HOOKS_DEFAULT_PORT as HOOKS_DEFAULT_PORT,
+)
+from .approval_decide_runtime import ApprovalDecideDeps, decide_approval
+from .approval_explanation import ApprovalExplanationDeps, build_approval_explanation
+from .approval_wiring import ApprovalServiceDeps, start_approval_service
+from .auto_review import REVIEW_BATCH_MAX, REVIEW_MAX_COMMAND_CHARS, AutoReviewer
+from .broadcast import (
+    NOTICE_MERGE_SECONDS,
+    Broadcaster,
+    NoticeMerger,
+    describe_actor,
+    push_text,
+    render_text,
+    speak,
+)
+from .broadcast_review_settings import BroadcastReviewSettingsDeps, set_broadcast_review
+from .broadcast_speak_settings import BroadcastSpeakSettingsDeps, set_speak
+from .card_advice import CardAdviceDeps, advice_for_card
+from .codex_hooksetup import (
+    CC_RELAY_SCRIPT_NAME,
+    CODEX_RELAY_SCRIPT_NAME,
+    build_config,
+    codex_hooks_path,
+    codex_relay_script,
+    grant_trust,
+    installed_codex_relay_path,
+    trust_state,
+    uninstall_config,
+    write_config,
+)
+from .codex_hooksetup import (
+    status as codex_hook_status_of,
+)
+from .command_facts import heredoc_script_summary
+from .commands import (
+    COMMAND_DISPLAY_MAX,
+    CONCLUSION_UNSURE,
+    analyze_command,
+    command_length,
+    destroys_irreversible_state,
+    opacity_is_the_only_reason,
+    parse_uncertainty,
+)
+from .completion_store import (
+    CompletionStoreDeps,
+    persist_pending_completions,
+    restore_pending_completions,
+)
+from .configuration import (  # noqa: F401
+    _REVIEWER_GAP,
+    MINE_ROOT_MAX_CHARS,
+    MINE_ROOTS_MAX,
+    AuditListReply,
+    DumpEventsReply,
+    ExplainContextUpdate,
+    HubCardSettingsUpdate,
+    ModelConnectionUpdate,
+    NotificationSettingsUpdate,
+    PendingListReply,
+    ScanNowReply,
+    StatusReply,
+    _advisor_from_config,
+    _approval_section,
+    _background_silence_seconds,
+    _broadcast_reviewer,
+    _debug_section,
+    _expand,
+    _explain_context_enabled,
+    _has_model_key,
+    _hub_card_mode,
+    _hub_card_retention,
+    _hub_detail_options,
+    _hub_intent_mode,
+    _hub_recent_behavior,
+    _hub_tool_name_mode,
+    _input_guard_settings,
+    _mine_roots,
+    _normalize_root,
+    _reviewer_from_config,
+    _to_bool,
+    _to_number,
+    _tracker_config,
+    _tracker_section,
+    _verbosity_of,
+    _watch_section,
+    _workspace_mode_of,
+    resolve_model_config,
+)
+from .configuration import (
+    WORKSPACE_MODE_DIRNAME as WORKSPACE_MODE_DIRNAME,
+)
+from .configuration import (
+    WORKSPACE_MODE_LABEL as WORKSPACE_MODE_LABEL,
+)
+from .configuration import (
+    _model_section as _model_section,
+)
+from .delivery import (
+    MAX_PENDING_PUSHES,
+    _prune_pending_jobs,
+    job_sort_key,
+    trim_pending_overflow,
+)
+from .delivery import (
+    PUSH_JOB_TTL_SECONDS as PUSH_JOB_TTL_SECONDS,
+)
+from .delivery import (
+    SOURCE as SOURCE,
+)
+from .delivery import (
+    SPOKEN_ROLES as SPOKEN_ROLES,
+)
+from .delivery import (
+    _deliver_notice as _deliver_notice,
+)
+from .delivery import (
+    _NoticeJob as _NoticeJob,
+)
+from .delivery import (
+    _PushJob as _PushJob,
+)
+from .delivery import (
+    _should_speak as _should_speak,
+)
+from .delivery import (
+    _speak_notice as _speak_notice,
+)
+from .dsh_setup import dsh_status, install_action, uninstall_action
+from .dump_events_runtime import DumpEventsDeps, dump_events
+from .event_order import EventOrderBuffer
+from .events import (
+    AGENT_CLAUDE_CODE,
+    EVENT_TOOL_RESULT,
+    UnifiedEvent,
+    attribute,
+    delegated_server,
+)
+from .events import (
+    EVENT_TOOL_USE as EVENT_TOOL_USE,
+)
+from .events import EVENT_TURN_END as EVENT_TURN_END
+from .explain_context_settings import ExplainContextSettingsDeps, set_explain_context
+from .explanation_card_runtime import (
+    ExplanationCardDeps,
+    note_button_unavailable,
+    show_explain_card,
+)
+from .explanation_review import ExplanationReviewDeps, explanation_review
+from .final_reply import FINAL_REPLY_RETRY_SECONDS as FINAL_REPLY_RETRY_SECONDS
+from .final_reply import (
+    MODE_INFO,
+    FinalReplyManager,
+    final_reply_mode,
+)
+from .gated import (
+    GATED_DEGRADED_WINDOW_SECONDS,
+    MODE_DEGRADED,
+    GatedFailureLog,
+)
+from .guard_actions import (
+    GuardActionDeps,
+    ack_input,
+    ack_security_alert,
+    decide_input,
+    revoke_input,
+)
+from .hook_lifecycle import (
+    CodexHookInstallDeps,
+    CodexHookStatusDeps,
+    HookInstallDeps,
+    HookManageDeps,
+    HookUninstallDeps,
+    cleanup_runtime_files,
+    install_claude_hook,
+    install_codex_hook,
+    manage_hook_save,
+    manage_hook_status,
+    uninstall_claude_hook,
+    uninstall_codex_hook,
+)
+from .hook_lifecycle import (
+    codex_hook_status as run_codex_hook_status,
+)
+from .hookhealth import (
+    OUTDATED,
+    SCRIPT_MISSING,
+    SERVICE_DOWN,
+    classify_hook,
+    classify_input_guard_hook,
+    classify_session_end_hook,
+    refine_with_relay,
+)
+from .hooksetup import (
+    INPUT_GUARD_POLICY_NAME,
+    INPUT_GUARD_SCRIPT_NAME,
+    PRE_SKILL_EVENT_NAME,
+    PRE_TOOL_EVENT_NAME,
+    SECURITY_ALERT_SCRIPT_NAME,
+    SESSION_END_EVENT_NAME,
+    STOP_EVENT_NAME,
+    atomic_write_json,
+    claude_code_version,
+    ensure_relay_token,
+    input_guard_version_supported,
+    install_hook,
+    installed_hook,
+    installed_hook_events,
+    relay_matches,
+    settings_path,
+    source_relay_path,
+    sync_input_guard,
+    sync_relay,
+    uninstall_hook,
+)
+from .hooksetup import (
+    selfcheck as relay_selfcheck,
+)
+from .http_transport import validate_http_url
+from .hub_actions import (
+    HubActionDeps,
+    confirm_background_end,
+    dismiss_card,
+    restore_card,
+    restore_cards,
+    toggle_card,
+    toggle_subagents,
+)
+from .hub_card_settings import HubCardSettingsDeps, set_hub_cards
+from .input_control_guard import InputControlGuard
+from .input_control_store import InputControlStore
+from .mine_roots_settings import MineRootsSettingsDeps, set_roots
+from .model_advice import (
+    STATE_AUTH_FAILED,
+    STATE_BAD_RESPONSE,
+    STATE_DISABLED,
+    STATE_ERROR,
+    STATE_INVALID,
+    STATE_NO_KEY,
+    STATE_OK,
+    STATE_TIMEOUT,
+    STATE_UNAUTHORIZED,
+    ModelAdvisor,
+)
+from .model_connection_settings import ModelConnectionSettingsDeps, set_model_connection
+from .model_test_runtime import ModelTestDeps, test_model
+from .notification_settings import NotificationSettingsDeps, set_notifications
+from .observation_pipeline import ObservationDeps, run_observation_pipeline
+from .observation_policy import should_observe_workspace
+from .observation_wiring import WatcherDeps, ensure_watchers
+from .onboarding_card_runtime import OnboardingCardDeps, create_onboarding_card
+from .panel_agent_snapshot import PanelAgentSnapshotDeps, panel_agent_snapshot
+from .panel_context_runtime import PanelContextDeps, load_panel_context
+from .panel_hook_health import PanelHookHealthDeps, panel_hook_health
+from .panel_state import build_panel_state
+from .progress import signal_from_event
+from .project_advisor import (
+    TOOL_DESCRIPTION as ADVISOR_TOOL_DESCRIPTION,
+)
+from .project_advisor import (
+    TOOL_NAME as ADVISOR_TOOL_NAME,
+)
+from .project_advisor import (
+    TOOL_PARAMETERS as ADVISOR_TOOL_PARAMETERS,
+)
+from .project_advisor import (
+    TOOL_TIMEOUT as ADVISOR_TOOL_TIMEOUT,
+)
+from .project_advisor import (
+    ProjectContextProvider,
+    empty_advisor_snapshot,
+    validate_advisor_request,
+)
+from .rules import (
+    RULE_DELETE,
+    Coalescer,
+    RuleHit,
+    evaluate_delegation,
+    evaluate_delete_segments,
+    evaluate_failure,
+    evaluate_transcript_error,
+)
+from .security_alert import (
+    SECURITY_ALERT_SPOOL_FILENAME,
+    SecurityAlertManager,
+    SecurityAlertStore,
+)
+from .speak_test_runtime import SpeakTestDeps
+from .speak_test_runtime import speak_test as run_speak_test
+from .startup_checks import (
+    CodexRelayCheckDeps,
+    InputGuardCheckDeps,
+    InstalledHookCheckDeps,
+    check_codex_relay,
+    check_input_guard_hook,
+    check_installed_hook_port,
+)
+from .status_runtime import StatusDeps, build_status
+from .tracker import BACKGROUND_CLEAR as BACKGROUND_CLEAR
+from .tracker import (
+    Notice,
+    ProgressTracker,
+)
+from .tracker import (
+    TrackerConfig as TrackerConfig,
+)
+from .view_probe_runtime import ViewProbeDeps, close_probe, create_probe, decide_probe
+from .viewcard import (
+    ENTRY_VIEW_CLOSE,
+    ENTRY_VIEW_DECIDE,
+    ENTRY_VIEW_PROBE,
+    VIEW_CSS,
+    build_closed_html,
+    build_probe_result_html,
+    build_view_actions,
+    build_view_html,
+    new_probe_id,
+)
+from .voice_settings import VoiceSettingsDeps, set_voice
+from .waiting_view import (
+    HUB_CONFIRM_BACKGROUND_END_ENTRY,
+    HUB_DISMISS_ENTRY,
+    HUB_RESTORE_ACTION,
+    HUB_RESTORE_CARD_ENTRY,
+    HUB_SNOOZE_SECONDS,
+    HUB_TOGGLE_ENTRY,
+    HUB_TOGGLE_SUBS_ENTRY,
+    INPUT_GUARD_ACK_ENTRY,
+    INPUT_GUARD_DECIDE_ENTRY,
+    INPUT_GUARD_REVOKE_ENTRY,
+    MAX_SESSIONS,
+    SECURITY_ALERT_ACK_ENTRY,
+    TITLE,
+    WAITING_CSS,
+    WAITING_RETRY_SECONDS,
+    HubDismissal,
+    InputGuardRow,
+    SecurityAlertRow,
+    WaitingState,
+    build_waiting_actions,
+    build_waiting_html,
+    build_waiting_summary,
+    hub_dismissal_hides,
+    ignored_card,
+    session_cards,
+)
+from .waiting_view import (
+    IgnoredCard as IgnoredCard,
+)
+from .waiting_view_runtime import WaitingViewDeps, sync_waiting_view
+from .warncount import COUNTS_FILENAME
+from .watch_state import AGENT_EVENT_QUEUE_MAX, WatchStateDeps, reset_watch_state
+
+PENDING_COMPLETIONS_FILENAME = "pending-completions.json"
+
+# 当前阶段标记，原样出现在 status 入口的 ``stage`` 字段里。
+# **阶梯是规划期的产物，别把它当成"功能清单"读**——阶梯之外还做了
+# A 批（审批可信度）与 B 批（闸门与观测），见 README 的状态表。
+# 改这个值之前先看 README：两边对不上，用户会以为插件降级了。
+STAGE = "M0-lite-6"
+
+# dump_events 读转录时往回扫的字节数。转录单文件可到数 MB，全量倒进来没意义。
+TRANSCRIPT_TAIL_BYTES = 65536
+
+# 单轮最多播几条，防止适配器积压后一次刷屏。
+# 超出的部分进 ``_pending_pushes`` 队列，**下一轮接着发，不是丢掉**。
+MAX_BROADCAST_PER_TICK = 5
+
+# 观测事件重放账本：只存 ID 与处理阶段，不存事件内容或路径。
+EVENT_DEDUP_MAX = 4096
+EVENT_ORDER_MAX = 4096
+EVENT_ORDER_GRACE_SECONDS = 3.0
+EVENT_STATE_FED = 1
+EVENT_STATE_DONE = 2
+
+
+def _event_order_buffer(plugin: Any) -> EventOrderBuffer:
+    """Lazily create ordering state, including for lightweight test hosts."""
+    order = getattr(plugin, "_event_order", None)
+    if order is None:
+        order = plugin._event_order = EventOrderBuffer(
+            max_items=EVENT_ORDER_MAX,
+            grace_seconds=EVENT_ORDER_GRACE_SECONDS,
+        )
+    return order
+
+# 单轮审批卡并发上限：模型 worker 已有界，SDK 建卡/结算也不能一次全放出去。
+MAX_CARD_TASKS_PER_TICK = 8
+
+# speak_test 的台词长度上限。侦查笔记的实测：句子越长她越容易跑偏
+# （改写、加舞台提示、吞尾巴）。80 是判断值不是测出来的阈值，但方向明确——
+# 这个入口是调试用的，不是让她念课文。
+SPEAK_TEST_MAX = 80
+
+# 自动放行通知的最低间隔；同一批只播一条，其余去审计看。
+AUTO_ALLOW_NOTICE_INTERVAL = 5.0
+
+
+# 单个观测源连续失败时，日志最短间隔多少秒（B4）。
+# 网关库锁是**持续状态**：不限制的话每 3 秒一条 warning，
+# 日志会比播报还吵，真正要看的删除记录被冲掉。
+SOURCE_ERROR_LOG_EVERY = 60.0
+
+# B11 压掉的播报在「日志」页留几条痕迹。
+# 压的时候静默是对的（B11 的目的就是少打扰），但静默到无迹可查不行：
+# 2026-11-26 真机，用户打开「日志」页看到"还没有记录。"，
+# 而插件刚刚吞了两条删除播报，面板上一个字都不提。
+# 20 条够覆盖"刚才那几下是什么"，又不至于把这一页变成第二条播报流。
+REVIEW_LOG_LIMIT = 20
+
+# scan_now 每个数据源最多回看多少条事件。只读诊断，够看出规则对不对就行。
+SCAN_EVENT_COUNT = 50
+
+# scan_now 回显几条"将要播报"的原文，超过就截断。
+SCAN_SAMPLE_LIMIT = 3
+
+# 「审批挂起已解除」的记账保留多久。用来给同一张卡只释放一次——
+# approval.snapshot() 按 retention（默认一小时）留着已了结记录，
+# 不记账的话同一会话每分钟又被"释放"一次。取两小时是留足余量，
+# 超时的条目对释放早就没有意义了（动作要么已闭环、要么已作废）。
+GATE_RELEASE_MEMORY_SECONDS = 7200.0
+
+def code_fingerprint(plugin_dir: Any) -> str:
+    """当前加载的代码指纹。规格 §17.6：用户在插件管理器里看不出跑的是哪一版。
+
+    两条路，**都不假设 git 存在**（打包后没有 .git，git 也可能不在 PATH）：
+
+    1. 有 .git 且 git 可用 → ``git rev-parse --short HEAD``
+    2. 否则 → 插件自己的 .py 文件内容哈希（排序后拼起来算，保证稳定）
+
+    刻意不 import hashlib/subprocess 到 async 函数里：本函数是同步的，
+    在 startup 里被调用。subprocess 放在同步函数里也顺带避开 ASYNC 规则。
+    """
+    root = Path(plugin_dir)
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(root), capture_output=True, text=True, timeout=10, check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    digest = hashlib.sha256()
+    try:
+        for path in sorted(root.glob("*.py")):
+            digest.update(path.name.encode("utf-8"))
+            digest.update(path.read_bytes())
+    except OSError:
+        return "unknown"
+    return "sha256:" + digest.hexdigest()[:12]
+
+
+def _escape(text: str) -> str:
+    """通用 HTML 转义。工具参数是 Agent 产的，不能当可信 HTML 直接拼。"""
+    return _html.escape(str(text), quote=True)
+
+
+# 「调用结果码 → 卡片展示状态」的显式映射。
+# 只有这里做这件事（见 _advice_for_card 的文档）。
+# 刻意**穷举** model_advice 的每个 STATE_*：漏一个就意味着那个失败档位
+# 会落到兜底态——功能上安全（卡片照样出），但用户看不到具体原因。
+# 所以漏映射时 _degraded_advice 会记 warning，测试也会盯住这张表覆盖全。
+_DISPLAY_STATE_FOR_OUTCOME = {
+    # 成功：卡片渲染「建议 + 理由 + 依据」三行。内容由 _advice_for_card 填，
+    # 状态名走这张表——保证"成功对应哪个展示态"也只有一处定义。
+    STATE_OK: ADVICE_STATE_READY,
+    STATE_NO_KEY: "no_key",
+    STATE_AUTH_FAILED: ADVICE_STATE_FALLBACK,
+    STATE_TIMEOUT: ADVICE_STATE_FALLBACK,
+    STATE_INVALID: ADVICE_STATE_FALLBACK,
+    STATE_BAD_RESPONSE: ADVICE_STATE_FALLBACK,
+    STATE_DISABLED: ADVICE_STATE_FALLBACK,
+    STATE_UNAUTHORIZED: "unauthorized",
+    STATE_ERROR: ADVICE_STATE_FALLBACK,
+}
+
+
+def _command_of(request: Any) -> str:
+    """从审批请求里取**完整**命令原文。
+
+    2026-11-22 A 批之前这里是从 ``tool_summary`` 反推的：摘要被截到
+    120 字，于是模型与卡片都只看得到命令的开头，而风险判定读的是全文——
+    一条 150 字的命令在末尾挂 ``&& rm -rf ~``，判定看得见、人和模型都
+    看不见。现在 ``ApprovalRequest`` 上直接带一份 ``full_command``，
+    这里优先用它，不再有人从截断文本里反推。
+
+    回退分支留给不带的调用方（老测试、别的构造路径）：宁可少一截，
+    不要切错——所以仍按"工具名:"前缀剥一次。
+    """
+    full = str(getattr(request, "full_command", "") or "")
+    if full.strip():
+        return full
+    if not request_has_command(request):
+        return ""
+    summary = str(getattr(request, "tool_summary", "") or "")
+    name = str(getattr(request, "tool_name", "") or "")
+    if name and summary.startswith(f"{name}:"):
+        return summary[len(name) + 1:].strip()
+    return summary
+
+
+def _rule_conclusion(rule: str, severity: str, action_class: str, *,
+                     unknown: bool = False, uncertain: bool = False) -> str:
+    """说明卡与主卡共用同一套高风险口径。
+
+    ``unknown`` / ``uncertain`` 只改变展示：没有识别出具体动作或解析不确定时，
+    不再用“可继续”安慰用户；分类、门控与回填仍由既有事实决定。
+    """
+    if (rule == RULE_DISCARD or severity == "critical"
+            or action_class == "irreversible"):
+        return "建议拒绝"
+    if unknown or uncertain:
+        return "需你确认"
+    if severity == "warn":
+        return "谨慎确认"
+    return "可继续"
+
+
+def _task_evidence_supported(evidence: str, intent: dict[str, str]) -> bool:
+    """任务证据必须是上下文中的逐字片段，不能只共享一个短前缀。"""
+    text = "".join(str(evidence or "").split()).lower()
+    if len(text) < 8:
+        return False
+    return any(
+        text in "".join(str(intent.get(key) or "").split()).lower()
+        for key in ("user_task", "agent_lead")
+    )
+
+
+# ── B11：播报压制审查 ──────────────────────────────────────────────────────
+
+#: 只有这两档**有资格**送审。**critical 永远不在内**——不是配置项，
+#: 是设计决定：极高危档在 approval.warning_mode_for_tier 里被钉成
+#: 「强制常亮，永不递减」，理由原话是"连点 3 次删 node_modules 之后，
+#: 第 4 次的 rm -rf ~ 仍要整行红字"。让模型压掉 critical 等于把那条约
+#: 递减到零，比它明令禁止的还远。而且转录观测到的删除**没有审批卡片**，
+#: 压掉播报就是用户根本不知道它删了东西。
+#:
+#: 写成常量而不是读配置：一个能把它开到 critical 的旋钮，
+#: 迟早会被当成"减少打扰"拧到底。
+_REVIEWABLE_SEVERITIES = frozenset({"warn", "notice"})
+
+
+def _reviewable_broadcast(hit: RuleHit) -> bool:
+    """这条命中够格送模型审吗。纯函数。
+
+    只看严重度与"严重的原因"，不看规则名——和 ``auto_decide_gate``
+    按动作类别排同一个理由：规则名会随规则库增删而变，靠名字判迟早漏一条。
+
+    ``critical`` 按成文规矩永不送审（「极高危档强制常亮，永不递减」），
+    那条规矩防的是**真的灾难**被模型放掉。但 2026-11-26 真机：一晚
+    57 条 critical 里约 52 条是"目标被变量/通配符藏住"——我们并不知道
+    要删什么，却说它严重。B8 原话「不许拿【严重】冒充一个我们并不掌握的
+    事实」。用户原话：「这个根本不严重，它就只是正常的任务执行」。
+
+    所以：**critical 里"只因为说不清而严重"的那一类可以送审**
+    （``commands.opacity_is_the_only_reason``）。有真的危险目标在里面的
+    （`~` / 盘根 / 系统目录 / 工作区外）一律不给送审，规矩一格没让。
+
+    **版本控制目录同样一律不送审**（``destroys_irreversible_state``）：
+    B11 给模型的授权是"识别常规"，**不是"重新定危险"**。``rm -rf .git``
+    的严重度是 warn，而 warn 默认可送审——模型一句"常规"就能把这条压掉，
+    而被压掉的是一次不可恢复的销毁（提交历史 + 全部未提交工作）。
+    它两难（刚 clone 完删是常规），所以不升红字，但**不许没人看就过去**。
+    """
+    command = hit.command or hit.summary
+    if hit.uncertain or hit.uncertainty_reasons or parse_uncertainty(command):
+        return False
+    if len(command) > REVIEW_MAX_COMMAND_CHARS:
+        return False
+    if destroys_irreversible_state(command):
+        return False
+    if hit.severity in _REVIEWABLE_SEVERITIES:
+        return True
+    if hit.severity != "critical":
+        return False
+    command = hit.command or hit.summary
+    return opacity_is_the_only_reason(command, hit.working_directory)
+
+
+def _downgrade_unconfirmed_critical(hit: RuleHit) -> RuleHit:
+    """「说不清」的 critical 在没得到模型确认时降成 warn。
+
+    2026-11-27 用户定调：「我倾向于不接受误报」。**没有正面证据就不该
+    顶着「严重」**——那个档位是规则猜的（"目标被变量藏住了"），不是事实。
+
+    降档**不降可见性**：照旧播、照旧上屏，用户少看到一个红字，
+    不会少知道一件事。summary 里补一句实话，让它看得出为什么降。
+
+    真有危险目标在里面的（`~` / 盘根 / 系统目录 / 工作区外）原样返回——
+    那是已知事实，不靠模型确认。
+    """
+    if hit.severity != "critical":
+        return hit
+    command = hit.command or hit.summary
+    if not opacity_is_the_only_reason(command, hit.working_directory):
+        return hit
+    return hit.model_copy(update={
+        "severity": "warn",
+        "summary": hit.summary + "；模型没审成，说不清严重程度，按警告处理",
+    })
+
+
+def _facts_for_hit(hit: RuleHit) -> str:
+    """给模型的「目标本地事实」（B10 第 3 类输入）。复用审批那一份。
+
+    刻意不自己写第二套：``approval.local_facts_for`` 已经只做四件事
+    （存在 / 文件或目录 / 多大 / 在不在工作目录内），且**不看内容**。
+    再写一份就等于给"给模型看什么"开第二个口子。
+    """
+    record = SimpleNamespace(request=SimpleNamespace(
+        full_command=hit.command or "", working_directory=hit.working_directory or ""))
+    try:
+        facts = local_facts_for(record)
+        if hit.dry_run:
+            facts = (facts + "；" if facts else "") + "执行方式：Git clean dry-run，只预览，不删除"
+        return facts
+    except Exception as exc:            # noqa: BLE001 —— 事实说不清就别给
+        return f"（本地事实取不到：{type(exc).__name__}）"
+
+
+def _lanlan_of(ctx: dict[str, None] | None) -> str | None:
+    """从宿主注入的 ``_ctx`` 里取当前角色名。取不到就 None。
+
+    宿主给**每个**入口都注入 ``_ctx``（``entry_runtime._HOST_INJECTED_ARG``），
+    ``lanlan_name`` 是其中一个字段。timer 入口原来写 ``**_`` 把它整个吞了，
+    于是「在等你」面板建的时候不知道自己是绑在谁身上的——见
+    ``_sync_waiting_view`` 里 ``target_lanlan`` 那段（2026-11-28 I 条）。
+
+    **None 是合法值**：SDK 那侧的默认行为就是"用当下的 current_lanlan"，
+    拿不到名字时不传就好，不猜。
+    """
+    if not isinstance(ctx, dict):
+        return None
+    name = ctx.get("lanlan_name")
+    text = str(name or "").strip()
+    return text or None
+
+
+# ── 只读诊断（scan_now） ────────────────────────────────────────────────────
+# 这一整块刻意与常驻轮询的状态隔离，理由见 diagnose() 的文档字符串。
+# 放在模块级而不是类方法里，是为了能在没有宿主 ctx 的情况下单测。
+
+def _scan_transcript_tail(projects_dir: Path, count: int) -> list[UnifiedEvent]:
+    """只读扫一遍**最新**转录文件的尾部。
+
+    只看最新一个文件：常驻轮询按 mtime 扫多个文件，但诊断要的是"刚才发生了什么"，
+    那永远在最新的文件里。全扫多个文件既慢又没必要。
+    """
+    files = iter_transcript_files(projects_dir)
+    if not files:
+        return []
+    newest = files[0]
+    size = newest.stat().st_size
+    offset = max(0, size - TRANSCRIPT_TAIL_BYTES)
+    events, _ = read_new_transcript_events(newest, offset)
+    # B8：诊断也要走同一条 cwd 线索，否则"预计播 N 条【严重】"
+    # 与常驻轮询实际播的【警告】对不上——诊断自己就成了第二套判据。
+    # 用一次性缓存（这一批内部沿用即可，跨批次不借）。
+    return CwdCache().fill(events)[-count:]
+
+
+def _scan_gateway_tail(db_path: Path, count: int) -> list[UnifiedEvent]:
+    """按 rowid 回看最后 ``count`` 行（一次性，不动常驻水位）。"""
+    watermark = current_watermark(db_path)
+    events, _ = read_new_gateway_events(db_path, max(0, watermark - count), limit=count)
+    return events[-count:]
+
+
+def _hits_for_event(event: UnifiedEvent, mine_roots: list[Path] = ()) -> list[RuleHit]:
+    """一个事件跑当前阶段所有规则。先归因，再判规则。
+
+    删除类用完整命令判（summary 被截断，会漏掉长命令里的 rm）；
+    失败类按真实状态码定严重度，不从 summary 文本反解析。
+    ``source`` 把归因字段带进 RuleHit——不传就是「未知」，规则层绝不自己猜。
+    """
+    attributed = attribute(event, mine_roots=mine_roots)
+    hits: list[RuleHit] = []
+
+    if attributed.event == "tool_use":
+        # MCP 下派与删除类互斥：MCP 工具没有 Bash 的 command 字段，
+        # 删除规则本来就无从判起。先看下派，命中就不再判别的。
+        if delegated_server(attributed.tool):
+            hit = evaluate_delegation(attributed)
+            if hit is not None:
+                hits.append(hit)
+        elif attributed.command:
+            # 不确定性不再整条静音：删除段仍有可信目标就播，并标注不确定。
+            # 自动放行侧由 parse_uncertainty 继续 fail-closed。
+            analysis = analyze_command(
+                attributed.command, attributed.working_directory)
+            hits.extend(evaluate_delete_segments(
+                attributed.command,
+                agent=attributed.agent, session=attributed.session, ts=attributed.ts,
+                source=attributed,
+                analysis=analysis,
+            ))
+
+    elif attributed.event == "error":
+        if attributed.source_type == "proxy_request_logs":
+            hit = evaluate_failure(
+                status_code=attributed.status_code,
+                error_message=attributed.summary,
+                agent=attributed.agent, session=attributed.session, ts=attributed.ts,
+                source=attributed,
+            )
+        else:
+            hit = evaluate_transcript_error(attributed)
+        if hit is not None:
+            hits.append(hit)
+
+    return hits
+
+
+def diagnose(config: dict[str, Any], *, log=None,
+             per_source: int = SCAN_EVENT_COUNT) -> ScanNowReply:
+    """读一遍观测源并跑规则，返回统计；**一次播报都不发送**。
+
+    刻意不复用常驻轮询的三个状态（transcript offset、gateway rowid、合并器），
+    复用会同时造成两个 bug：
+      1) 把还没轮到的增量消费掉 → 3 秒后的 timer 看不到这些事件，**播报被吞**；
+      2) 推进合并器的记账 → 同一条真播报反而被这次诊断**抑制**。
+    所以这里自己读尾部，配一个一次性的合并器估算"会播几条"。
+
+    因此 ``broadcasts`` 的语义是"这批事件若是新鲜的，会播几条"——
+    它不知道常驻轮询已经播过什么，所以刚刚播过的同类事件这里可能仍计 1。
+    这是有意的取舍：诊断宁可多说一条，也不能让宿主少播一条。
+    """
+    section = _watch_section(config)
+    events: list[UnifiedEvent] = []
+    sources: dict[str, str] = {}
+
+    projects_dir = _expand(section.get("claude_projects_dir"))
+    if projects_dir is not None and projects_dir.is_dir():
+        events.extend(_scan_transcript_tail(projects_dir, per_source))
+        sources["claude_code_transcript"] = str(projects_dir)
+    else:
+        sources["claude_code_transcript"] = "未配置或目录不存在"
+
+    db_path = _expand(section.get("cc_switch_db"))
+    if db_path is not None and db_path.is_file():
+        events.extend(_scan_gateway_tail(db_path, per_source))
+        sources["gateway_metadata"] = str(db_path)
+    else:
+        sources["gateway_metadata"] = "未配置或文件不存在"
+
+    mine_roots = _mine_roots(config)
+    coalescer = Coalescer(window_seconds=_to_number(config.get("coalesce_seconds"), 60.0))
+    hits: list[RuleHit] = []
+    broadcasts = 0
+    samples: list[str] = []
+    for event in events:
+        for hit in _hits_for_event(event, mine_roots):
+            hits.append(hit)
+            if coalescer.offer(hit) is None:
+                continue  # 一次性合并器：同键在窗口内只算一条
+            broadcasts += 1
+            if len(samples) < SCAN_SAMPLE_LIMIT:
+                samples.append(render_text(hit))
+
+    counts: dict[str, int] = {}
+    for hit in hits:
+        counts[hit.rule] = counts.get(hit.rule, 0) + 1
+    top_rules = [
+        {"rule": rule, "count": count}
+        for rule, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    ]
+
+    if log is not None:
+        log.info("scan_now：事件 {} 条，命中 {} 条，预计播报 {} 条，来源 {}",
+                 len(events), len(hits), broadcasts, sources)
+    return ScanNowReply(
+        events_read=len(events),
+        hits=len(hits),
+        broadcasts=broadcasts,
+        top_rules=top_rules,
+        samples=samples,
+        sources=sources,
+    )
+
+
+@neko_plugin
+class AgentDeskmatePlugin(NekoPluginBase):
+
+    def __init__(self, ctx):
+        super().__init__(ctx)
+        self.file_logger = self.enable_file_logging(log_level="INFO")
+        self.logger = self.file_logger
+        self._started_at: float | None = None
+        self._watch_lock = asyncio.Lock()
+        self._observation_lock = threading.Lock()
+        self._watch_paths: dict[str, str] | None = None
+        self._transcript_adapter: ClaudeCodeAdapter | None = None
+        self._gateway_adapter: GatewayAdapter | None = None
+        self._broadcaster: Broadcaster | None = None
+        self._approval: ApprovalGateway | None = None
+        self._input_guard: InputControlGuard | None = None
+        self._input_guard_store: InputControlStore | None = None
+        self._security_alerts: SecurityAlertManager | None = None
+        # 「在等你」常驻面板（0.6.25）。``_waiting_signature`` 记上一次刷新的内容指纹，
+        # 没变就不动——年龄每秒在变，跟着刷就是每秒一次 host 投递。
+        # ``_waiting_view_id`` 是当前那个视图的 id；None 表示没有。
+        self._waiting_signature: tuple | None = None
+        self._waiting_view_id: str | None = None
+        self._waiting_refreshed_at: float = 0.0
+        # 纯展示层关闭 / 忽视；不写 tracker、不抑制通知，插件重载即清空。
+        self._hub_dismissals: dict[tuple[str, str], HubDismissal] = {}
+        self._hub_card_open: dict[tuple[str, str], bool] = {}
+        self._hub_subs_open: dict[tuple[str, str], bool] = {}
+        # 最近几条通知，喂 AgentHUD 任务卡的"最近发生"那一块。
+        # **只存 Notice**（detail 本来就是类别级、不含命令行），不存命令原文。
+        self._recent_notices: deque = deque(maxlen=5)
+        # 带会话键的最近通知：Hub「最近发生」按会话去重，每个会话只留
+        # 最新一条，全局再限制 5 条，避免同一会话的完成播报刷满列表。
+        self._recent_notice_records: deque[tuple[tuple[str, str], str]] = deque(
+            maxlen=20)
+        self._last_auto_allow_notice_at = 0.0
+        # 「在等你」面板的总开关。**在 _poll_once 里刷新而不是 approval_tick
+        # 里读**：approval_tick 是 1 秒一轮，每轮 dump 一次配置会把
+        # ``_plugin_config()`` 的调用率翻三倍，而这个开关几年才动一次，
+        # 3 秒延迟没有可感知的影响。
+        self._waiting_view_on: bool = True
+        # 「在等你」面板上一次**提交失败**的时刻（``approval_tick`` 的 now）。
+        # 0 = 没失败过。见 ``_sync_waiting_view`` 里那道限流重试。
+        self._waiting_failed_at: float = 0.0
+        # 「在等你」那张视图**绑在哪个角色上**。create_view 按创建那一刻的
+        # current_lanlan 绑定，而 get_view 不传 target_lanlan 时用的是当下的
+        # 那个——中途换角色就会更新到别人身上。所以创建时记下来，
+        # 之后每次 get_view 都带它（2026-11-28 I 条）。
+        self._waiting_lanlan: str | None = None
+        # 视图探针的开发开关缓存。None = 还没读过（第一次用的时候读一次）。
+        # **刻意不做热刷新**：这个开关几年才动一次，而它只在真机验证那几分钟
+        # 里开着；为了它每轮 dump 一次配置不值得。改完重载即可。
+        self._probe_on: bool | None = None
+        self._hint_logged = False
+        # 5b：模型建议客户端 + 跑它的线程池。advisor 为 None 表示零 key 默认态。
+        self._advisor: ModelAdvisor | None = None
+        self._advice_pool: ThreadPoolExecutor | None = None
+        # B11 播报复审与卡片建议/解释分开 worker：一批格式重试不能堵住审批卡。
+        self._review_pool: ThreadPoolExecutor | None = None
+        # **观测层的可变状态集中在这里创建**（B 批回归：曾把 _source_state
+        # 只写在 on_config_change 里，于是每次重载后第一轮 poll 就
+        # AttributeError，播报全停）。新加一个字段只许改这一个方法。
+        self._reset_watch_state()
+
+    def _persist_pending_completions(self) -> None:
+        """重载/改配置前暂存尚未播出的完成确认，避免 30 秒窗口被重置吞掉。"""
+        return persist_pending_completions(self, deps=CompletionStoreDeps(
+            pending_completions_filename=PENDING_COMPLETIONS_FILENAME,
+            atomic_write_json=atomic_write_json,
+            json=json,
+            expand=_expand,
+            watch_section=_watch_section,
+            iter_transcript_files=iter_transcript_files,
+            time=time,
+        ))
+
+    def _restore_pending_completions(self, config: dict[str, Any]) -> None:
+        """启动后恢复安全完成摘要；转录已更新则放弃，避免补播过时结论。"""
+        return restore_pending_completions(self, config, deps=CompletionStoreDeps(
+            pending_completions_filename=PENDING_COMPLETIONS_FILENAME,
+            atomic_write_json=atomic_write_json,
+            json=json,
+            expand=_expand,
+            watch_section=_watch_section,
+            iter_transcript_files=iter_transcript_files,
+            time=time,
+        ))
+
+    def _reset_watch_state(self) -> None:
+        """观测层的可变状态归零。``__init__`` 与配置变更都走这里。
+
+        **必须在 ``__init__`` 里就调**：watch_tick 是 3 秒 timer，
+        它不等配置变更就可能跑第一轮。少建一个字段的后果不是
+        "某个功能没有"，而是那一轮整个抛异常、播报全停——
+        而这种故障在日志里只是一行 AttributeError，极容易被忽略。
+        """
+        return reset_watch_state(self, WatchStateDeps(
+            progress_tracker=ProgressTracker,
+            final_reply_manager=FinalReplyManager,
+            notice_merger=NoticeMerger,
+            gated_failure_log=GatedFailureLog,
+            queue_module=queue,
+            ordered_dict_factory=OrderedDict,
+            deque_factory=deque,
+            notice_merge_seconds=NOTICE_MERGE_SECONDS,
+            review_log_limit=REVIEW_LOG_LIMIT,
+        ))
+
+    # ── 生命周期 ───────────────────────────────────────────────────────────
+    # startup 用 async def、shutdown 用 def，刻意对齐官方 memo_reminder 的写法：
+    # 真机（Steam 版）日志里见过官方 app_launcher 报
+    #   TypeError: object Ok can't be used in 'await' expression
+    # 而它的 lifecycle 是同步 def 返回 Ok。本机源码树与 Steam 版不同版本，
+    # 无法读 Steam 的 host（mypyc 编译成 .pyd），所以按最接近的样板对齐，
+    # 剩下的靠真机验收确认。
+
+    @lifecycle(id="startup")
+    async def on_startup(self, **_):
+        # 宿主复用插件实例时，不继承上一轮关闭前的积压任务与 Hub 流水。
+        self._reset_watch_state()
+        self._started_at = time.time()
+        build = await asyncio.to_thread(code_fingerprint, self.plugin_dir)
+        self.logger.info(
+            "同桌猫启动 plugin_id={} source={} stage={} 代码={}",
+            self.plugin_id, SOURCE, STAGE, build,
+        )
+        config = await self._plugin_config()
+        self._last_config = config
+        self._log_first_run_hint(config)
+        self._start_approval_service(config)
+        # B12 P0-3：「怎么关」那一行必须等审批服务建起来之后才打——
+        # 它读 _approval.reviewer_connected()，早一步调就是死代码。
+        self._log_auto_allow_setting_line()
+        return Ok({
+            "status": "running",
+            "plugin_id": self.plugin_id,
+            "source": SOURCE,
+            "stage": STAGE,
+        })
+
+    def _on_agent_observation_event(self, event: UnifiedEvent) -> bool:
+        """Accept one sidecar fact; reject instead of accumulating without bound."""
+        now = time.time()
+        lock = getattr(self, "_agent_event_lock", None)
+        if lock is None:
+            self._agent_event_received = getattr(self, "_agent_event_received", 0) + 1
+        else:
+            with lock:
+                self._agent_event_received += 1
+        if str(getattr(event, "event_id", "") or "").startswith("claude-code:hook:"):
+            if lock is None:
+                self._hook_events_received = getattr(self, "_hook_events_received", 0) + 1
+            else:
+                with lock:
+                    self._hook_events_received = getattr(self, "_hook_events_received", 0) + 1
+        try:
+            self._agent_event_queue.put_nowait((event, now))
+        except queue.Full:
+            if lock is None:
+                self._agent_event_dropped = getattr(self, "_agent_event_dropped", 0) + 1
+                last_drop = getattr(self, "_agent_event_last_drop_log", 0.0)
+                self._agent_event_last_drop_log = now
+            else:
+                with lock:
+                    self._agent_event_dropped += 1
+                    last_drop = self._agent_event_last_drop_log
+                    self._agent_event_last_drop_log = now
+            if now - last_drop >= 30.0:
+                capacity = getattr(self._agent_event_queue, "maxsize", 0)
+                self.logger.warning(
+                    "外部 Agent 事件队列已满（容量 %d），丢弃本条观察事件",
+                    capacity if capacity > 0 else AGENT_EVENT_QUEUE_MAX,
+                )
+            return False
+        if lock is None:
+            self._agent_event_last_received_at = now
+        else:
+            with lock:
+                self._agent_event_last_received_at = now
+        return True
+
+    def _external_event_status(self) -> dict[str, int]:
+        """Metadata-only sidecar intake health for the status entry."""
+        lock = getattr(self, "_agent_event_lock", None)
+        if lock is None:
+            received = int(getattr(self, "_agent_event_received", 0))
+            dropped = int(getattr(self, "_agent_event_dropped", 0))
+            last_received = float(getattr(self, "_agent_event_last_received_at", 0.0))
+        else:
+            with lock:
+                received = int(self._agent_event_received)
+                dropped = int(self._agent_event_dropped)
+                last_received = float(self._agent_event_last_received_at)
+        event_queue = getattr(self, "_agent_event_queue", None)
+        capacity = int(getattr(event_queue, "maxsize", 0) or 0)
+        return {
+            "queued": int(event_queue.qsize()) if event_queue is not None else 0,
+            "capacity": capacity if capacity > 0 else AGENT_EVENT_QUEUE_MAX,
+            "received": received,
+            "dropped": dropped,
+            "last_received_at": int(last_received),
+        }
+
+    def _dsh_observer_status(self) -> dict[str, Any]:
+        """只读检测 DSH 接入状态；失败只报错误码，不暴露路径或配置。"""
+        try:
+            return dsh_status(self)
+        except Exception as exc:
+            self.logger.warning("DSH 接入状态检查失败：%s", type(exc).__name__)
+            return {
+                "state": "unavailable",
+                "profile": None,
+                "profile_inferred": False,
+                "version": None,
+                "installed": False,
+                "configured": False,
+                "restart_required": False,
+                "reason": "status_failed",
+                "message": "DSH 接入状态暂时无法检查。",
+            }
+
+    def _on_agent_session_end(self, agent: str, session: str, reason: str) -> None:
+        if getattr(self, "_input_guard", None) is not None:
+            self._input_guard.session_end(agent, session, reason)
+        self._session_end_queue.put((agent, session, reason, time.time()))
+
+    def _start_approval_service(self, config: dict[str, Any]) -> None:
+        """起审批 HTTP 服务（M0-lite-5 / 5a 门控）。
+
+        刻意**不用 asyncio 任务**：AGENTS.md 说 startup 返回时它创建的任务会被
+        取消，而审批要活到用户点按钮那一刻。守护线程不受影响。
+        端口绑不上只让审批中继不可用，观测与播报照常跑。
+
+        ``api_key`` 只用来判断"有没有 key"，**不落日志、不进卡片、不给模型**。
+        """
+        return start_approval_service(self, config, ApprovalServiceDeps(
+            thread_pool_executor=ThreadPoolExecutor,
+            advisor_from_config=_advisor_from_config,
+            approval_section=_approval_section,
+            to_number=_to_number,
+            hooks_default_port=HOOKS_DEFAULT_PORT,
+            default_timeout_seconds=DEFAULT_TIMEOUT_SECONDS,
+            default_retention_seconds=DEFAULT_RETENTION_SECONDS,
+            auto_off=AUTO_OFF,
+            auto_low_risk_only=AUTO_LOW_RISK_ONLY,
+            input_guard_settings=_input_guard_settings,
+            input_control_store=InputControlStore,
+            input_control_guard=InputControlGuard,
+            security_alert_store=SecurityAlertStore,
+            security_alert_manager=SecurityAlertManager,
+            approval_gateway=ApprovalGateway,
+            ensure_relay_token=ensure_relay_token,
+            to_bool=_to_bool,
+            counts_filename=COUNTS_FILENAME,
+            reviewer_gap=_REVIEWER_GAP,
+            reviewer_from_config=_reviewer_from_config,
+            hook_timeout_seconds=HOOK_TIMEOUT_SECONDS,
+            time=time,
+        ))
+
+    def _check_installed_hook_port(self, port: int) -> None:
+        """启动自检：已装进 Claude Code settings 的那条 hook 还好不好用。
+
+        判定**不在这个方法里**——在 ``hookhealth.classify_hook`` /
+        ``refine_with_relay``。这里是它的一个消费者（另一个是设置面板）。
+        两处各写一遍就是两套判据，诊断自己就成了第二套判据
+        （B8 同类缺陷：诊断与常驻轮询对不上）。
+
+        本方法保留启动时才有的**副作用**：中继副本过期就自动重写。
+        面板是只读消费者，不修，只报告。
+        """
+        return check_installed_hook_port(self, port, deps=InstalledHookCheckDeps(
+            settings_path=settings_path,
+            installed_hook=installed_hook,
+            classify_hook=classify_hook,
+            refine_with_relay=refine_with_relay,
+            session_end_event_name=SESSION_END_EVENT_NAME,
+            classify_session_end_hook=classify_session_end_hook,
+            hookhealth=hookhealth,
+            stop_event_name=STOP_EVENT_NAME,
+            source_relay_path=source_relay_path,
+            sync_relay=sync_relay,
+        ))
+
+    def _check_input_guard_hook(self, port: int) -> None:
+        """A2619 hook health; never calls an unknown version connected."""
+        return check_input_guard_hook(self, port, deps=InputGuardCheckDeps(
+            settings_path=settings_path,
+            installed_hook=installed_hook,
+            pre_tool_event_name=PRE_TOOL_EVENT_NAME,
+            pre_skill_event_name=PRE_SKILL_EVENT_NAME,
+            input_guard_script_name=INPUT_GUARD_SCRIPT_NAME,
+            input_guard_policy_name=INPUT_GUARD_POLICY_NAME,
+            security_alert_script_name=SECURITY_ALERT_SCRIPT_NAME,
+            relay_matches=relay_matches,
+            path_type=Path,
+            classify_input_guard_hook=classify_input_guard_hook,
+            input_guard_version_supported=input_guard_version_supported,
+            claude_code_version=claude_code_version,
+            outdated=OUTDATED,
+            script_missing=SCRIPT_MISSING,
+            ok_state=hookhealth.OK,
+            sync_input_guard=sync_input_guard,
+        ))
+
+    def _check_codex_relay(self) -> None:
+        """启动自检 · Codex 那条中继：副本在不在、过不过期。
+
+        **为什么单独一个方法而不并进 ``_check_installed_hook_port``**：
+        那边判的是 Claude Code 的 `settings.json`，用的是 `hookhealth.classify_hook`
+        那一整套判据；Codex 这边只有一件事——「`~/.codex/hooks.json` 里写着的那份
+        中继脚本还在不在、是不是当前版本」。两件事的判据不同，合成一个方法
+        就是两套判据共用一个名字（B8 同类缺陷）。
+
+        **为什么必须在启动时修**：数据目录里的中继副本不会自己更新。
+        插件升级改了中继协议、而 codex 的 hook 还指向旧副本时，症状是
+        「Codex 那边什么都不弹」——而 `~/.codex/hooks.json` 是用户全局配置，
+        我们看不见它坏了。所以每次启动都对一次，坏了当场重写 + 告警。
+
+        **hooks.json 不存在就什么都不做**：没配 codex 观测源是本机的常态，
+        不该为一个不存在的配置刷日志。
+        """
+        return check_codex_relay(self, deps=CodexRelayCheckDeps(
+            codex_hooks_path=codex_hooks_path,
+            codex_relay_script=codex_relay_script,
+            codex_relay_script_name=CODEX_RELAY_SCRIPT_NAME,
+            cc_relay_script_name=CC_RELAY_SCRIPT_NAME,
+            relay_matches=relay_matches,
+            sync_relay=sync_relay,
+        ))
+
+    def _log_first_run_hint(self, config: dict[str, Any]) -> None:
+        """首启引导：没声明 mine roots 就在日志里提示一次。
+
+        **只打日志，不播报**——这是配置建议，不是观测结果，按红线 1
+        不能走 push_message 打扰用户。也不猜归因：提示只告诉用户
+        "想显示『你自己开的』需要声明什么"，不替他声明。
+
+        顺带把审批语义写在这里（规格 Q2：那段话从主卡上搬走了，搬到
+        「这是什么」与首启提示两处）。**到期不等于拒绝**这句话必须有个
+        地方说清楚，否则用户会以为"不点就是不同意"。
+        """
+        if not _mine_roots(config):
+            self.logger.info(
+                "提示：未配置 [agent_deskmate.mine] roots，删除类播报的主语将显示为"
+                "「发起者未知」。想让它显示「你自己开的 claude-code」，在配置里声明"
+                "你常开会话的目录（例如 roots = [\"D:\\\\demo\"]）。"
+                "这是你自己给的事实，插件不猜；详见 config.example.toml。"
+            )
+        self.logger.info(
+            "审批语义：允许后 Claude Code 继续这次调用；拒绝则中止这次调用"
+            "（不会掐掉整个回合）。到期无人决定 = 视为未决定，由 Claude Code "
+            "自己接手，插件不代你判断，也不把「一直没点」记成拒绝。"
+            "卡片上点「这是什么」可以看到这段说明、会话与工作目录。"
+        )
+        self._log_codex_source_hint(config)
+        # P2：「怎么关」**不在这里说**——搬到 _log_auto_allow_setting_line()，
+        # 由 on_startup 在 _start_approval_service() 之后调。
+        # 原来它就写在本方法里，而 on_startup 的顺序是"先 _log_first_run_hint、
+        # 后 _start_approval_service"，于是 self._approval 恒为 None，
+        # 那一行一次都没打印过（B12 P0-3）。死代码比没有代码更坏：
+        # 它让人以为"怎么关"已经告诉过用户了。
+
+    def _log_codex_source_hint(self, config: dict[str, Any]) -> None:
+        """本机有 Codex 会话记录、但没配观测源时，提示一次。
+
+        **为什么值得单独一句**：`codex_sessions_dir` 默认不生效
+        （D 批的决定：没有配置就没有适配器，不在代码里硬编码兜底路径）。
+        于是本机明明有 `~/.codex/sessions`、也装了 codex，三角色播报却一条都没有——
+        而用户从界面上看到的只是"暂无数据源"，不知道差一行配置。
+
+        **只打日志，不播报**（同 `_log_first_run_hint`：这是配置建议，
+        按红线 1 不能走 push_message）。也**不自动开**：观测源要用户自己选，
+        替他打开一个他没要的观测源，比不提示更糟。
+
+        **只在目录里真有 rollout 时才说**：光有个空目录不说明用户在跑 codex。
+        """
+        watch = _watch_section(config)
+        if str(watch.get("codex_sessions_dir") or "").strip():
+            return                      # 配了（哪怕配错）——那不是本条提示的事
+        default = Path(DEFAULT_SESSIONS_DIR.replace("~", str(Path.home())))
+        try:
+            if not default.is_dir() or not any(default.rglob("rollout-*.jsonl")):
+                return
+        except OSError:
+            return                      # 读不了就不猜：本机装没装 codex 说不清
+        self.logger.info(
+            "提示：检测到本机有 Codex 会话记录（{}），但未配置 "
+            "[agent_deskmate.watch] codex_sessions_dir，这一路暂时不观测。"
+            "想看到 Codex 的动作/结果/轮次，在配置里加一行 "
+            "codex_sessions_dir = \"~/.codex/sessions\"（详见 config.example.toml）。",
+            default,
+        )
+
+    def _log_auto_allow_setting_line(self) -> None:
+        """设置页常驻那一行的日志版：自动放行开着没有、怎么关（P2）。
+
+        **必须由 on_startup 在 _start_approval_service() 之后调用**——
+        它读 ``self._approval.reviewer_connected()``，而审批服务到那才建出来。
+        单独拆一个方法，而不是调整那两句的相对顺序：顺序会被人无意改回去，
+        方法名不会。
+
+        **只打日志，不播报**（红线 1）：这是配置说明，不是观测结果。
+        """
+        if self._approval is None or not self._approval.reviewer_connected():
+            return
+        self.logger.info(
+            "{}；要关掉，把配置里的自动审查档改回关闭即可"
+            "（授权记录仍在，开关关着一样不动作）。",
+            auto_allow_setting_line(enabled=True),
+        )
+
+    @lifecycle(id="shutdown")
+    def on_shutdown(self, **_):
+        self.logger.info("同桌猫关闭")
+        self._persist_pending_completions()
+        self._reset_watch_state()
+        if self._approval is not None:
+            self._approval.stop()
+            self._approval = None
+        review_pool = getattr(self, "_review_pool", None)
+        if review_pool is not None:
+            review_pool.shutdown(wait=True)
+            self._review_pool = None
+        if self._advice_pool is not None:
+            # 建议调用最长 15s，等它跑完再收摊——硬关会留下半截 HTTP 请求。
+            self._advice_pool.shutdown(wait=True)
+            self._advice_pool = None
+        self._advisor = None
+        self._started_at = None
+        return Ok({"status": "shutdown"})
+
+    @lifecycle(id="config_change")
+    def on_config_change(self, **_):
+        """配置改了就让下一轮重新读路径与合并窗口，不等重启。
+
+        **刻意不碰审批授权**：授权是用户在卡片上签过字的，不是配置项。
+        配置变更自动恢复/修改授权，就等于插件能自己给自己授权——
+        规格 §2 硬规则 2 明令禁止。真要撤授权，用户改配置关掉 L1/L2 即可
+        （授权记录在手，开关关着，一样不动作）。
+        """
+        self._persist_pending_completions()
+        # 观测层的可变状态全部归零，下一轮按新配置重建。
+        # 审批授权**刻意不碰**：授权是用户在卡片上签过字的，不是配置项。
+        # 配置变更自动恢复/修改授权，就等于插件能自己给自己授权——
+        # 规格 §2 硬规则 2 明令禁止。真要撤授权，用户改配置关掉 L1/L2 即可
+        # （授权记录在手，开关关着，一样不动作）。
+        self._reset_watch_state()
+        self.logger.info("配置已变更，观测适配器将在下一轮重建（审批授权不受影响）")
+        return Ok({"status": "reloaded"})
+
+    # ── 配置 ───────────────────────────────────────────────────────────────
+
+    async def _plugin_config(self) -> dict[str, Any]:
+        """读出 ``[agent_deskmate]`` **整节**。缺配置时返回空 dict，不猜默认值。
+
+        刻意返回整节而不是只返回 ``watch`` 子表：``coalesce_seconds`` 在
+        ``[agent_deskmate]`` 顶层（见 config.example.toml），不在 ``watch`` 里。
+        旧代码只取 ``watch`` 子表后读 ``coalesce_seconds``，**永远读不到**，
+        用户改这个键会被静默忽略——现在按文件里的真实层级读。
+        """
+        try:
+            dumped = await self.config.dump(timeout=5.0)
+        except Exception as exc:
+            self.logger.warning("读取配置失败：{}", type(exc).__name__)
+            return {}
+        section = dumped.get("agent_deskmate")
+        return section if isinstance(section, dict) else {}
+
+    # ── 观测轮询（M0-lite-4 的常驻部分） ──────────────────────────────────
+
+    def _detail_card_for_hit(self, hit: RuleHit) -> str | None:
+        """Only a precisely matched live approval card can replace blind details."""
+        if hit.rule != RULE_DELETE or not hit.tool_use_id:
+            return None
+        approval = getattr(self, "_approval", None)
+        if approval is None:
+            return None
+        try:
+            return approval.pending_card_for(
+                agent=hit.agent, session=hit.session,
+                tool_use_id=hit.tool_use_id, command=hit.command,
+            )
+        except Exception as exc:  # noqa: BLE001 - keep full broadcast on any failure
+            self.logger.warning("规则详情卡查询失败（%s）", type(exc).__name__)
+            return None
+
+
+    def _ensure_watchers(self, config: dict[str, Any]) -> Broadcaster | None:
+        """按当前配置建好适配器与播报器。配置没给路径就返回 None（不猜默认值）。"""
+        return ensure_watchers(self, config, WatcherDeps(
+            watch_section=_watch_section,
+            expand=_expand,
+            observed_data_path=observed_data_path,
+            to_number=_to_number,
+            to_bool=_to_bool,
+            approval_section=_approval_section,
+            claude_code_adapter=ClaudeCodeAdapter,
+            gateway_adapter=GatewayAdapter,
+            gateway_read_error=GatewayReadError,
+            codex_adapter=CodexAdapter,
+            opencode_adapter=OpenCodeAdapter,
+            opencode_read_error=OpenCodeReadError,
+            broadcaster=Broadcaster,
+            coalescer=Coalescer,
+            source=SOURCE,
+        ))
+
+    def _poll_source(self, name: str, adapter: Any) -> PollBatch:
+        """轮询一个观测源，失败只降级**这一个**源（B4）。
+
+        生产适配器返回 ``PollBatch``：读取时不推进最终水位，``commit()``
+        由 ``_poll_once`` 在下游处理完成后调用。旧适配器/测试桩没有
+        ``poll_batch`` 时才退回 ``poll()``，并用空 commit 保持兼容。
+        """
+        try:
+            poll_batch = getattr(adapter, "poll_batch", None)
+            if poll_batch is not None:
+                return poll_batch()
+            return PollBatch(list(adapter.poll()), lambda: None)
+        except OSError as exc:
+            now = time.monotonic()
+            last = self._source_error_at.get(name, 0.0)
+            if now - last >= SOURCE_ERROR_LOG_EVERY:
+                self._source_error_at[name] = now
+                self.logger.warning("{}观测源本轮读取失败（{}），已跳过：{}",
+                                    name, type(exc).__name__, exc)
+            return PollBatch([], lambda: None)
+        except (GatewayReadError, OpenCodeReadError) as exc:
+            now = time.monotonic()
+            last = self._source_error_at.get(name, 0.0)
+            if now - last >= SOURCE_ERROR_LOG_EVERY:
+                self._source_error_at[name] = now
+                self.logger.warning("{}观测源本轮读取失败（{}），已跳过：{}",
+                                    name, type(exc).__name__, exc)
+            return PollBatch([], lambda: None)
+
+    def _sync_tracker_config(self, config: dict[str, Any]) -> None:
+        """配置变了就换一个新 tracker。
+
+        **换而不是改**：ProgressTracker 是纯函数层，没有 setter，也不该有——
+        阈值属于 TrackerConfig 这个冻结值。换实例会丢掉在途状态
+        （未回包、待确认失败），那是故意的：用户刚改的阈值不该被
+        上一轮的旧计时继续支配。
+        """
+        cfg = _tracker_config(_tracker_section(config))
+        if cfg == self._tracker_cfg:
+            return
+        self._tracker_cfg = cfg
+        self._tracker = ProgressTracker(cfg)
+        self.logger.info(
+            "进度状态机阈值就绪 等待升级={:g}s 未回包={:g}s 回合静默={:g}s "
+            "完成确认={:g}s 合并={:g}s 失败确认={:g}s",
+            cfg.wait_escalate_seconds, cfg.unclosed_action_seconds,
+            cfg.boundary_round_seconds, cfg.completion_quiet_seconds,
+            cfg.fail_coalesce_seconds, cfg.failure_confirm_seconds)
+        self._sync_merge_window(_tracker_section(config))
+
+    def _sync_merge_window(self, section: dict[str, Any]) -> None:
+        """同目录通知的跨批次合并窗口（P1c(b)）。
+
+        **刻意不并进上面那行日志**：那一行是真机验收的"主通过信号"，
+        任务包要求它一字不差。合并窗口单独一行，改配置时能看到用了哪套值。
+
+        键和 ``fail_coalesce_seconds`` 是兄弟——一个是状态机内部的按会话去重，
+        一个是播出层的按工作目录合并。放在同一节里，用户找得到。
+        """
+        window = _to_number(section.get("notice_merge_seconds"),
+                            NOTICE_MERGE_SECONDS)
+        if window == self._merge_window:
+            return
+        self._merge_window = window
+        self._merger.set_window(window)
+        if window <= 0:
+            self.logger.info("同目录通知跨批合并已关闭（notice_merge_seconds=0）："
+                             "通知当轮就发，不带「另有 N 个会话」")
+        else:
+            self.logger.info("同目录通知跨批合并窗口就绪 窗口={:g}s", window)
+
+    def _final_reply_capture_enabled(self, config: dict[str, Any]) -> bool:
+        """Read final text only when interpretation can actually be delivered."""
+        if final_reply_mode(_tracker_section(config).get("final_reply_mode")) != MODE_INFO:
+            return False
+        if not _has_model_key(config):
+            return False
+        approval = getattr(self, "_approval", None)
+        return (approval is not None
+                and AUTH_SCOPE_FINAL_REPLY_CLOUD in approval.authorized_scopes())
+
+    def _final_reply_completion_enabled(self, config: dict[str, Any]) -> bool:
+        """完成摘要的独立同意开关；不改变附加解读的现有门控。"""
+        section = _tracker_section(config)
+        return (_to_bool(section.get("final_reply_completion"), False)
+                and _to_bool(section.get("boundary_notify"), True)
+                and self._final_reply_capture_enabled(config))
+
+    def _feed_tracker(self, event: UnifiedEvent) -> list[Notice]:
+        """一个事件 → 零或一条 Signal → 零或多条 Notice。
+
+        ``signal_from_event`` 返回 None 是**正常分支**（占位消息、没有
+        action_id 的 tool_use、没有判决的 error），不是错误。所以这里不记
+        日志——按实测占比它才是多数，记一行就会把日志刷成噪音。
+
+        P1c：闸门自己造成的失败照旧进 tracker（要闭环那个 action），
+        但带上 ``self_inflicted``——tracker 会只闭环、不当成 Agent 的失败。
+        **不在这里把事件整个丢掉**：那样 ``open_actions`` 里那个 action
+        永远配不上 outcome，570 秒后变成一条「有一步没有回包」，
+        用一个假警报换掉另一个假警报。
+        """
+        if not should_observe_workspace(
+            event.working_directory or "",
+            event_id=str(getattr(event, "event_id", "") or ""),
+        ):
+            return []
+        self._tracker.observe_session_title(
+            event.agent, event.session, getattr(event, "session_title", "") or "")
+        if event.event == EVENT_TURN_END:
+            self._tracker.clear_intent_lead(event.agent, event.session)
+        self._tracker.observe_intent(
+            event.agent, event.session,
+            getattr(event, "intent_user_task", "") or "",
+            getattr(event, "intent_agent_lead", "") or "",
+        )
+        self._tracker.observe_project_facts(event)
+        evidence = getattr(event, "project_evidence", None)
+        if evidence is not None:
+            store = getattr(self, "_project_evidence_store", None)
+            if store is not None:
+                store.add(evidence)
+        signal = signal_from_event(
+            event, self_inflicted=self._is_gate_caused(event))
+        if signal is None:
+            return []
+        return self._tracker.feed(signal)
+
+    # ── P1c：闸门自己造成的失败 ───────────────────────────────────────────
+
+    def _record_gate_stopped(self) -> None:
+        """把「工具没跑成」的已了结审批记进自伤簿。
+
+        数据源就是 ``approval.snapshot()``——和 ``_approval_blocked_sessions``
+        同一份。刻意**不**在审批的各个了结点上打补丁：那里有五六处
+        （用户点、L2 放行、到期、回填断开、关服务），漏一处的表现是
+        "自伤抑制静默失效"，而这种失效在日志里什么都没有。
+        轮询全扫 + ``record`` 幂等，是唯一不会漏的形状。
+
+        代价是每 3 秒扫一遍已了结记录。记录数受 ``retention_seconds``
+        限制（默认一小时），实测量级在几十条，扫一遍的成本可以忽略。
+        """
+        approval = self._approval
+        if approval is None:
+            return
+        for row in approval.snapshot():
+            if row.get("state") == "pending" or not row.get("tool_did_not_run"):
+                continue
+            self._gated.record(
+                session=str(row.get("session_id") or ""),
+                request_id=str(row.get("request_id") or ""),
+                tool_use_id=str(row.get("tool_use_id") or ""),
+                kind=str(row.get("tool_name") or ""),
+            )
+
+    def _is_gate_caused(self, event: UnifiedEvent) -> bool:
+        """这个失败事件是插件自己的闸门造成的吗。
+
+        只对 ``tool_result`` 且 ``is_error`` 问这个问题——其它事件问了
+        也会被 ``Signal.__post_init__`` 拒收，不如一开始就不问。
+        """
+        if event.event != EVENT_TOOL_RESULT or event.is_error is not True:
+            return False
+        mode = self._gated.claim(
+            session=event.session,
+            tool_use_id=event.tool_use_id or "",
+            degraded_window=GATED_DEGRADED_WINDOW_SECONDS)
+        if mode == MODE_DEGRADED:
+            # 降级路径每次都要留痕。静默的降级等于没有降级——真机上
+            # 出了一次"该报的没报"，排查时唯一能依靠的就是这一行。
+            # **在 Claude Code 上这是常态**（hook 负载不带 tool_use_id，
+            # 证据链见 gated 模块 docstring），所以这一行不是异常信号，
+            # 是"现在跑的是粗判"的常态标记。
+            self.logger.info(
+                "审批造成的失败按降级规则静音：会话 {} 拿不到 tool_use_id，"
+                "只能按「会话 + {:g}s 窗口内首次」判，未做精确配对",
+                event.session or "无", GATED_DEGRADED_WINDOW_SECONDS)
+        return bool(mode)
+
+    def _released_gate_sessions(
+        self, still_blocked: set[tuple[str, str]]) -> set[tuple[str, str]]:
+        """本轮「审批挂起解除、且工具不会再有结果」的 (agent, session)。
+
+        P1b 收尾。判据就是 ``tool_did_not_run``——和 ``_record_gate_stopped``
+        同一条：到期没人点 / 回填被断开 / 用户点拒绝，三种情况下那个工具
+        调用都没跑。而到期按设计**不回填**（``approval.DECIDED_BY_EXPIRED``：
+        不拒绝、不回填、不记成"已拒绝"），所以那个 outcome 永远不会来。
+
+        于是每张没人点的卡到期后都会留下一个永远配不上 outcome 的
+        open_action，而挂起标记一解除它就早就过了 300 秒——下一轮必报一条
+        「有一步没有回包」，还把耗时写成一个夸大的数字（0.6.0 真机 §3：
+        12:33 的动作、12:42:53 到期、12:44:09 播报"执行了 10 分 46 秒"）。
+        ``tick(blocked=...)`` 挡得住挂着的期间，挡不住解除的那一秒，
+        所以要把这些会话交出去让 tracker 作废那些动作。
+
+        **幂等靠 request_id 记账**：snapshot() 按 retention 留着已了结记录，
+        不记账的话同一会话每分钟又被"释放"一次，每次都白扫一遍 open_actions。
+
+        ``still_blocked``：当前还挂着别的审批的会话要排除——它确实还有
+        一个正当被扣住的动作，等那张卡了结了再释放，别提前作废掉。
+        """
+        approval = self._approval
+        if approval is None:
+            return set()
+        now = time.time()
+        released: set[tuple[str, str]] = set()
+        for row in approval.snapshot():
+            if row.get("state") == "pending" or not row.get("tool_did_not_run"):
+                continue
+            request_id = str(row.get("request_id") or "")
+            if not request_id or request_id in self._gate_released:
+                continue
+            self._gate_released[request_id] = now
+            session = str(row.get("session_id") or "")
+            if not session:
+                # 后台/无会话场景：键匹配不上任何 tracker 桶，跳过。
+                # 猜一个 session 比不跳更糟（同 _approval_blocked_sessions）。
+                continue
+            agent = str(row.get("agent") or "") or AGENT_CLAUDE_CODE
+            released.add((agent, session))
+        # 记账跟着保留期走，别无限长。
+        for stale in [key for key, at in self._gate_released.items()
+                      if now - at > GATE_RELEASE_MEMORY_SECONDS]:
+            del self._gate_released[stale]
+        return released - still_blocked
+
+    def _approval_blocked_sessions(self) -> set[tuple[str, str]]:
+        """当前有审批挂在等人点的 (agent, session)。
+
+        给 ``ProgressTracker.tick()`` 当 ``blocked`` 用：这些会话的
+        **「未回包」判定整段跳过**。
+
+        为什么需要它（2026-11-24 真机）：审批挂着时，那条工具调用没有
+        ``tool_result`` 是因为 PermissionRequest hook 在阻塞等回填，
+        **不是 Agent 卡住**。而 tracker 只看得见"有 action 无配对 outcome"，
+        300 秒后必然判成「它可能卡住了」。用户屏幕上同时挂着审批卡和
+        "它可能卡住了"，自相矛盾。
+
+        治本要建 ``PendingApproval → WAITING`` 桥（让播报说"它在等你审批"），
+        那是单独一批；这一条是桥建好之前的正确中间态——**宁可少说一句，
+        不要指错方向**。
+
+        刻意**不**用"调大 unclosed_action_seconds"：那会让真卡住也跟着晚发现，
+        直接违背"出错发现晚"这条原始痛点。
+        """
+        approval = self._approval
+        if approval is None:
+            return set()
+        blocked: set[tuple[str, str]] = set()
+        for row in approval.snapshot():
+            if row.get("state") != "pending":
+                continue
+            session = str(row.get("session_id") or "")
+            if not session:
+                # 后台/无会话场景：键会是 ("", request_id)。没有 session 就
+                # 匹配不上任何 tracker 桶，跳过——猜一个 session 比不跳更糟。
+                continue
+            agent = str(row.get("agent") or "") or AGENT_CLAUDE_CODE
+            blocked.add((agent, session))
+        return blocked
+
+    def _prune_pending_pushes(self, now: float) -> None:
+        """丢掉超过 TTL 的旧任务，避免恢复时集中释放。"""
+        self._pending_pushes = _prune_pending_jobs(self._pending_pushes, now)
+
+    def _job_sort_key(self, job: Callable[[], str]) -> tuple[int, int]:
+        return job_sort_key(job)
+
+    def _trim_pending_overflow(self, jobs: list[Callable[[], str]]) -> list[Callable[[], str]]:
+        return trim_pending_overflow(jobs, logger=self.logger)
+
+    def _poll_locked(self, config: dict[str, Any]) -> list[str]:
+        """Serialize timer and manual-refresh polls across their thread pools."""
+        with self._observation_lock:
+            return self._poll_once(config)
+
+    async def _refresh_observations(self) -> None:
+        """Run one bounded observation poll for an explicit Hub refresh."""
+        try:
+            config = await self._plugin_config()
+            poller = (self._poll_locked if hasattr(self, "_observation_lock")
+                      else self._poll_once)
+            await asyncio.to_thread(poller, config)
+        except Exception as exc:  # noqa: BLE001 - refresh must still redraw the Hub
+            self.logger.warning(
+                "Hub 主动刷新观测失败（{}）：{}", type(exc).__name__, exc)
+
+    def _poll_once(self, config: dict[str, Any]) -> list[str]:
+        """扫观测源 → 全局重排 → 规则/状态机 → 入队 → 提交水位。"""
+        return run_observation_pipeline(
+            self, config,
+            ObservationDeps(
+                mine_roots=_mine_roots,
+                has_model_key=_has_model_key,
+                tracker_section=_tracker_section,
+                to_bool=_to_bool,
+                event_order_buffer=_event_order_buffer,
+                hits_for_event=_hits_for_event,
+                broadcast_reviewer=_broadcast_reviewer,
+                resolve_model_config=resolve_model_config,
+                time=time,
+                event_order_max=EVENT_ORDER_MAX,
+                event_order_grace_seconds=EVENT_ORDER_GRACE_SECONDS,
+                event_dedup_max=EVENT_DEDUP_MAX,
+                event_state_fed=EVENT_STATE_FED,
+                event_state_done=EVENT_STATE_DONE,
+                max_broadcast_per_tick=MAX_BROADCAST_PER_TICK,
+                max_pending_pushes=MAX_PENDING_PUSHES,
+                reviewable=_reviewable_broadcast,
+                downgrade=_downgrade_unconfirmed_critical,
+            ),
+        )
+
+    # ── B11：播报压制审查 ─────────────────────────────────────────────────
+
+    def _drain_review_survivors(self) -> list[RuleHit]:
+        """取走审查说"要播"的那批。线程安全（队列自带锁）。"""
+        out: list[RuleHit] = []
+        while True:
+            try:
+                out.append(self._review_survivors.get_nowait())
+            except queue.Empty:
+                return out
+
+    def _maybe_submit_review(self, reviewer: AutoReviewer | None) -> None:
+        """队列非空就送一批去审。**不在 tick 里等结果**。"""
+        if reviewer is None:
+            return
+        # 上一批跑完了就把槽位还回去。
+        #
+        # **不清的后果是 B11 一辈子只审一批。** ``_review_future`` 从提交起
+        # 就一直非 None，而守卫写的是 ``is not None``——第一批审完之后
+        # 槽位永不释放，后面每条可审播报都静默压进 ``_review_queue``：
+        # 不送审、不播报、不打日志，面板上四个计数器一个都不动。
+        # 2026-11-26 真机实测：19:54 审掉一批，之后所有 warn 删除与失败
+        # 事件全部无声消失，而日志干干净净，什么都没报。
+        if self._review_future is not None:
+            if not self._review_future.done():
+                return
+            self._review_future = None
+        pool = getattr(self, "_review_pool", None) or self._advice_pool
+        if pool is None:
+            return
+        batch = self._review_queue[:REVIEW_BATCH_MAX]
+        if not batch:
+            return
+        del self._review_queue[:len(batch)]
+        self._review_submitted += len(batch)
+        self._review_future = pool.submit(
+            self._run_review_batch, batch, reviewer)
+        self.logger.info("送审 {} 条播报（累计 {} 条，队列余 {}）",
+                         len(batch), self._review_submitted, len(self._review_queue))
+
+    def _run_review_batch(self, batch: list[RuleHit],
+                          reviewer: AutoReviewer) -> list[RuleHit]:
+        """跑在线程池里。**任何异常都变成"全部照旧播"**，永不抛。
+
+        这是 B11 的 fail-open 落点。压制的反面是"用户少知道一件事"，
+        所以它必须由模型**明确**说 low+allow 触发；而放行的反面是
+        "多问用户一次"，所以 B9 失败时是交给人——两个方向别抄反。
+        """
+        items = []
+        for hit in batch:
+            items.append({
+                "command": hit.command or hit.summary,
+                "cwd": hit.working_directory or "",
+                "rule": hit.rule,
+                "severity": hit.severity,
+                "matched": hit.matched,
+                "facts": _facts_for_hit(hit),
+            })
+        try:
+            survives, detail, attempts = reviewer.review_batch(items=items)
+        except Exception as exc:            # noqa: BLE001 —— 见文档字符串
+            survives, detail, attempts = None, f"审查抛异常（{type(exc).__name__}）", 0
+        # 重试次数单独记：它高说明模型在格式上很挣扎，是该换模型还是该
+        # 简化 prompt 的直接依据。混在 failed 里看不出来。
+        self._review_attempts += attempts
+        if survives is None:
+            self.logger.info("审查没成（问了 {} 遍），{} 条照旧播：{}",
+                             attempts, len(batch), detail or "未知")
+            # **没有正面证据就不顶着「严重」。**
+            #
+            # 2026-11-27 用户定调：「我倾向于不接受误报……这个事情应该可以
+            # 接入 DeepSeek 所采用的自动审核的偏离 prompt 判断」。
+            #
+            # 「说不清」的 critical 是规则猜的，不是事实。模型问不出话来
+            # （超时 / 连不上 / 三遍都答歪）时，那个猜测就没有第二方确认，
+            # 这时仍播——**但不该再自称严重**。降成 warn，照旧上屏，
+            # 用户少看到一个红字，不会少知道一件事。
+            #
+            # 只降"严重 solely 来自说不清"的那一类。真有危险目标在里面的
+            # （`~` / 盘根 / 系统目录 / 工作区外）是已知事实，不靠模型确认，
+            # 一格不降——「极高危档强制常亮，永不递减」防的就是它们。
+            survivors = [_downgrade_unconfirmed_critical(hit)
+                         for hit in batch]
+            self._review_failed += len(batch)
+        else:
+            survivors = [hit for hit, keep in zip(batch, survives) if keep]
+            dropped = len(batch) - len(survivors)
+            self._review_suppressed += dropped
+            self.logger.info("审查完成（问了 {} 遍）：{} 条不播，{} 条照旧播"
+                             "（累计压掉 {}）", attempts, dropped, len(survivors),
+                             self._review_suppressed)
+            # 压掉了什么，留一份能在「日志」页看见的痕迹。
+            # 计数器只回答"压掉几条"，不回答"压掉了什么"——而后者才是
+            # 用户判断"该不该继续开着这个开关"的依据。
+            now = time.time()
+            for hit, keep in zip(batch, survives):
+                if keep:
+                    continue
+                self._review_log.append({
+                    "ts": now,
+                    "kind": "suppressed",
+                    "agent": str(hit.agent or ""),
+                    "text": f"没播 · {hit.summary}",
+                    "severity": hit.severity,
+                    "attempts": attempts,
+                })
+        for hit in survivors:
+            self._review_survivors.put(hit)
+        return survivors
+    @timer_interval(id="watch", seconds=3)
+    async def watch_tick(self, **_):
+        """每 3 秒扫一次观测源。
+        ``seconds`` 必须是整数字面量，不能写 ``seconds=WATCH_SECONDS``——
+        ``neko-plugin check`` 对装饰器做 AST 静态分析（``_decorator_keyword_literal``），
+        只认字面量，写常量名会直接报 error。所以这里写死 3，
+        要改间隔就改这一行，别抽常量。
+
+        handler 必须 async def（同步的每次 tick 都会报错，见 runtime-model.md）。
+        阻塞的 I/O 丢进线程；push_message 是普通调用，任何线程都能用。
+        """
+        if self._watch_lock.locked():
+            return
+        async with self._watch_lock:
+            try:
+                config = await self._plugin_config()
+                poller = (self._poll_locked if hasattr(self, "_observation_lock")
+                          else self._poll_once)
+                await asyncio.to_thread(poller, config)
+            except Exception as exc:  # noqa: BLE001  一轮失败不能杀死 timer
+                self.logger.warning("观测轮询异常（{}）：{}", type(exc).__name__, exc)
+
+    # ── 审批中继（M0-lite-5） ──────────────────────────────────────────────
+
+    @timer_interval(id="approval", seconds=1)
+    async def approval_tick(self, _ctx: dict | None = None, **_):
+        """把新来的审批请求变成卡片、把已了结的结果写回卡片、播报自动放行。
+
+        单独一个 1 秒 timer，不并进 3 秒的观测轮询：审批是"人在等"的交互，
+        晚 3 秒才弹出卡片，体感就是插件坏了。
+
+        建卡片必须在这里做：``create_card`` 是 async 的 SDK 调用，而 hook 的
+        handler 跑在纯线程里，没有事件循环可 await。
+
+        **不在这里推任何"状态摘要"**（B12 P0-2）：未决条数改由 ``status``
+        入口按需返回。实测一次自动放行会在审查的 1–2 秒里让计数 0→1→0，
+        于是先播「有 1 条待判断」、两秒后又播「没有了」——用户看到的是假警报，
+        那比没提示更坏。要计数自己查，插件不推。
+
+        ``_ctx`` 命名而不是继续 ``**_``：宿主给**每个**入口都注入它
+        （``entry_runtime._HOST_INJECTED_ARG``），里面带 ``lanlan_name``。
+        面板要拿它记住"这张视图是绑在哪个角色上的"——见
+        ``_sync_waiting_view`` 里 ``target_lanlan`` 那段。
+        """
+        if getattr(self, "_security_alerts", None) is not None:
+            self._security_alerts.tick()
+            self._security_alerts.replay_spool(
+                self.data_path(SECURITY_ALERT_SPOOL_FILENAME))
+        if getattr(self, "_input_guard", None) is not None:
+            self._input_guard.tick()
+            for notice in self._input_guard.drain_notices():
+                push_text(
+                    self.push_message, notice,
+                    source=SOURCE, priority=10, logger=self.logger,
+                    tag="input_guard", ai_behavior="blind",
+                )
+        if self._approval is None:
+            return
+        try:
+            new_pending = list(self._approval.take_new())
+            if new_pending:
+                semaphore = asyncio.Semaphore(MAX_CARD_TASKS_PER_TICK)
+
+                async def create(pending: Any) -> None:
+                    async with semaphore:
+                        await self._create_approval_card(pending)
+
+                results = await asyncio.gather(
+                    *(create(p) for p in new_pending),
+                    return_exceptions=True,
+                )
+                for pending, result in zip(new_pending, results):
+                    if isinstance(result, asyncio.CancelledError):
+                        raise result
+                    if isinstance(result, BaseException):
+                        self.logger.warning(
+                            "审批卡片创建异常（{}），请求 {} 继续等待到期：{}",
+                            type(result).__name__, pending.request.request_id, result,
+                        )
+            settled = list(self._approval.settle_pending_cards())
+            if settled:
+                semaphore = asyncio.Semaphore(MAX_CARD_TASKS_PER_TICK)
+
+                async def settle(pending: Any) -> None:
+                    async with semaphore:
+                        await self._settle_approval_card(pending)
+
+                results = await asyncio.gather(
+                    *(settle(p) for p in settled),
+                    return_exceptions=True,
+                )
+                for pending, result in zip(settled, results):
+                    if isinstance(result, asyncio.CancelledError):
+                        raise result
+                    if isinstance(result, BaseException):
+                        self.logger.warning(
+                            "审批卡片结算异常（{}），请求 {} 下轮重试：{}",
+                            type(result).__name__, pending.request.request_id, result,
+                        )
+            auto_allowed = list(self._approval.take_auto_allowed())
+            if auto_allowed:
+                now = time.time()
+                if now - self._last_auto_allow_notice_at >= AUTO_ALLOW_NOTICE_INTERVAL:
+                    await self._announce_auto_allow(auto_allowed[0])
+                    self._last_auto_allow_notice_at = now
+                if len(auto_allowed) > 1:
+                    self.logger.info(
+                        "本轮 {} 条自动放行，仅播报 1 条，其余详见审批审计",
+                        len(auto_allowed))
+            await self._sync_waiting_view(time.time(), lanlan=_lanlan_of(_ctx))
+        except Exception as exc:  # noqa: BLE001  一轮失败不能杀死 timer
+            self.logger.warning("审批卡片处理异常（{}）：{}", type(exc).__name__, exc)
+
+    def _recent_notice_lines(self, limit: int = 5) -> list[str]:
+        """每个会话只保留最新一条，再按全局上限截断。"""
+        records = getattr(self, "_recent_notice_records", None)
+        if records is None:
+            return list(self._recent_notices)[-limit:]
+        latest: dict[tuple[str, str], str] = {}
+        for key, text in records:
+            latest.pop(key, None)
+            latest[key] = text
+        return list(latest.values())[-limit:]
+
+    async def _sync_waiting_view(self, now: float,
+                                 lanlan: str | None = None) -> None:
+        """「在等你」常驻面板。**有按钮**——它就是审批卡的一键放行面。
+
+        （2026-11-28 改：原文写「只读，没有按钮」，而 ``create_view``
+        一直传着 ``actions=build_waiting_actions(state)``。深审 B 条点出来的
+        不一致——docstring 说没有的东西，代码发了十几年也不会有人发现。）
+
+        挂在 ``approval_tick`` 里而不是另起一个 timer：这个面板的全部依据就是
+        审批挂起状态，而那个状态只在审批这一侧变。另起一个 timer 只会多一份
+        「什么时候该刷」的判断，而两份判断必然漂移。
+
+        因为带按钮，它必须带上**风险信息**：严重度徽标、命令字数与截断说明，
+        并且 ``risk >= warn`` 时只留「只这一次 / 拒绝」（见
+        ``waiting_view._ONE_CLICK_ALLOW_RISKS``）。一个看不见全局的界面
+        不该提供"以后别再问"。
+
+        三级动作：
+
+        - **N 归零** → ``close()``。常驻面板最怕变成又一块永远亮着的装饰。
+        - **计数变了** → **重新 create**。宿主语义是「关掉之后 update 不会
+          重新打开」，而用户完全可能嫌烦关掉它；计数变化是真事件，
+          值得让它再亮一次（不抢焦点，只亮圆点——0.6.24 真机实测过）。
+        - **只有分钟数变了** → ``update()``。年龄每秒在变，跟着刷就是每秒一次
+          投递；``signature()`` 已经把没变的挡掉了。
+
+        **不需要 key**：``create_view`` 底层是 ``push_message`` 的 blind 分支，
+        不走模型。所以零 key 用户也看得见这一栏——它不是"解释类功能"。
+        """
+        await sync_waiting_view(self, now, lanlan, deps=WaitingViewDeps(
+            hub_card_retention=_hub_card_retention,
+            background_silence_seconds=_background_silence_seconds,
+            hub_intent_mode=_hub_intent_mode,
+            hub_tool_name_mode=_hub_tool_name_mode,
+            hub_detail_options=_hub_detail_options,
+            hub_recent_behavior=_hub_recent_behavior,
+            hub_card_mode=_hub_card_mode,
+            session_cards=session_cards,
+            hub_dismissal_hides=hub_dismissal_hides,
+            ignored_card=ignored_card,
+            input_guard_row=InputGuardRow,
+            security_alert_row=SecurityAlertRow,
+            waiting_state=WaitingState,
+            max_sessions=MAX_SESSIONS,
+            waiting_retry_seconds=WAITING_RETRY_SECONDS,
+            build_waiting_html=build_waiting_html,
+            build_waiting_summary=build_waiting_summary,
+            title=TITLE,
+            waiting_css=WAITING_CSS,
+            build_waiting_actions=build_waiting_actions,
+            card_submission_error=CardSubmissionError,
+        ))
+
+    async def _announce_auto_allow(self, pending: Any) -> None:
+        """自动放行后发一条 blind 通知（规格 §2 硬规则 4）。
+
+        自动放行**不弹卡片**（要人点就失去意义），但绝不能不吭声——
+        看不见的放行等于后门。所以这里必须说清"放了什么、凭什么"。
+
+        **P2 之后只发三行**（见 ``auto_allow_notice``）：放了什么 /
+        它要干什么 / 凭什么。授权溯源、模型名、机制说明、关闭方法
+        **一律不进通知**——它们全在审计里（``audit_list`` 看得见），
+        通知里多一行就是把最该被看见的那行往下推。
+
+        **渠道只走 ``["chat"]``**（B12 P0-1，真机实测）：``["hud"]`` 后端确认
+        送到前端，但角色旁那行小字始终不显示，切页面更是彻底看不见。
+        所有"要让用户看见"的文案一律 chat，不再往 hud 发任何东西。
+        """
+        request = pending.request
+        self.logger.info(
+            "自动放行通知：请求 {}（{}，{}）", request.request_id,
+            pending.judge_model or "-", pending.judge_reason or "-",
+        )
+        # P2：固定三行——放了什么 / 它要干什么 / 凭什么。
+        # 模型名、授权版本、机制说明、关闭方法**一律不进通知**，全进审计
+        # （audit_list 看得见）；「怎么关」由设置页那一行常驻显示。
+        text = auto_allow_notice(
+            tool_name=request.tool_name or "",
+            command=_command_of(request),
+            reason=pending.judge_reason or "",
+            rule=pending.rule or "",
+        )
+        try:
+            self.push_message(
+                source=SOURCE,
+                visibility=["chat"],
+                ai_behavior="blind",
+                parts=[{"type": "text", "text": text}],
+                priority=4,
+            )
+        except Exception as exc:  # noqa: BLE001  通知发不出去不影响已放行的调用
+            self.logger.warning("自动放行通知发送失败（{}）：{}",
+                                type(exc).__name__, exc)
+
+    def _warning_policy(self, pending: Any) -> WarningPolicy:
+        """这一次的警示该长成什么样（规格 Q3）。
+
+        配置读不到就按出厂默认（前几次红字 / n=3）——**卡片是核心功能，
+        一个配置项读不出来不该让它消失**。``seen`` 由计数文件给，
+        同一目标档位第几次命中（含这次）。
+
+        **极高危档永不递减**（B2）：连点 3 次删 `node_modules` 之后，
+        第 4 次的 `rm -rf ~` 仍要整行红字。这里强制常亮，覆盖用户的递减配置——
+        和 ``auto_decide_gate`` 的封顶阈值同一个理由：安全件的下限
+        不该被体验旋钮调没。
+        """
+        section = _approval_section(getattr(self, "_last_config", None) or {})
+        tier = str(getattr(pending, "risk_tier", "") or "")
+        return WarningPolicy(
+            mode=warning_mode_for_tier(
+                tier, section.get("warning_emphasis")),
+            first_n=int(_to_number(section.get("warning_first_n"),
+                                   DEFAULT_WARNING_FIRST_N)),
+            seen=self._approval.note_warning(warning_key(tier)),
+        )
+
+    async def _create_approval_card(self, pending: Any) -> None:
+        await create_approval_card(self, pending, deps=ApprovalCardDeps(
+            describe_actor=describe_actor,
+            advice_state_fallback=ADVICE_STATE_FALLBACK,
+            conclusion_unsure=CONCLUSION_UNSURE,
+            request_has_command=request_has_command,
+            asyncio=asyncio,
+            command_of=_command_of,
+            tool_action_summary=tool_action_summary,
+            plan_review_tool=PLAN_REVIEW_TOOL,
+            build_card_html=build_card_html,
+            card_css=CARD_CSS,
+            build_card_actions=build_card_actions,
+            card_submission_error=CardSubmissionError,
+            decided_by_terminal=DECIDED_BY_TERMINAL,
+            decided_by_user=DECIDED_BY_USER,
+            decided_by_ai=DECIDED_BY_AI,
+            approve_allow=APPROVE_ALLOW,
+            auto_allow_notice=auto_allow_notice,
+            build_result_html=build_result_html,
+        ))
+
+    async def _advice_for_card(self, pending: Any) -> dict[str, str]:
+        """给卡片取「建议 + 理由 + 依据」。**只填卡片，不参与任何回填。**
+
+        规格 §8：模型只给建议，永不代决。所以这里的产出全部流进
+        ``build_card_html`` 的建议块，没有任何一条路通向 ``hook_response``。
+        L2 自动放行仍然要用户签字 + 门控全过 + 有判断后端，那条路不接这个类。
+
+        **这里是「调用结果码 → 卡片展示状态」的唯一翻译点。**
+        ``model_advice.STATE_*`` 与 ``approval.ADVICE_STATES`` 是两套词，
+        曾经有人把前者直接当后者传，模型一成功就 ``ADVICE_TEXT["ok"]``
+        KeyError，整张卡片崩掉（真机实测：第一次真实请求卡片根本没弹出来）。
+        所以这里显式映射，并且**翻译结果必须落进 ADVICE_STATES**，
+        落不进去就按未知状态兜底——宁可没有建议，不能没有卡片。
+
+        调用放在线程池里：模型是阻塞 IO，最坏等 15s，不能卡住审批 timer
+        （timer 一轮还要建别的卡、推 HUD）。
+        """
+        return await advice_for_card(self, pending, deps=CardAdviceDeps(
+            advice_state_fallback=ADVICE_STATE_FALLBACK,
+            command_of=_command_of,
+            command_length=command_length,
+            command_display_max=COMMAND_DISPLAY_MAX,
+            asyncio=asyncio,
+            display_state_for_outcome=_DISPLAY_STATE_FOR_OUTCOME,
+            conclusion_unsure=CONCLUSION_UNSURE,
+            safe_conclusion=safe_conclusion,
+            state_ok=STATE_OK,
+        ))
+
+    def _degraded_advice(self, state: str,
+                         reason_override: str | None = None) -> dict[str, str]:
+        """降级的建议块：只给一个展示状态，不给任何建议内容。
+
+        **self-check**：state 必须落在 ``approval.ADVICE_STATES`` 里。
+        不在就退回兜底态并记一条 warning——这就是那条"两套词表"的防线，
+        以后谁再加第三种叫法，这里会当场抓住，而不是等真机上卡片消失。
+        """
+        chosen = reason_override or state
+        if not is_known_advice_state(chosen):
+            self.logger.warning(
+                "模型建议给出了卡片不认识的展示状态 {!r}，按「无建议」渲染", chosen)
+            chosen = ADVICE_STATE_FALLBACK
+        return {"state": chosen, "conclusion": CONCLUSION_UNSURE,
+                "reason": "", "basis": ""}
+
+    @staticmethod
+    def _context_unavailable_note(reason: str) -> str:
+        """把不含内容的原因码翻译成用户能理解、且不泄露内部字段的说明。"""
+        if reason == "missing_path":
+            return "任务上下文已开启，但本次请求没有提供转录路径；先显示命令和文件信息。"
+        if reason in {"target_not_found", "target_ambiguous"}:
+            return "任务上下文已开启，但无法唯一定位当前调用；先显示命令和文件信息。"
+        if reason == "no_user_task":
+            return "任务上下文已开启，但找不到对应的真实用户任务；先显示命令和文件信息。"
+        return "任务上下文已开启，但暂时找不到对应任务；先显示命令和文件信息。"
+
+    async def _explanation_review(self, pending: Any) -> dict[str, str]:
+        """「这是什么」的按需模型复核；只解释，绝不参与审批回填。
+
+        上下文只作为本次模型输入，不缓存、不写盘、不进入说明卡。开关开启但
+        当前调用无法定位时，不拿模型套话充数，直接保留本地事实。
+        """
+        return await explanation_review(self, pending, deps=ExplanationReviewDeps(
+            explain_context_enabled=_explain_context_enabled,
+            heredoc_script_summary=heredoc_script_summary,
+            command_of=_command_of,
+            state_ok=STATE_OK,
+            state_disabled=STATE_DISABLED,
+            state_unauthorized=STATE_UNAUTHORIZED,
+            state_no_key=STATE_NO_KEY,
+            state_error=STATE_ERROR,
+            asyncio=asyncio,
+            read_agent_intent=read_agent_intent,
+            local_facts_for=local_facts_for,
+            task_evidence_supported=_task_evidence_supported,
+        ))
+
+    async def _settle_approval_card(self, pending: Any) -> None:
+        """用户点完（或到期）后把卡片改成结果态，并清掉按钮防重复点。"""
+        await settle_approval_card(self, pending, deps=ApprovalCardDeps(
+            describe_actor=describe_actor,
+            advice_state_fallback=ADVICE_STATE_FALLBACK,
+            conclusion_unsure=CONCLUSION_UNSURE,
+            request_has_command=request_has_command,
+            asyncio=asyncio,
+            command_of=_command_of,
+            tool_action_summary=tool_action_summary,
+            plan_review_tool=PLAN_REVIEW_TOOL,
+            build_card_html=build_card_html,
+            card_css=CARD_CSS,
+            build_card_actions=build_card_actions,
+            card_submission_error=CardSubmissionError,
+            decided_by_terminal=DECIDED_BY_TERMINAL,
+            decided_by_user=DECIDED_BY_USER,
+            decided_by_ai=DECIDED_BY_AI,
+            approve_allow=APPROVE_ALLOW,
+            auto_allow_notice=auto_allow_notice,
+            build_result_html=build_result_html,
+        ))
+
+    # ── 让 Yui 查问本机编码 Agent 的活动（0.6.27）─────────────────────────
+    #
+    # **为什么是 ``@llm_tool`` 而不是 ``@plugin_entry``**：主对话模型不直接调
+    # plugin_entry——那要经喵能力分派（Yui 调 dispatch_task → 喵能力侧模型挑
+    # 入口 → 才轮到我们）。本机日志佐证：Yui 的工具表里 ``agent_deskmate``
+    # 出现 0 次。而这个用例正是官方文档「克制使用」例外里那句
+    # 「**必须**让主对话模型直接调用的能力」——用户当场问、Yui 当场答。
+    #
+    # 取舍全文见 ``05-任务与实验/TASK-2026-11-27-Yui查问编码Agent活动-取舍待拍板.md``。
+    #
+    # **只收一句 question，不收 id**：``prompts_task_tools.py`` 的 docstring
+    # 写明主对话会话几轮就换一次，给它 id 它记不住。
+    #
+    # **main_server 重启后它会失效且插件探不到**（``tool_registry`` 是
+    # ``LLMSessionManager`` 的内存属性）。恢复靠重载插件——注册只在启动时
+    # 做一次。文档原话：「插件没有合规的办法探测 main_server 是否重启过」。
+
+    def _recent_decisions(self, limit: int = 20) -> list[dict]:
+        """最近的审批决定，**最新在前**。没有审批服务就空表。
+
+        走 ``ApprovalGateway.audit_rows()`` 而不是读 audit.jsonl：那份
+        本来就在内存里（``_audit`` 列表，审计写入时同步append），再开一次
+        文件 I/O 只会多一条能失败的路径，而这个工具跑在 LLM 工具调用里——
+        它一抛，Yui 那边看到的就是工具调用失败。
+
+        ``limit`` 取 20 而不是全部：摘要里只回 ``AUDIT_MAX``（4）条，
+        多取只是白白多算。而且这个列表会随会话数增长，全量搬过来等于
+        每次调用都重建一份用不到的副本。
+
+        **必须放在 ``@llm_tool`` 装饰器之前**：插到装饰器和它的函数中间，
+        装饰器就套到本方法上了——``ask_coding_agents`` 会静默丢失工具元数据，
+        而症状是"工具消失了"，查起来要绕一圈。
+        """
+        if self._approval is None:
+            return []
+        try:
+            return self._approval.audit_rows()[:limit]
+        except Exception as exc:  # noqa: BLE001  这是旁路信息，不该让工具调用失败
+            self.logger.warning("取最近决定失败（{}），本轮不答这类问题",
+                                type(exc).__name__)
+            return []
+
+    @llm_tool(
+        name=TOOL_NAME,
+        description=TOOL_DESCRIPTION,
+        parameters=TOOL_PARAMETERS,
+        timeout=TOOL_TIMEOUT,
+        # role=None：对所有猫娘可见。换角色不该让这个工具消失。
+    )
+    async def ask_coding_agents(self, *, question: str = "", **_):
+        """本机编码 Agent 在干什么。**只读内存，不碰 jsonl**。
+
+        v1 只用 tracker 的会话状态 + 审批快照 + 最近通知流水——这三样已经
+        覆盖"在跑 / 在等 / 刚发生"。jsonl 冷数据路径**刻意不做**：
+        "三天前干了什么"是另一个问题，需要一份懒建索引，混进来只会让这版
+        两边都验不透。
+
+        ``question`` 收下来但**不解析**——那是模型的事。我们给它事实，
+        它自己组织语言。在这儿做意图判断就等于再造一个路由器，
+        而误判的代价是 Yui 答非所问。
+
+        2026-11-29 方向三 3b：多给一样事实——**最近的放行/拒绝决定**
+        （``audit_rows()``，仍是内存）。在此之前这个工具答不了"刚才那条
+        怎么就让它跑了"，用户只能自己去翻 audit.jsonl。
+        """
+        if self._approval is None and self._tracker is None:
+            return Ok({"answer": empty_answer()})
+
+        sessions = []
+        if self._tracker is not None:
+            sessions = list(self._tracker.sessions())
+        approvals = (self._approval.snapshot()
+                     if self._approval is not None else [])
+        answer = summarize(
+            sessions=sessions, approvals=approvals,
+            notices=self._recent_notice_lines(), now=time.time(),
+            # 「项目名怎么给模型」。默认给末级目录名——用户在问"我在弄
+            # 哪个项目"，没这个名字她答不了。想更严就设成 label
+            # （只说「项目 A」）。见 ``agentquery._scrub`` 与 README。
+            workspace_mode=_workspace_mode_of(self._last_config),
+            # 最近的放行/拒绝决定（2026-11-29 方向三 3b）。回答"刚才那条
+            # 怎么就让它跑了"——在此之前事后追问没有入口，用户只能去翻
+            # audit.jsonl。**只回谁决定的/什么档/凭什么，不带命令原文**
+            # （见 ``agentquery._audit_line``）。
+            audit=self._recent_decisions(),
+        )
+        # 一条活动都没有时，**明确说"没有"**——让 Yui 能直接答"没有"，
+        # 而不是拿着一份空摘要编。这是用户点名的验收项：误报和漏报
+        # 在这个工具上一样贵。
+        if not sessions and not approvals:
+            answer = empty_answer()
+        return Ok({"answer": answer})
+
+    @llm_tool(
+        name=ADVISOR_TOOL_NAME,
+        description=ADVISOR_TOOL_DESCRIPTION,
+        parameters=ADVISOR_TOOL_PARAMETERS,
+        timeout=ADVISOR_TOOL_TIMEOUT,
+        # role=None：对所有猫娘可见；只走宿主聊天，不进入普通插件入口集合。
+    )
+    async def ask_project_advisor(self, *, question: str = "", project: str = "",
+                                  session: str = "", scope: str = "", **_):
+        """Return project-isolated safety facts; the host model writes the answer.
+
+        This tool is intentionally read-only and chat-only: no timer, push,
+        view, card, Hub, dispatch, command, or approval mutation is reachable
+        from this path.  Natural-language intent stays with the host model.
+        """
+        try:
+            question_text, project_text, session_text, scope_text = validate_advisor_request(
+                question=question, project=project, session=session, scope=scope,
+            )
+        except ValueError as exc:
+            return Err(SdkError(str(exc)))
+
+        provider = ProjectContextProvider(
+            tracker=getattr(self, "_tracker", None),
+            approval=getattr(self, "_approval", None),
+            now=time.time,
+        )
+        try:
+            snapshot = provider.snapshot(
+                question=question_text,
+                project=project_text,
+                session=session_text,
+                scope=scope_text,
+            )
+        except Exception as exc:  # noqa: BLE001 - advisor must fail closed, not leak
+            self.logger.warning("项目顾问快照失败（{}）", type(exc).__name__)
+            snapshot = empty_advisor_snapshot()
+        return Ok(snapshot)
+
+    # ── AgentHUD 视图探针（2026-11-27，create_view 首次接入）────────────────
+    #
+    # **这三个入口是探针，不是产品功能。** 它们验证的是宿主 11-27 新增的
+    # ``ctx.create_view()``：视图弹不弹得出来、按钮回调拿不拿得到 args、
+    # 关掉之后 update 会不会把视图重新拉出来。验完就留着——它无害
+    # （一张不对应任何真实请求的假卡），而且是以后真做 AgentHUD 时的回归基线。
+    #
+    # 和审批卡那条路的区别，一句话：**审批卡进聊天，视图进 AgentHUD 的
+    # 插件内容页签**。所以它不继承审批卡的任何状态——没有 pending、
+    # 没有回填、没有到期。用户点哪个都只是改这张卡自己。
+    #
+    # 三处 id 必须完全一致（``actions`` 的 ``entry`` / ``@ui.action(id=)`` /
+    # ``@plugin_entry(id=)``），对不上就是按钮点了没反应。
+    #
+    # ⚠️ **插在这里的教训**：这三个入口原本插在 ``approval_decide`` 的装饰器
+    # 与它的 ``async def`` 之间，结果那对装饰器落到了 ``view_probe`` 头上——
+    # ``view_probe`` 的 meta.id 变成 ``approval_decide``，而真正的
+    # ``approval_decide`` 一个装饰器都没有。表现是「view_probe 没注册」
+    # 加「审批按钮莫名其妙还能用」。**往装饰器堆旁边插代码，先看一眼
+    # 装饰器归属哪个 def。**
+    #
+    # ⚠️ **2026-11-28 加了开发开关**（深审 I 条）：SDK 里每插件每角色
+    # **只有一个活动视图**，谁调探针都会顶掉「在等你」面板，而
+    # ``_waiting_view_id`` 还指着旧 id——面板看着不动，或者更糟，
+    # 之后某次 update 落到探针那张上。默认关掉之后没人能误触它。
+    # **验完记得关回去**：开着的时候它一直在抢那个唯一视图位。
+
+    def _probe_enabled(self) -> bool:
+        """视图探针的开发开关。``[agent_deskmate.debug].view_probe``，默认关。
+
+        为什么不删这个入口：它是 0.6.26 四按钮唯一的真机验证入口
+        （``ctx.create_view`` 首次接入那轮全靠它）。删了就没法验。
+        但**默认必须关**——SDK 里每插件每角色只有一个活动视图，
+        开着的时候任何人调它都会顶掉「在等你」面板。
+        """
+        if self._probe_on is None:
+            self._probe_on = _to_bool(
+                _debug_section(self._last_config).get("view_probe"), False)
+        return self._probe_on
+
+    @ui.action(id=ENTRY_VIEW_PROBE, label=tr(
+        "entry.view_probe.name", default="AgentHUD 视图探针"))
+    @plugin_entry(
+        id=ENTRY_VIEW_PROBE,
+        name=tr("entry.view_probe.name", default="AgentHUD 视图探针"),
+        description=tr(
+            "entry.view_probe.description",
+            default="在 AgentHUD 的插件内容页签里弹一张假审批卡（允许 / 拒绝 / "
+                    "关掉），用来验证 ctx.create_view：视图能不能弹出、按钮回调"
+                    "能不能拿到 args 并改卡片。不对应任何真实请求，点哪个都不"
+                    "影响 Claude Code。",
+        ),
+    )
+    async def view_probe(self, _ctx: dict | None = None):
+        """弹探针视图。**每调一次换一个新 view_id**（宿主语义：替换旧实例）。
+
+        **开发开关关着时直接拒绝**：它抢的是每插件每角色唯一的活动视图位，
+        误触一次就把「在等你」面板顶掉了。见 ``_probe_enabled``。
+        """
+        return await create_probe(self, deps=ViewProbeDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                new_probe_id=new_probe_id,
+                build_view_html=build_view_html,
+                view_css=VIEW_CSS,
+                build_view_actions=build_view_actions,
+                build_probe_result_html=build_probe_result_html,
+                build_closed_html=build_closed_html,
+                card_submission_error=CardSubmissionError,
+            ))
+
+    @ui.action(id=ENTRY_VIEW_DECIDE, label=tr(
+        "entry.view_probe_decide.name", default="探针按钮回调"))
+    @plugin_entry(
+        id=ENTRY_VIEW_DECIDE,
+        name=tr("entry.view_probe_decide.name", default="探针按钮回调"),
+        description=tr(
+            "entry.view_probe_decide.description",
+            default="视图探针上「允许 / 拒绝」的落点：把收到的参数原样回显到"
+                    "同一张视图上。正常不会手动调用它。",
+        ),
+    )
+    async def view_probe_decide(self, probe_id: str, decision: str,
+                                _ctx: dict):
+        """按钮回调。**这条就是用户要验的第三条**：args 到不到得了、能不能改卡。
+
+        ``_ctx`` 由宿主给，视图回调里带 ``view_id`` 与 ``lanlan_name``。
+        ``get_view()`` 只恢复发送句柄、不读内容——所以改卡片靠的是
+        ``update()``，而句柄必须从回调里拿（插件自己不记 view_id：
+        视图不持久化，记了下次运行也对不上）。
+        """
+        return await decide_probe(self, probe_id, decision, _ctx, deps=ViewProbeDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                new_probe_id=new_probe_id,
+                build_view_html=build_view_html,
+                view_css=VIEW_CSS,
+                build_view_actions=build_view_actions,
+                build_probe_result_html=build_probe_result_html,
+                build_closed_html=build_closed_html,
+                card_submission_error=CardSubmissionError,
+            ))
+
+    @ui.action(id=ENTRY_VIEW_CLOSE, label=tr(
+        "entry.view_probe_close.name", default="关掉探针视图"))
+    @plugin_entry(
+        id=ENTRY_VIEW_CLOSE,
+        name=tr("entry.view_probe_close.name", default="关掉探针视图"),
+        description=tr(
+            "entry.view_probe_close.description",
+            default="视图探针上「关掉」的落点：结束这次显示实例，验证 close "
+                    "之后的 update 不会把视图重新拉出来。",
+        ),
+    )
+    async def view_probe_close(self, probe_id: str, _ctx: dict):
+        """``close()`` 结束的是**这次显示实例**，不是插件业务。
+
+        宿主语义：关掉之后 ``update()`` 照旧提交得动，但**不会重新打开**
+        也不会抢焦点。这条探针顺手验这件事——先 close 再 update 一行字，
+        用户看不到那行字就说明语义和我们理解的一致。
+        """
+        return await close_probe(self, probe_id, _ctx, deps=ViewProbeDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                new_probe_id=new_probe_id,
+                build_view_html=build_view_html,
+                view_css=VIEW_CSS,
+                build_view_actions=build_view_actions,
+                build_probe_result_html=build_probe_result_html,
+                build_closed_html=build_closed_html,
+                card_submission_error=CardSubmissionError,
+            ))
+
+    @ui.action(id=INPUT_GUARD_DECIDE_ENTRY, label=tr(
+        "entry.input_guard_decide.name", default="决定本次键鼠操作"))
+    @plugin_entry(
+        id=INPUT_GUARD_DECIDE_ENTRY,
+        name=tr("entry.input_guard_decide.name", default="决定本次键鼠操作"),
+        description=tr(
+            "entry.input_guard_decide.description",
+            default="只决定当前这一次键鼠操作；不记住权限、不跨会话复用。",
+        ),
+    )
+    async def input_guard_decide(self, incident_id: str, decision: str,
+                                 input_digest: str, _ctx: dict):
+        return await decide_input(self, incident_id, decision, input_digest, _ctx, deps=GuardActionDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                time=time,
+                lanlan_of=_lanlan_of,
+            ))
+
+    @ui.action(id=INPUT_GUARD_REVOKE_ENTRY, label=tr(
+        "entry.input_guard_revoke.name", default="撤销键鼠授权"))
+    @plugin_entry(
+        id=INPUT_GUARD_REVOKE_ENTRY,
+        name=tr("entry.input_guard_revoke.name", default="撤销键鼠授权"),
+        description=tr(
+            "entry.input_guard_revoke.description",
+            default="撤销后续键鼠授权；没有可信停止确认时不会宣称正在执行的操作已停止。",
+        ),
+    )
+    async def input_guard_revoke(self, incident_id: str, _ctx: dict):
+        return await revoke_input(self, incident_id, _ctx, deps=GuardActionDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                time=time,
+                lanlan_of=_lanlan_of,
+            ))
+
+    @ui.action(id=INPUT_GUARD_ACK_ENTRY, label=tr(
+        "entry.input_guard_ack.name", default="收起键鼠防护警示"))
+    @plugin_entry(
+        id=INPUT_GUARD_ACK_ENTRY,
+        name=tr("entry.input_guard_ack.name", default="收起键鼠防护警示"),
+        description=tr(
+            "entry.input_guard_ack.description",
+            default="确认你已看到警示并收起卡片；保留审计记录，不代表操作已停止。",
+        ),
+    )
+    async def input_guard_ack(self, incident_id: str, _ctx: dict):
+        return await ack_input(self, incident_id, _ctx, deps=GuardActionDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                time=time,
+                lanlan_of=_lanlan_of,
+            ))
+
+    @ui.action(id=SECURITY_ALERT_ACK_ENTRY, label=tr(
+        "entry.security_alert_ack.name", default="确认已知晓安全告警"))
+    @plugin_entry(
+        id=SECURITY_ALERT_ACK_ENTRY,
+        name=tr("entry.security_alert_ack.name", default="确认已知晓安全告警"),
+        description=tr(
+            "entry.security_alert_ack.description",
+            default="只确认你已看到告警；不代表操作已执行、已停止或已修复。",
+        ),
+    )
+    async def security_alert_ack(self, alert_id: str, version: int, _ctx: dict):
+        return await ack_security_alert(self, alert_id, version, _ctx, deps=GuardActionDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                time=time,
+                lanlan_of=_lanlan_of,
+            ))
+
+    @ui.action(id=HUB_TOGGLE_ENTRY, label=tr(
+        "entry.hub_toggle_card.name", default="展开或收起任务卡"))
+    @plugin_entry(
+        id=HUB_TOGGLE_ENTRY,
+        name=tr("entry.hub_toggle_card.name", default="展开或收起任务卡"),
+        description=tr(
+            "entry.hub_toggle_card.description",
+            default="切换 Hub 卡片展开状态并立即刷新；不改变会话或通知状态。",
+        ),
+    )
+    async def hub_toggle_card(self, agent: str, session: str,
+                              expanded: bool, _ctx: dict):
+        return await toggle_card(self, agent, session, expanded, _ctx, deps=HubActionDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                session_cards=session_cards,
+                hub_card_retention=_hub_card_retention,
+                background_silence_seconds=_background_silence_seconds,
+                hub_intent_mode=_hub_intent_mode,
+                hub_tool_name_mode=_hub_tool_name_mode,
+                hub_detail_options=_hub_detail_options,
+                hub_recent_behavior=_hub_recent_behavior,
+                hub_card_mode=_hub_card_mode,
+                hub_dismissal=HubDismissal,
+                hub_snooze_seconds=HUB_SNOOZE_SECONDS,
+                time=time,
+                lanlan_of=_lanlan_of,
+                refresh_observations=self._refresh_observations,
+            ))
+
+    @ui.action(id=HUB_TOGGLE_SUBS_ENTRY, label=tr(
+        "entry.hub_toggle_subagents.name", default="展开或收起子代理"))
+    @plugin_entry(
+        id=HUB_TOGGLE_SUBS_ENTRY,
+        name=tr("entry.hub_toggle_subagents.name", default="展开或收起子代理"),
+        description=tr(
+            "entry.hub_toggle_subagents.description",
+            default="只切换 Hub 子代理列表，不改变父会话阶段、完成判定或通知。",
+        ),
+    )
+    async def hub_toggle_subagents(self, agent: str, session: str,
+                                   expanded: bool, _ctx: dict):
+        return await toggle_subagents(self, agent, session, expanded, _ctx, deps=HubActionDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                session_cards=session_cards,
+                hub_card_retention=_hub_card_retention,
+                background_silence_seconds=_background_silence_seconds,
+                hub_intent_mode=_hub_intent_mode,
+                hub_tool_name_mode=_hub_tool_name_mode,
+                hub_detail_options=_hub_detail_options,
+                hub_recent_behavior=_hub_recent_behavior,
+                hub_card_mode=_hub_card_mode,
+                hub_dismissal=HubDismissal,
+                hub_snooze_seconds=HUB_SNOOZE_SECONDS,
+                time=time,
+                lanlan_of=_lanlan_of,
+                refresh_observations=self._refresh_observations,
+            ))
+
+    @ui.action(id=HUB_DISMISS_ENTRY, label=tr(
+        "entry.hub_dismiss_card.name", default="关闭或忽视任务卡"))
+    @plugin_entry(
+        id=HUB_DISMISS_ENTRY,
+        name=tr("entry.hub_dismiss_card.name", default="关闭或忽视任务卡"),
+        description=tr(
+            "entry.hub_dismiss_card.description",
+            default="只隐藏 Hub 卡片，不终止会话、不抑制通知；待决审批与错误卡不可隐藏。",
+        ),
+    )
+    async def hub_dismiss_card(self, agent: str, session: str, mode: str,
+                               _ctx: dict):
+        """关闭当前卡片，或限时忽视；必须来自当前 Hub 视图。"""
+        return await dismiss_card(self, agent, session, mode, _ctx, deps=HubActionDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                session_cards=session_cards,
+                hub_card_retention=_hub_card_retention,
+                background_silence_seconds=_background_silence_seconds,
+                hub_intent_mode=_hub_intent_mode,
+                hub_tool_name_mode=_hub_tool_name_mode,
+                hub_detail_options=_hub_detail_options,
+                hub_recent_behavior=_hub_recent_behavior,
+                hub_card_mode=_hub_card_mode,
+                hub_dismissal=HubDismissal,
+                hub_snooze_seconds=HUB_SNOOZE_SECONDS,
+                time=time,
+                lanlan_of=_lanlan_of,
+            ))
+
+    @ui.action(id=HUB_CONFIRM_BACKGROUND_END_ENTRY, label=tr(
+        "entry.hub_confirm_background_end.name", default="确认后台已结束"))
+    @plugin_entry(
+        id=HUB_CONFIRM_BACKGROUND_END_ENTRY,
+        name=tr("entry.hub_confirm_background_end.name", default="确认后台已结束"),
+        description=tr(
+            "entry.hub_confirm_background_end.description",
+            default="仅确认已超时的后台状态已结束；不终止 Agent，之后按正常完成确认规则收尾。",
+        ),
+    )
+    async def hub_confirm_background_end(self, agent: str, session: str,
+                                         _ctx: dict):
+        """用户确认静默超时的后台状态；只解除完成闸门，不终止会话。"""
+        return await confirm_background_end(self, agent, session, _ctx, deps=HubActionDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                session_cards=session_cards,
+                hub_card_retention=_hub_card_retention,
+                background_silence_seconds=_background_silence_seconds,
+                hub_intent_mode=_hub_intent_mode,
+                hub_tool_name_mode=_hub_tool_name_mode,
+                hub_detail_options=_hub_detail_options,
+                hub_recent_behavior=_hub_recent_behavior,
+                hub_card_mode=_hub_card_mode,
+                hub_dismissal=HubDismissal,
+                hub_snooze_seconds=HUB_SNOOZE_SECONDS,
+                time=time,
+                lanlan_of=_lanlan_of,
+            ))
+
+    @ui.action(id=HUB_RESTORE_CARD_ENTRY, label=tr(
+        "entry.hub_restore_card.name", default="恢复这张任务卡"))
+    @plugin_entry(
+        id=HUB_RESTORE_CARD_ENTRY,
+        name=tr("entry.hub_restore_card.name", default="恢复这张任务卡"),
+        description=tr(
+            "entry.hub_restore_card.description",
+            default="从已忽视卡片区恢复一张卡，不改变会话或通知状态。",
+        ),
+    )
+    async def hub_restore_card(self, agent: str, session: str, _ctx: dict):
+        return await restore_card(self, agent, session, _ctx, deps=HubActionDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                session_cards=session_cards,
+                hub_card_retention=_hub_card_retention,
+                background_silence_seconds=_background_silence_seconds,
+                hub_intent_mode=_hub_intent_mode,
+                hub_tool_name_mode=_hub_tool_name_mode,
+                hub_detail_options=_hub_detail_options,
+                hub_recent_behavior=_hub_recent_behavior,
+                hub_card_mode=_hub_card_mode,
+                hub_dismissal=HubDismissal,
+                hub_snooze_seconds=HUB_SNOOZE_SECONDS,
+                time=time,
+                lanlan_of=_lanlan_of,
+            ))
+
+    @ui.action(id=HUB_RESTORE_ACTION, label=tr(
+        "entry.hub_restore_cards.name", default="恢复隐藏的任务卡"))
+    @plugin_entry(
+        id=HUB_RESTORE_ACTION,
+        name=tr("entry.hub_restore_cards.name", default="恢复隐藏的任务卡"),
+        description=tr(
+            "entry.hub_restore_cards.description",
+            default="撤销 Hub 卡片的关闭与限时忽视，不改变会话或通知状态。",
+        ),
+    )
+    async def hub_restore_cards(self, _ctx: dict):
+        return await restore_cards(self, _ctx, deps=HubActionDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                session_cards=session_cards,
+                hub_card_retention=_hub_card_retention,
+                background_silence_seconds=_background_silence_seconds,
+                hub_intent_mode=_hub_intent_mode,
+                hub_tool_name_mode=_hub_tool_name_mode,
+                hub_detail_options=_hub_detail_options,
+                hub_recent_behavior=_hub_recent_behavior,
+                hub_card_mode=_hub_card_mode,
+                hub_dismissal=HubDismissal,
+                hub_snooze_seconds=HUB_SNOOZE_SECONDS,
+                time=time,
+                lanlan_of=_lanlan_of,
+            ))
+
+    @ui.action(id="approval_decide", label=tr("entry.approval_decide.name", default="审批决定"))
+    @plugin_entry(
+        id="approval_decide",
+        name=tr("entry.approval_decide.name", default="审批决定"),
+        description=tr(
+            "entry.approval_decide.description",
+            default="审批卡片的按钮落点：把用户点的「允许 / 拒绝」回填给正在等待的 "
+                    "Agent。正常不会手动调用它。",
+        ),
+    )
+    async def approval_decide(self, request_id: str, decision: str, _ctx: dict,
+                              *, scope: str = "once", option: str = ""):
+        """卡片按钮的落点。幂等：重复点击只有第一次算数。
+
+        ``scope`` 是 AgentHUD 任务卡那四个按钮带来的（0.6.26）：
+
+        - ``once`` —— 只这一次（默认，聊天里那张卡一直是这个）
+        - ``session`` —— 这件事里都允许：同会话同形状的下次不问了
+        - ``always`` —— 始终允许：同形状的以后不问了
+
+        **规则在 resolve 之后写**：请求已经解决才记"下次别再问"。
+        顺序反了会出现"卡片点了没用、规则却记上了"。
+
+        规则表只收可恢复类——`~` / 盘根 / 系统目录 / 工作区外 / 无界通配符 /
+        `.git` 一律不进（`allowrules.rule_key` 里那道墙）。所以对那些点
+        「始终允许」，这一次照旧放行，下一次照旧问。
+        """
+        return await decide_approval(
+            self, request_id, decision, _ctx, scope, option,
+            deps=ApprovalDecideDeps(
+                decided_by_user=DECIDED_BY_USER,
+                approve_allow=APPROVE_ALLOW,
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+            ))
+
+    @ui.action(id="approval_explain", label=tr("entry.approval_explain.name", default="这是什么"))
+    @plugin_entry(
+        id="approval_explain",
+        name=tr("entry.approval_explain.name", default="这是什么"),
+        description=tr(
+            "entry.approval_explain.description",
+            default="在审批卡旁边追加一张说明卡：讲清这次请求是什么、后果与影响"
+                    "范围、会话与工作目录、超时后会怎样。已配 key 并授权时，点按会"
+                    "做一次语义复核，给出具体结论、任务依据、必要性、建议、理由与"
+                    "替代做法，但不代你决定。Claude Code 与 Codex 均支持默认关闭的"
+                    "任务上下文；无上下文时隐藏任务相关字段。原审批卡不会被替换，三个按钮始终可点。",
+        ),
+    )
+    async def approval_explain(self, request_id: str, _ctx: dict):
+        """「这是什么」按钮的落点：**追加**一条说明卡，原审批卡原地不动。
+
+        2026-11-22 真机反馈（两轮）：
+
+        * 第一轮：解释卡*替换*审批卡，按钮全被抢走，用户看完只能干等到期。
+          修法是给解释卡补上按钮 + 「返回审批」。
+        * 第二轮：补上去的「返回审批」在宿主侧直接报
+          ``UI action 'approval_show' is not exposed by surface 'chat_card:…'``，
+          用户卡在中间出不去；而且解释卡正文里还漏着 ``L0`` / ``critical`` /
+          ``L2`` / ``onFailure`` 这些内部词（C5 同类缺陷）。
+
+        所以这次不替换、不切换：**另发一条消息**。原审批卡的三个按钮
+        始终可点，也就不需要「返回审批」和 ``approval_show`` 入口了——
+        「切换」这个动作整个消失，比把它修靠谱。
+        """
+        if self._approval is None:
+            return Err(SdkError("审批服务未运行"))
+        pending = self._approval.find(request_id)
+        if pending is None:
+            return Err(SdkError("找不到这个审批请求（可能已过期并被清理）"))
+        explanation = await build_approval_explanation(
+            self, pending, deps=ApprovalExplanationDeps(
+                plan_review_tool=PLAN_REVIEW_TOOL,
+                plan_review_explanation=plan_review_explanation,
+                request_has_command=request_has_command,
+                tool_action_explanation=tool_action_explanation,
+                asyncio=asyncio,
+                explain_request=explain_request,
+                command_of=_command_of,
+                advice_text=advice_text,
+                advice_state_fallback=ADVICE_STATE_FALLBACK,
+                advice_state_ready=ADVICE_STATE_READY,
+                verbosity_of=_verbosity_of,
+                describe_actor=describe_actor,
+                safe_conclusion=safe_conclusion,
+                rule_conclusion=_rule_conclusion,
+            ))
+        await self._show_explain_card(pending, explanation)
+        return Ok(explanation)
+
+    async def _show_explain_card(self, pending: Any,
+                                 explanation: dict[str, str]) -> None:
+        """把说明卡发出去。**发不出去只记日志，界面给人话，不给人啃的错误。**
+
+        同一个请求重复点「这是什么」时更新同一张卡，而不是越点越多。
+        更新失败（卡被宿主收起了）就新开一张——用户点这个按钮必须看得到东西。
+
+        **刻意不传 ``target_lanlan``**：审批卡是网关线程建的，那边也没有
+        lanlan 可传，两边都用宿主的 current_lanlan 才不会指向不同的人。
+        """
+        await show_explain_card(self, pending, explanation, deps=ExplanationCardDeps(
+            build_explain_html=build_explain_html,
+            card_css=CARD_CSS,
+            build_result_html=build_result_html,
+        ))
+
+    async def _note_button_unavailable(self) -> None:
+        """按钮点不动时，界面上只出现一句人话。
+
+        宿主/内部异常（``UI action ... is not exposed by surface ...`` 这类）
+        **不许直接显示给用户**：那是给我们排查用的，甩到界面上只会让人慌，
+        而且什么都做不了。所以这里另发一张只有一句话的卡，真实原因进日志。
+        """
+        await note_button_unavailable(self, deps=ExplanationCardDeps(
+            build_explain_html=build_explain_html,
+            card_css=CARD_CSS,
+            build_result_html=build_result_html,
+        ))
+
+    # ── hook 装配（5a 实测：没人装 hook，卡片永远不来） ────────────────────
+
+    # ── 设置面板 ───────────────────────────────────────────────────────────
+
+    @ui.action(id="onboarding_test_card", label=tr(
+        "entry.onboarding_test_card.name", default="弹一张测试卡"))
+    @plugin_entry(
+        id="onboarding_test_card",
+        name=tr("entry.onboarding_test_card.name", default="弹一张测试卡"),
+        description=tr(
+            "entry.onboarding_test_card.description",
+            default="在聊天里弹一张同桌猫测试卡，只验证 N.E.K.O 卡片显示；"
+                    "不会执行命令、创建待审批、写审计或测试 Agent 审批连接。",
+        ),
+    )
+    async def onboarding_test_card(self, **_):
+        """发一张无副作用的展示卡；不进入审批状态机。"""
+        return await create_onboarding_card(self, deps=OnboardingCardDeps(
+            build_card_html=build_card_html,
+            card_css=CARD_CSS,
+            card_submission_error=CardSubmissionError,
+            err=Err,
+            ok=Ok,
+            sdk_error=SdkError,
+        ))
+
+    def _panel_hook_health(self) -> dict[str, object]:
+        """同步读取 hook 配置；由 panel_context 丢到线程，避免慢盘卡住事件循环。"""
+        return panel_hook_health(self, deps=PanelHookHealthDeps(
+            installed_hook=installed_hook,
+            settings_path=settings_path,
+            classify_hook=classify_hook,
+            refine_with_relay=refine_with_relay,
+            session_end_event_name=SESSION_END_EVENT_NAME,
+            classify_session_end_hook=classify_session_end_hook,
+            stop_event_name=STOP_EVENT_NAME,
+            hookhealth=hookhealth,
+            pre_tool_event_name=PRE_TOOL_EVENT_NAME,
+            pre_skill_event_name=PRE_SKILL_EVENT_NAME,
+            input_guard_script_name=INPUT_GUARD_SCRIPT_NAME,
+            input_guard_policy_name=INPUT_GUARD_POLICY_NAME,
+            security_alert_script_name=SECURITY_ALERT_SCRIPT_NAME,
+            relay_matches=relay_matches,
+            path_type=Path,
+            classify_input_guard_hook=classify_input_guard_hook,
+            input_guard_version_supported=input_guard_version_supported,
+            claude_code_version=claude_code_version,
+        ))
+
+    def _panel_agent_snapshot(self, config: dict[str, Any]) -> tuple[list[dict[str, object]], dict[str, list[dict[str, object]]]]:
+        """同步扫描本机 Agent 与会话元数据；只读，但可能碰慢盘/SQLite 锁。"""
+        return panel_agent_snapshot(self, config, deps=PanelAgentSnapshotDeps(
+            path_type=Path,
+            os=os,
+            watch_section=_watch_section,
+            expand=_expand,
+            gateway_app_types=gateway_app_types,
+            discover_agents=discover_agents,
+            glance_transcript_sessions=glance_transcript_sessions,
+            glance_gateway_sessions=glance_gateway_sessions,
+        ))
+
+    @ui.context(id="deskmate", title=tr("panel.title", default="同桌猫"))
+    async def panel_context(self) -> dict[str, object]:
+        """设置面板要的那份状态。
+
+        **判定不在这里**：hook 健康度走 ``hookhealth``（与启动自检同一套），
+        汇总走 ``panel_state.build_panel_state``（纯函数）。这里只负责
+        把插件的内部对象翻译成那两个函数的输入。
+
+        取不到的值**不猜**：塞一个看起来像数据的占位符，比显示"未知"更坏。
+        """
+        return await load_panel_context(self, deps=PanelContextDeps(
+            hub_card_retention=_hub_card_retention,
+            mine_roots=_mine_roots,
+            has_model_key=_has_model_key,
+            service_down=SERVICE_DOWN,
+            asyncio=asyncio,
+            build_panel_state=build_panel_state,
+            to_bool=_to_bool,
+            final_reply_mode=final_reply_mode,
+            background_silence_seconds=_background_silence_seconds,
+            hub_intent_mode=_hub_intent_mode,
+            hub_tool_name_mode=_hub_tool_name_mode,
+            hub_detail_options=_hub_detail_options,
+            hub_recent_behavior=_hub_recent_behavior,
+            hub_card_mode=_hub_card_mode,
+            input_guard_settings=_input_guard_settings,
+            explain_context_enabled=_explain_context_enabled,
+            time=time,
+        ))
+
+    @ui.action(id="settings_set_model_connection",
+               label=tr("entry.settings_set_model_connection.name", default="保存 AI 连接"))
+    @plugin_entry(
+        id="settings_set_model_connection",
+        name=tr("entry.settings_set_model_connection.name", default="保存 AI 连接"),
+        description=tr(
+            "entry.settings_set_model_connection.description",
+            default="只配置一次模型地址、模型名与接口密钥；建议、解释和审查共用。",
+        ),
+        params=ModelConnectionUpdate,
+    )
+    async def settings_set_model_connection(
+            self, params: ModelConnectionUpdate, _ctx: dict | None = None):
+        """保存唯一模型连接；密钥不回显、不记日志。"""
+        return await set_model_connection(
+            self, params, deps=ModelConnectionSettingsDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                validate_http_url=validate_http_url,
+                advisor_from_config=_advisor_from_config,
+                reviewer_from_config=_reviewer_from_config,
+            ))
+
+    @ui.action(id="settings_set_roots",
+               label=tr("entry.settings_set_roots.name", default="保存目录声明"))
+    @plugin_entry(
+        id="settings_set_roots",
+        name=tr("entry.settings_set_roots.name", default="保存目录声明"),
+        description=tr(
+            "entry.settings_set_roots.description",
+            default="把「这些目录里的会话是我自己开的」写进配置。"
+                    "声明后，高危通知的主语会显示「你自己开的 Agent 会话」，"
+                    "而不是「发起者未知」。空列表等于撤销声明。",
+        ),
+    )
+    async def settings_set_roots(self, roots: list | None = None, _ctx: dict | None = None):
+        """写 ``[agent_deskmate.mine].roots``。
+
+        为什么走入口而不是让面板直接写配置：**面板没有写配置的能力**
+        （``config:write`` 在 SDK 里是个没有实现的权限，宿主侧也没有对应通道）。
+        而且校验该留在 Python——项目纪律是"真正的兜底全在代码里"，
+        手改配置文件的用户根本不过面板这张表单。
+
+        顺手把 ``/`` 归一成 ``\\``：Windows 上手敲两种都认，
+        但存成一种，用户回来看配置时不用猜。
+
+        ⚠️ **盘根的尾巴不能去**（2026-11-29 修）。原来写成
+        ``text.replace("/", "\\").rstrip("\\")``，于是用户声明的 ``C:\\``
+        被静默存成 ``C:``——而 ``os.path.abspath("C:")`` 的含义是
+        "**进程当前所在驱动器上**的当前目录"，不是 C 盘根。
+        `events._under_any` 走的就是这条，结果同一份配置换个启动目录
+        就归到不同的盘里去（可能只匹配一个子目录，也可能匹配整个 C:）。
+        顺带 ``"/"`` 也因为后面的 ``or text`` 逃过归一化，原样存成 ``/``。
+        """
+        return await set_roots(self, roots, deps=MineRootsSettingsDeps(
+            err=Err,
+            ok=Ok,
+            sdk_error=SdkError,
+            mine_root_max_chars=MINE_ROOT_MAX_CHARS,
+            mine_roots_max=MINE_ROOTS_MAX,
+            path_type=Path,
+            normalize_root=_normalize_root,
+        ))
+
+    @ui.action(id="settings_set_speak",
+               label=tr("entry.settings_set_speak.name", default="保存播报方式"))
+    @plugin_entry(
+        id="settings_set_speak",
+        name=tr("entry.settings_set_speak.name", default="保存播报方式"),
+        description=tr(
+            "entry.settings_set_speak.description",
+            default="切换播报是只出文字，还是让猫娘用她自己的话复述一遍。",
+        ),
+    )
+    async def settings_set_speak(self, speak: bool = False,
+                                 _ctx: dict | None = None):
+        """写 ``[agent_deskmate.approval].broadcast_speak``。
+
+        为什么叫 ``broadcast_speak`` 而不叫 ``broadcast_voice``：
+        **它不保证语音**。它只决定 ``ai_behavior`` 是 ``blind``（只出文字）
+        还是 ``respond``（主模型接一轮、角色开口）。那一轮话会不会被念出来，
+        取决于用户在 N.E.K.O 里有没有开角色语音——宿主侧的设置，插件管不着。
+        配置名写成 voice 就是在骗人，只不过骗得深一层。
+
+        **没配 api_key 时不许开**：``respond`` 要主模型接一轮，
+        而红线 3 是零 key 只跑 L0。这时返回 Err 让面板说明原因，
+        而不是假装保存成功、下次播报静默失效。
+        """
+        return await set_speak(self, speak, deps=BroadcastSpeakSettingsDeps(
+            err=Err,
+            ok=Ok,
+            sdk_error=SdkError,
+            has_model_key=_has_model_key,
+        ))
+
+    @ui.action(id="settings_set_voice",
+               label=tr("entry.settings_set_voice.name", default="保存语音提醒"))
+    @plugin_entry(
+        id="settings_set_voice",
+        name=tr("entry.settings_set_voice.name", default="保存语音提醒"),
+        description=tr(
+            "entry.settings_set_voice.description",
+            default="跑完 / 出事 / 在等这三类通知要不要让猫娘念出来。"),
+    )
+    async def settings_set_voice(self, voice: bool = True,
+                                 _ctx: dict | None = None):
+        """写 ``[agent_deskmate.progress].voice``。
+
+        2026-11-28 新增。这一票**以前只在 toml 里**，用户根本够不着——
+        而它管的正是整套里最侵入的那种输出（她开口念）。
+        **够不着的 veto 不算 veto。**
+
+        它是**功能开关，不是总开关**：总开关是
+        ``[agent_deskmate.approval].broadcast_speak``，两个都要开才真的会念。
+        （2026-11-28 之前这里是用 ``resolve_ai_behavior(force=…)`` 绕过
+        总开关的，那个参数已删。）
+
+        **没配 api_key 时不许开**：``respond`` 要主模型接一轮，
+        红线 3 是零 key 只跑 L0。返回 Err 让面板说明原因，
+        而不是假装保存成功、下次静默失效。
+        """
+        return await set_voice(self, voice, deps=VoiceSettingsDeps(
+            err=Err,
+            ok=Ok,
+            sdk_error=SdkError,
+            has_model_key=_has_model_key,
+        ))
+
+    @ui.action(id="settings_set_notifications",
+               label=tr("entry.settings_set_notifications.name", default="保存通知设置"))
+    @plugin_entry(
+        id="settings_set_notifications",
+        name=tr("entry.settings_set_notifications.name", default="保存通知设置"),
+        description=tr(
+            "entry.settings_set_notifications.description",
+            default="完成播报、失败档位、最终回复解读、完成摘要与语音提醒。",
+        ),
+        params=NotificationSettingsUpdate,
+    )
+    async def settings_set_notifications(
+            self, params: NotificationSettingsUpdate, _ctx: dict | None = None):
+        """一次保存首屏通知设置；未提供的字段保持不变。"""
+        return await set_notifications(self, params, deps=NotificationSettingsDeps(
+            err=Err,
+            ok=Ok,
+            sdk_error=SdkError,
+            final_reply_mode=final_reply_mode,
+            has_model_key=_has_model_key,
+            tracker_section=_tracker_section,
+            mode_info=MODE_INFO,
+            auth_scope_final_reply_cloud=AUTH_SCOPE_FINAL_REPLY_CLOUD,
+            to_bool=_to_bool,
+        ))
+
+    @ui.action(id="settings_set_hub_cards",
+               label=tr("entry.settings_set_hub_cards.name", default="保存任务卡设置"))
+    @plugin_entry(
+        id="settings_set_hub_cards",
+        name=tr("entry.settings_set_hub_cards.name", default="保存任务卡设置"),
+        description=tr(
+            "entry.settings_set_hub_cards.description",
+            default="调整已关闭卡片保留时长、后台状态静默上限、胶囊意图展示与键鼠接管防护。",
+        ),
+        params=HubCardSettingsUpdate,
+    )
+    async def settings_set_hub_cards(
+            self, params: HubCardSettingsUpdate, _ctx: dict | None = None):
+        """保存关闭卡片保留时长与输入防护；不重建 tracker，不丢已有会话状态。"""
+        return await set_hub_cards(self, params, deps=HubCardSettingsDeps(
+            err=Err,
+            ok=Ok,
+            sdk_error=SdkError,
+            input_guard_settings=_input_guard_settings,
+        ))
+
+    @ui.action(id="settings_set_explain_context",
+               label=tr("entry.settings_set_explain_context.name",
+                        default="保存复核上下文设置"))
+    @plugin_entry(
+        id="settings_set_explain_context",
+        name=tr("entry.settings_set_explain_context.name",
+                default="保存复核上下文设置"),
+        description=tr(
+            "entry.settings_set_explain_context.description",
+            default="支持 Claude Code 与 Codex：开启后只读 hook 指定转录尾部并定位"
+                    "当前调用，把你最近一条真实消息和 agent 调用前说明（各至多 500 字）"
+                    "发给复核模型；不保存、不缓存、不写盘。关闭时完全不读转录文件。",
+        ),
+        params=ExplainContextUpdate,
+    )
+    async def settings_set_explain_context(
+            self, params: ExplainContextUpdate | bool = False,
+            _ctx: dict | None = None):
+        """写 ``[agent_deskmate.approval].explain_include_context``。"""
+        return await set_explain_context(
+            self, params, deps=ExplainContextSettingsDeps(
+                explain_context_update=ExplainContextUpdate,
+                to_bool=_to_bool,
+                tr=tr,
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+            ))
+
+    @ui.action(id="settings_set_broadcast_review",
+               label=tr("entry.settings_set_broadcast_review.name",
+                        default="保存审查设置"))
+    @plugin_entry(
+        id="settings_set_broadcast_review",
+        name=tr("entry.settings_set_broadcast_review.name",
+                default="保存审查设置"),
+        description=tr(
+            "entry.settings_set_broadcast_review.description",
+            default="开着之后，【警告】和【提示】两档会先送你自己的模型问一句"
+                    "「这事值不值得说」，它认为不值一提的就不再播——日常那些"
+                    " agent 在自己项目里清理的消息大部分可以不用你一条条点过去。"
+                    "【严重】永远不送审，任何岔子一律照旧播。要填 API key 才能用。",
+        ),
+    )
+    async def settings_set_broadcast_review(self, enabled: bool = False,
+                                            _ctx: dict | None = None):
+        """写 ``[agent_deskmate.auto_review].enabled``（B11 的开关）。
+
+        **复用 auto_review 那一节，不另起一节**：两个功能共用同一个模型端点、
+        同一份 key。分成两节的后果是用户开了 B9 以为 B11 也跟着开
+        （或反过来），而面板要多解释一遍"这两个开关的关系"。
+
+        **没配 api_key 时不许开**：红线 3，零 key 只跑 L0。这时返回 Err
+        让面板说明原因，而不是保存成功、下一次静默不生效。
+
+        **这里不热改任何对象**：``_broadcast_reviewer`` 是每一轮
+        ``_poll_once`` 现读配置造的，所以写进配置就生效，没有
+        "配置写进去了、对象还是旧的"那种断层。
+        """
+        return await set_broadcast_review(
+            self, enabled, deps=BroadcastReviewSettingsDeps(
+                resolve_model_config=resolve_model_config,
+                auto_reviewer=AutoReviewer,
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+            ))
+
+    @ui.action(id="speak_test",
+               label=tr("entry.speak_test.name", default="让她念一句"))
+    @plugin_entry(
+        id="speak_test",
+        name=tr("entry.speak_test.name", default="让她念一句"),
+        description=tr(
+            "entry.speak_test.description",
+            default="把一段文字用她的声音念出来，同时发一条精确文字留底。"
+                    "用来验证语音链，也是唯一能推任意文本的入口。",
+        ),
+    )
+    async def speak_test(self, text: str = "", _ctx: dict | None = None):
+        """让她把 ``text`` 原样念出来（语音链调试入口）。
+
+        **为什么需要这个入口**：插件能自主触发的播报只有规则命中那条路，
+        而那条路的文本永远是「事件报告：<命令>」形状——指示会被包在里面、
+        处在 shell 命令的语法位置上，她合理地当成命令文本而非对她的指示。
+        所以「让她按预先的脚本说话」在这条路上做不到，必须有一个人能推
+        任意文本的口子。这就是那个口子。
+
+        走 ``broadcast.speak`` 的双通道（念 + 留底），不自己拼 push——
+        红线 1 的"推送只有一处出口"照样成立。
+
+        **冷却照算**：宿主前端有个连发 respond 会弄坏音频的 bug
+        （见 ``broadcast.RESPOND_COOLDOWN``），调试入口不例外。
+        被挡了就明说还差几秒，不假装发了。
+        """
+        return await run_speak_test(self, text, deps=SpeakTestDeps(
+            speak=speak,
+            source=SOURCE,
+            speak_test_max=SPEAK_TEST_MAX,
+            has_model_key=_has_model_key,
+            err=Err,
+            ok=Ok,
+            sdk_error=SdkError,
+        ))
+
+    # 暴露成 ui.action 是为了设置面板能一键调用（API 规定「A surface cannot
+    # call arbitrary entries」）。入口点 tab 仍可用——两个装饰器叠加，
+    # 不是替换。
+    @ui.action(id="hook_install", label=tr("entry.hook_install.name", default="连接 Claude Code"))
+    @plugin_entry(
+        id="hook_install",
+        name=tr("entry.hook_install.name", default="连接 Claude Code"),
+        description=tr(
+            "entry.hook_install.description",
+            default="把同桌猫接到 Claude Code 的审批请求、会话关闭状态、后台任务状态与键鼠接管防护上。"
+                    "审批与键鼠防护在插件失联时都会交还原生权限流程，不阻断、不爆红。",
+        ),
+    )
+    async def hook_install(self, confirm: bool = False,
+                           user_initiated: bool = False, **_):
+        """装配审批 hook。幂等：重复调用是替换，不会多出一条。
+
+        **只动 ``~/.claude/settings.json``**，写之前先备份到
+        ``<用户数据>/plugins/agent_deskmate/hook-backups/``，备份路径在返回值里。
+        别人的 hook 一概不碰。
+
+        自检不过就不写文件：装一条跑不起来的 command hook，等于让用户每次
+        权限请求都看一次报错，比不装更糟。
+        """
+        return await install_claude_hook(
+            self, deps=HookInstallDeps(
+                input_guard_version_supported=input_guard_version_supported,
+                claude_code_version=claude_code_version,
+                asyncio=asyncio,
+                install_hook=install_hook,
+                settings_path=settings_path,
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+            ),
+            confirm=confirm, user_initiated=user_initiated,
+        )
+
+    @ui.action(id="hook_uninstall", label=tr("entry.hook_uninstall.name", default="断开 Claude Code"))
+    @plugin_entry(
+        id="hook_uninstall",
+        name=tr("entry.hook_uninstall.name", default="断开 Claude Code"),
+        description=tr(
+            "entry.hook_uninstall.description",
+            default="只移除同桌猫接到 Claude Code 的审批、关闭状态、后台任务与键鼠防护连接，不改其他配置。",
+        ),
+    )
+    async def hook_uninstall(self, confirm: bool = False,
+                             user_initiated: bool = False, **_):
+        """卸载。同样只动 settings.json，先备份再写。"""
+        return await uninstall_claude_hook(
+            self, deps=HookUninstallDeps(
+                uninstall_hook=uninstall_hook,
+                settings_path=settings_path,
+                uninstall_config=uninstall_config,
+                codex_hooks_path=codex_hooks_path,
+                asyncio=asyncio,
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+            ),
+            confirm=confirm, user_initiated=user_initiated,
+        )
+
+    @ui.action(id="hook_manage_status",
+               label=tr("entry.hook_manage_status.name", default="Hook 安装状态"))
+    @plugin_entry(
+        id="hook_manage_status",
+        name=tr("entry.hook_manage_status.name", default="Hook 安装状态"),
+        description=tr("entry.hook_manage_status.description",
+                       default="只读列出 Claude Code 与 Codex 的 Hook 安装状态。"),
+    )
+    async def hook_manage_status(self, **_):
+        return await manage_hook_status(self, deps=self._hook_manage_deps())
+
+    @ui.action(id="hook_manage_save",
+               label=tr("entry.hook_manage_save.name", default="保存 Hook 选择"))
+    @plugin_entry(
+        id="hook_manage_save",
+        name=tr("entry.hook_manage_save.name", default="保存 Hook 选择"),
+        description=tr("entry.hook_manage_save.description",
+                       default="按面板选择安装或卸载 Claude Code 与 Codex Hook；只保存变化项。"),
+    )
+    async def hook_manage_save(self, claude_events: list[str] | None = None,
+                               codex: bool = False, confirm: bool = False,
+                               user_initiated: bool = False, **_):
+        return await manage_hook_save(
+            self, deps=self._hook_manage_deps(),
+            claude_events=list(claude_events or []), codex=codex is True,
+            confirm=confirm, user_initiated=user_initiated,
+        )
+
+    def _hook_manage_deps(self) -> HookManageDeps:
+        def cleanup(host: Any, *, claude_removed: bool):
+            return cleanup_runtime_files(host, deps=HookUninstallDeps(
+                uninstall_hook=uninstall_hook,
+                settings_path=settings_path,
+                uninstall_config=uninstall_config,
+                codex_hooks_path=codex_hooks_path,
+                asyncio=asyncio,
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+            ), claude_removed=claude_removed)
+        return HookManageDeps(
+            installed_hook_events=installed_hook_events,
+            install_hook=install_hook,
+            settings_path=settings_path,
+            codex_hook_status_of=codex_hook_status_of,
+            codex_hooks_path=codex_hooks_path,
+            cleanup_runtime_files=cleanup,
+            asyncio=asyncio,
+            err=Err,
+            ok=Ok,
+            sdk_error=SdkError,
+        )
+
+    # ── 5a-2：Codex 的审批 hook ──────────────────────────────────────────
+    #
+    # **为什么单独一对入口而不并进 hook_install**：CC 那边写的是
+    # `~/.claude/settings.json`（TOML/JSON 混着、按事件分组），Codex 这边写的是
+    # `~/.codex/hooks.json`（纯 JSON、handler 带 command + commandWindows 两个字段），
+    # 判据、备份、自检全都不同。合成一个入口就是两套判据共用一个名字。
+    #
+    # **装配并授信是一个动作**：Codex 对非 managed hook 要求授信（信任绑内容哈希），
+    # 但算法已从源码查明并在本机记录上验中。面板的确认框明确说会写
+    # `config.toml` 的授信记录，用户点确认就是把那次 `t` 的同意搬到产品里。
+    # 不使用 `--dangerously-bypass-hook-trust`——那是全局跳过，不是授信。
+
+    @ui.action(id="codex_hook_install",
+               label=tr("entry.codex_hook_install.name", default="装配并授信 Codex 审批 hook"))
+    @plugin_entry(
+        id="codex_hook_install",
+        name=tr("entry.codex_hook_install.name", default="装配并授信 Codex 审批 hook"),
+        description=tr(
+            "entry.codex_hook_install.description",
+            default="把审批中继合并进 Codex 的 ~/.codex/hooks.json（保留其他 hook，写之前先备份），"
+                    "同步中继脚本，并把这条 hook 写入 ~/.codex/config.toml 的授信记录。"
+                    "用户点一次「装配并授信」即可，不需要去 Codex 里按 t。",
+        ),
+    )
+    async def codex_hook_install(self, **kwargs):
+        """写 hooks.json + 同步中继 + 自检 +（用户明确请求时）写授信记录。
+
+        **自检不过就不写文件**：装一条跑不起来的 command hook，等于让用户每次
+        审批都看一次报错，比不装更糟（`hooksetup.install_hook` 同一条理由）。
+
+        ``trust=True`` 只在用户点击「装配并授信」时由面板传入。这不是后台
+        偷偷改信任：确认框明确说会写 config.toml 的授信记录，用户点确认
+        就是把 Codex 那次 `t` 的同意搬到产品里做一次。
+        """
+        return await install_codex_hook(
+            self, kwargs, deps=CodexHookInstallDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                installed_codex_relay_path=installed_codex_relay_path,
+                codex_relay_script_name=CODEX_RELAY_SCRIPT_NAME,
+                cc_relay_script_name=CC_RELAY_SCRIPT_NAME,
+                sync_relay=sync_relay,
+                relay_selfcheck=relay_selfcheck,
+                codex_hooks_path=codex_hooks_path,
+                write_config=write_config,
+                build_config=build_config,
+                trust_state=trust_state,
+                grant_trust=grant_trust,
+                asyncio=asyncio,
+            ))
+
+    @ui.action(id="codex_hook_status",
+               label=tr("entry.codex_hook_status.name", default="Codex 审批 hook 状态"))
+    @plugin_entry(
+        id="codex_hook_status",
+        name=tr("entry.codex_hook_status.name", default="Codex 审批 hook 状态"),
+        description=tr(
+            "entry.codex_hook_status.description",
+            default="只看不写：Codex 的审批 hook 装没装、中继脚本在不在、"
+                    "版本一致不一致。",
+        ),
+    )
+    async def codex_hook_status(self, **_):
+        """只读体检。面板是消费者，修的事归 `codex_hook_install`。"""
+        return await run_codex_hook_status(self, deps=CodexHookStatusDeps(
+            codex_hook_status_of=codex_hook_status_of,
+            codex_hooks_path=codex_hooks_path,
+            asyncio=asyncio,
+            err=Err,
+            ok=Ok,
+            sdk_error=SdkError,
+        ))
+
+    @ui.action(id="dsh_observer_status",
+               label=tr("entry.dsh_observer_status.name", default="DSH observer 状态"))
+    @plugin_entry(
+        id="dsh_observer_status",
+        name=tr("entry.dsh_observer_status.name", default="DSH observer 状态"),
+        description=tr(
+            "entry.dsh_observer_status.description",
+            default="只看不写：检测 DSH、当前 profile、observer 安装与配置状态；不返回 token 或配置正文。",
+        ),
+    )
+    async def dsh_observer_status(self, **_):
+        return Ok(await asyncio.to_thread(self._dsh_observer_status))
+
+    @ui.action(id="dsh_observer_install",
+               label=tr("entry.dsh_observer_install.name", default="安装并重启 DSH observer"))
+    @plugin_entry(
+        id="dsh_observer_install",
+        name=tr("entry.dsh_observer_install.name", default="安装并重启 DSH observer"),
+        timeout=180.0,
+        description=tr(
+            "entry.dsh_observer_install.description",
+            default="把同桌猫观察插件安装到当前 DSH profile、配对本机 token，备份配置并重启 DSH。会中断当前 DSH 应用；只允许用户在面板明确确认后执行。",
+        ),
+    )
+    async def dsh_observer_install(self, confirm: bool = False,
+                                   user_initiated: bool = False, **_):
+        call_chain = getattr(getattr(self, "ctx", None), "call_chain", None)
+        from_ui = getattr(getattr(call_chain, "origin", None), "kind", "") == "ui_action"
+        if not (confirm is True and user_initiated is True and from_ui):
+            return Err(SdkError("安装 DSH observer 需要用户在面板明确确认。", code="confirmation_required"))
+        try:
+            result = await asyncio.to_thread(
+                install_action, self,
+                user_initiated=True, confirm=True,
+            )
+        except Exception as exc:
+            self.logger.warning("DSH observer 安装失败：%s", type(exc).__name__)
+            return Err(SdkError("DSH observer 安装失败，请查看插件日志。", code="install_failed"))
+        if not result.get("ok"):
+            return Err(SdkError(
+                str(result.get("message") or "DSH observer 未完成配置。"),
+                code=str(result.get("reason") or "install_failed"),
+            ))
+        return Ok(result)
+
+    @ui.action(id="dsh_observer_uninstall",
+               label=tr("entry.dsh_observer_uninstall.name", default="卸载 DSH observer"))
+    @plugin_entry(
+        id="dsh_observer_uninstall",
+        name=tr("entry.dsh_observer_uninstall.name", default="卸载 DSH observer"),
+        timeout=180.0,
+        description=tr(
+            "entry.dsh_observer_uninstall.description",
+            default="通过 DSH 官方 CLI 移除 observer、清理配对配置并重启 DSH。会中断当前 DSH 应用；只允许用户在面板明确确认后执行。",
+        ),
+    )
+    async def dsh_observer_uninstall(self, confirm: bool = False,
+                                     user_initiated: bool = False, **_):
+        call_chain = getattr(getattr(self, "ctx", None), "call_chain", None)
+        from_ui = getattr(getattr(call_chain, "origin", None), "kind", "") == "ui_action"
+        if not (confirm is True and user_initiated is True and from_ui):
+            return Err(SdkError("卸载 DSH observer 需要用户在面板明确确认。", code="confirmation_required"))
+        try:
+            result = await asyncio.to_thread(
+                uninstall_action, self,
+                user_initiated=True, confirm=True,
+            )
+        except Exception as exc:
+            self.logger.warning("DSH observer 卸载失败：%s", type(exc).__name__)
+            return Err(SdkError("DSH observer 卸载失败，请查看插件日志。", code="uninstall_failed"))
+        if not result.get("ok"):
+            return Err(SdkError(
+                str(result.get("message") or "DSH observer 未完成卸载。"),
+                code=str(result.get("reason") or "uninstall_failed"),
+            ))
+        return Ok(result)
+
+    @ui.action(id="codex_hook_uninstall",
+               label=tr("entry.codex_hook_uninstall.name", default="卸载 Codex 审批 hook"))
+    @plugin_entry(
+        id="codex_hook_uninstall",
+        name=tr("entry.codex_hook_uninstall.name", default="卸载 Codex 审批 hook"),
+        description=tr(
+            "entry.codex_hook_uninstall.description",
+            default="从 Codex 的 ~/.codex/hooks.json 摘掉同桌猫的审批中继，并清理"
+                    "对应授信记录；其他 hook 与配置不动，写入前先备份。",
+        ),
+    )
+    async def codex_hook_uninstall(self, **_):
+        """卸载 Codex hook 与对应授信；只动我们自己的记录。"""
+        return await uninstall_codex_hook(self, deps=HookUninstallDeps(
+                uninstall_hook=uninstall_hook,
+                settings_path=settings_path,
+                uninstall_config=uninstall_config,
+                codex_hooks_path=codex_hooks_path,
+                asyncio=asyncio,
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+            ))
+
+    # ── 5b：模型建议 + 测试连接 ────────────────────────────────────────────
+
+    @ui.action(id="model_test", label=tr("entry.model_test.name", default="测试模型连接"))
+    @plugin_entry(
+        id="model_test",
+        name=tr("entry.model_test.name", default="测试模型连接"),
+        description=tr(
+            "entry.model_test.description",
+            default="向 [agent_deskmate.model] 配置的模型发一句最短的招呼，"
+                    "回显模型名与耗时。不发送任何命令或上下文。",
+        ),
+    )
+    async def model_test(self, **_):
+        """「测试连接」。只验证连通性，不碰任何审批状态。
+
+        刻意不发命令、不发上下文——连通性测试不需要那些，少发一点是一点。
+        """
+        return await test_model(self, deps=ModelTestDeps(
+            advisor_from_config=_advisor_from_config,
+            asyncio=asyncio,
+            err=Err,
+            ok=Ok,
+            sdk_error=SdkError,
+        ))
+
+    @ui.action(id="approval_authorize", label=tr("entry.approval_authorize.name",
+                                                 default="授权确认"))
+    @plugin_entry(
+        id="approval_authorize",
+        name=tr("entry.approval_authorize.name", default="授权确认"),
+        description=tr(
+            "entry.approval_authorize.description",
+            default="授权入口：弹出授权文案让用户确认（含「模型判断可能出错，"
+                    "决定由你授权并承担后果」）。用户点「确认授权」后才写入授权记录并"
+                    "审计。插件永不会自行调用它。",
+        ),
+    )
+    async def approval_authorize(self, scopes: str = "", confirm: bool = False,
+                                 _ctx: dict | None = None):
+        """授权确认。``confirm=False`` 只弹卡片，``confirm=True`` 才签字。
+
+        这是整个插件里**唯一**能打开 L1/L2 的路径。设计上它只能由用户在
+        授权卡上点按钮触发（``data-neko-action`` → 本入口 →
+        ``grant_authorization``），卡片的两个按钮都用
+        ``build_authorize_actions`` 显式带上 ``scopes``。
+
+        ⚠️ **2026-11-29：原来这里有两处与设计不符，都已修 / 已写明。**
+
+        1. **空 ``scopes`` 原来等于"授全部三档"**（``wanted = AUTH_SCOPES``），
+           而同一个函数几行之上就写着"不许默认放成全部，那是静默扩权"——
+           那条只挡住了"传了但不合法"，没挡住"什么都没传"。
+           现在空 ``scopes`` 一律报错：**要授权就得说清授什么**。
+           卡片路不受影响，它的按钮总是带显式 ``scopes``。
+        2. ``confirm=True`` 时**必须校验这次调用来自卡片**。``_ctx['card_id']``
+           是 SDK 规定的"从卡片进来"的凭据；缺少它时直接拒绝签字，不能只
+           打警告后继续授权。Hub 视图 ID 与聊天卡 ID 可以不同，因此只校验
+           凭据存在，不做字符串相等比较。
+        """
+        return await authorize(
+            self, scopes, confirm, _ctx, deps=ApprovalAuthorizeDeps(
+                auth_scopes=AUTH_SCOPES,
+                auth_scope_final_reply_cloud=AUTH_SCOPE_FINAL_REPLY_CLOUD,
+                authorization_headline=AUTHORIZATION_HEADLINE,
+                card_css=CARD_CSS,
+                build_authorize_html=build_authorize_html,
+                build_authorize_actions=build_authorize_actions,
+                build_result_html=build_result_html,
+                card_submission_error=CardSubmissionError,
+                asyncio=asyncio,
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+            ))
+
+    # ── 入口 ───────────────────────────────────────────────────────────────
+
+    @plugin_entry(
+        id="status",
+        name=tr("entry.status.name", default="插件状态"),
+        description=tr(
+            "entry.status.description",
+            default="返回同桌猫自身状态（运行时长 / 阶段 / 适配器就绪情况）。"
+                    "Agent 观测在后台每 3 秒轮询中进行，用 scan_now 可立即触发一次。",
+        ),
+        llm_result_fields=["status", "stage"],
+    )
+    async def status(self, **_) -> StatusReply:
+        """返回插件自身状态；不观测任何 Agent。
+
+        注意：这个入口本身不观测——观测在 ``watch_tick`` 的 3 秒 timer 里跑。
+        这句话容易读反，所以 i18n 文案里刻意写清了"观测在后台轮询中"。
+        """
+        return await build_status(self, deps=StatusDeps(
+            time=time,
+            asyncio=asyncio,
+            code_fingerprint=code_fingerprint,
+            source=SOURCE,
+            stage=STAGE,
+            status_reply=StatusReply,
+        ))
+
+    # 观测源的真实状态（B6）。老实现 status 里写死 "ready"，
+    # 那是**假状态**：用户看到 ready 就以为删除播报一定在，
+    # 而适配器可能压根没建起来（没配路径 / 路径不存在 / 库读不了）。
+    # 排查时假状态比没有状态更糟——它让人从错的方向开始查。
+    # 取值：not_started / unconfigured / path_missing / init_failed / ready，
+    # 以及运行时降级值（codex 的 ``format_unreadable``、opencode 的
+    # ``tool_calls_missing``）。
+    # 第三个源 codex_rollout（D 批，2026-11-29）：不配就是 unconfigured，
+    # 配了且目录存在才 ready。放在这里 status 入口才看得见它——不然用户在
+    # 面板上根本无法区分"没开 codex"和"codex 源坏了"。
+    # 第四个源 opencode_db（F 批，2026-11-29）：同上，另外它还有两个运行时
+    # 取值——``format_unreadable`` 没有（那是 codex 的），它的是
+    # ``tool_calls_missing``：opencode 低于 v2.4.0 时库里不落工具调用，
+    # 那条路产出 ≈0。不标出来用户只会看到"有开始有结束，不知道它动了什么"。
+    _ADAPTER_SOURCES = ("claude_code_transcript", "gateway_metadata",
+                        "codex_rollout", "opencode_db")
+
+    def _adapter_status(self) -> dict[str, str]:
+        """各观测源的当前状态。``_ensure_watchers`` 每次重建时刷新。"""
+        return {name: self._source_state.get(name, "not_started")
+                for name in self._ADAPTER_SOURCES}
+
+    def _hook_status(self) -> dict[str, Any]:
+        """审批 hook 装没装、装的是哪个端口。只读，不发起任何请求。"""
+        target = settings_path()
+        found = installed_hook(target, self.data_path())
+        script = (found or {}).get("script")
+        return {
+            "installed": found is not None,
+            "kind": (found or {}).get("kind"),
+            "settings_file": str(target),
+            "port": (found or {}).get("port"),
+            # 中继文件在不在也报出来：真机事故就是它被宿主清掉，
+            # 而症状只是"卡片不来"，不报这个字段用户查不到这一步。
+            "relay_file": script,
+            "relay_present": bool(script) and Path(script).is_file(),
+        }
+
+    def _model_status(self) -> dict[str, Any]:
+        """模型建议的状态。**刻意不含 api_key**——它不该出现在任何回显里。"""
+        advisor = getattr(self, "_advisor", None)
+        if advisor is None:
+            return {"enabled": False, "configured": False, "model": "",
+                    "protocol": "", "missing": "未初始化"}
+        try:
+            parts = urlsplit(advisor.base_url)
+            safe_base_url = urlunsplit((parts.scheme, parts.netloc.rsplit("@", 1)[-1],
+                                        parts.path, parts.query, parts.fragment))
+        except ValueError:
+            safe_base_url = ""
+        return {
+            "enabled": advisor.enabled,
+            "configured": advisor.configured(),
+            "model": advisor.model,
+            "protocol": advisor.protocol,
+            "base_url": safe_base_url,
+            "missing": advisor.missing(),
+        }
+
+    @plugin_entry(
+        id="dump_events",
+        name=tr("entry.dump_events.name", default="导出最近事件"),
+        description=tr(
+            "entry.dump_events.description",
+            default="读一次观测源，返回最近 N 条统一事件，用于确认解析是否正确。",
+        ),
+        llm_result_fields=["count", "events"],
+    )
+    async def dump_events(self, count: int = 10, **_) -> DumpEventsReply:
+        """一次性读两个观测源，返回最近 ``count`` 条统一事件。
+
+        刻意不做增量：这是给人确认"解析对不对劲"的入口，不是常驻轮询。
+        常驻轮询（M0-lite-4）用适配器的 offset / rowid 水位。
+        """
+        return await dump_events(self, count, deps=DumpEventsDeps(
+            watch_section=_watch_section,
+            expand=_expand,
+            asyncio=asyncio,
+            dump_events_reply=DumpEventsReply,
+        ))
+
+    @plugin_entry(
+        id="scan_now",
+        name=tr("entry.scan_now.name", default="立即扫描一次"),
+        description=tr(
+            "entry.scan_now.description",
+            default="同步读一次观测源并跑规则判定，返回事件数 / 命中数 / 预计播报数与规则分布。"
+                    "只读诊断，不发送任何播报。",
+        ),
+        llm_result_fields=["events_read", "hits", "broadcasts", "top_rules"],
+    )
+    async def scan_now(self, **_) -> ScanNowReply:
+        """立即跑一次「观测 + 规则判定」，但**不播报**。
+
+        常驻观测不在这里：它在 ``watch_tick`` 的 ``@timer_interval(3s)`` 里
+        （入口只在被调用时跑，靠入口做常驻观测等于没人调就完全不观测）。
+        这个入口是给真机调试用的——点一下就知道解析和规则对不对，
+        不用等 3 秒，也不用真往聊天窗里发消息。
+
+        读盘丢进线程：入口跑在 entry loop 里，阻塞它会拖慢同 loop 上的其它调用。
+        """
+        config = await self._plugin_config()
+        return await asyncio.to_thread(diagnose, config, log=self.logger)
+
+    @plugin_entry(
+        id="pending_list",
+        name=tr("entry.pending_list.name", default="审批待办"),
+        description=tr(
+            "entry.pending_list.description",
+            default="返回未决与已了结（未清理）的审批：会话、命令、建立时间、状态、"
+                    "decided_by。过期不删，保留一段时间供事后查。",
+        ),
+        llm_result_fields=["count", "pending"],
+    )
+    async def pending_list(self, limit: int = 50, **_) -> PendingListReply:
+        """审批待办清单。过期条目也在里面——它们正是"当时到底问过什么"的证据。"""
+        if self._approval is None:
+            return PendingListReply(count=0, pending=0, items=[])
+        items = self._approval.snapshot()[: max(1, min(int(limit), 200))]
+        pending = self._approval.undecided_count()
+        self.logger.info("pending_list：{} 条（其中未决 {}）", len(items), pending)
+        return PendingListReply(count=len(items), pending=pending, items=items)
+
+    @plugin_entry(
+        id="audit_list",
+        name=tr("entry.audit_list.name", default="审批审计"),
+        description=tr(
+            "entry.audit_list.description",
+            default="返回每次审批决定的审计：时间、命令、决定、decided_by"
+                    "（user/ai/expired）、模型、理由。附带纯文本便于导出。",
+        ),
+        llm_result_fields=["count"],
+    )
+    async def audit_list(self, limit: int = 100, **_) -> AuditListReply:
+        """审批审计。每次决定都写一条；text 字段可直接复制走。"""
+        if self._approval is None:
+            return AuditListReply(count=0, items=[], text="# 同桌猫审批审计（共 0 条）")
+        rows = self._approval.audit_rows()[: max(1, min(int(limit), 500))]
+        self.logger.info("audit_list：{} 条", len(rows))
+        return AuditListReply(count=len(rows), items=rows,
+                              text=self._approval.audit_text())
+
+    # ── 一次性读取（不走增量水位） ──────────────────────────────────────────
+
+    def _recent_transcript_events(self, projects_dir: Path, count: int) -> list[UnifiedEvent]:
+        """往回扫最近一个转录文件的末尾，解析出事件。"""
+        files = iter_transcript_files(projects_dir)
+        if not files:
+            self.logger.info("转录目录下没有 jsonl：{}", projects_dir)
+            return []
+        newest = files[0]
+        size = newest.stat().st_size
+        self.logger.info("转录 tail：{} 末尾 {} 字节",
+                         newest.name, min(size, TRANSCRIPT_TAIL_BYTES))
+        return _scan_transcript_tail(projects_dir, count)
+
+    def _recent_gateway_events(self, db_path: Path, count: int) -> list[UnifiedEvent]:
+        """按 rowid 取最后 count 行（一次性，不动常驻水位）。"""
+        events = _scan_gateway_tail(db_path, count)
+        self.logger.info("网关账本：取回 {} 条", len(events))
+        return events
