@@ -140,6 +140,8 @@ _IMAGE_PLACEHOLDER_RE = re.compile(
     re.I,
 )
 _PLACEHOLDER_CONTENT_RE = re.compile(r"<placeholder_content\b[^>]*/>", re.I)
+_PASTED_CONTENT_RE = re.compile(
+    r"<pasted_content\b[^>]*>.*?</pasted_content\s*>", re.S | re.I)
 
 
 def _clean_user_display_text(value: Any) -> str:
@@ -150,6 +152,8 @@ def _clean_user_display_text(value: Any) -> str:
     text = re.sub(r"<task-notification\b[^>]*>.*$", "", text, flags=re.S | re.I)
     text = _IMAGE_PLACEHOLDER_RE.sub("", text)
     text = _PLACEHOLDER_CONTENT_RE.sub("", text)
+    text = _PASTED_CONTENT_RE.sub("", text)
+    text = re.sub(r"<pasted_content\b[^>]*>.*$", "", text, flags=re.S | re.I)
     return re.sub(r"\s+", " ", text).strip()
 
 

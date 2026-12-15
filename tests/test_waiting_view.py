@@ -294,14 +294,13 @@ def test_status_wording_comes_from_the_light(light, expected) -> None:
 
 
 def test_scrollbar_and_badge_layout_cannot_feed_back_into_each_other() -> None:
-    """根层不预留滚动条空位；徽标不许被挤换行，避免布局死循环。"""
+    """根层预留滚动条空位；徽标不许被挤换行，避免布局死循环。"""
     assert "overflow-y: auto" in WAITING_CSS
     root_rule = re.search(r"html,\s*body\s*\{([^}]*)\}", WAITING_CSS)
     assert root_rule is not None
     assert "margin: 0" in root_rule.group(1)
     assert "padding: 0" in root_rule.group(1)
-    assert "scrollbar-gutter: auto" in root_rule.group(1)
-    assert "scrollbar-gutter: stable" not in root_rule.group(1)
+    assert "scrollbar-gutter: stable" in root_rule.group(1)
     badge_rule = re.search(r"\.badge\s*\{([^}]*)\}", WAITING_CSS)
     assert badge_rule is not None
     assert "white-space: nowrap" in badge_rule.group(1)

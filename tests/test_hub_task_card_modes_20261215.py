@@ -113,7 +113,9 @@ def test_running_without_open_tool_uses_lead_then_honest_fallback() -> None:
 
 def test_goal_and_action_are_cleaned_and_specific() -> None:
     session = _state()
-    session.intent_user_task = '检查一下 <placeholder_content id="7fd0aafb" />'
+    session.intent_user_task = (
+        '检查一下 <placeholder_content id="7fd0aafb" /> '
+        '<pasted_content id="7fd7">private pasted body</pasted_content>')
     session.intent_agent_lead = "我会先检查 Hub 渲染入口，再补回归测试。"
     session.open_actions = {"a": ("Bash", time.time())}
     card = session_cards(
@@ -121,6 +123,8 @@ def test_goal_and_action_are_cleaned_and_specific() -> None:
     markup = build_waiting_html(WaitingState(cards=(card,), notices=()))
     assert "检查一下" in markup
     assert "placeholder_content" not in markup
+    assert "pasted_content" not in markup
+    assert "private pasted body" not in markup
     assert "检查 Hub 渲染入口" in markup
     assert "执行命令 · Bash" not in markup
 

@@ -16,7 +16,6 @@ import struct
 import subprocess
 import threading
 import time
-import winreg
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -170,6 +169,7 @@ def _default_find_processes(name: str) -> list[dict[str, Any]]:
 def _registry_install_roots() -> list[Path]:
     if os.name != "nt":
         return []
+    import winreg
     roots: list[Path] = []
     for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
         for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):

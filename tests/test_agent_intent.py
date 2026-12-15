@@ -280,6 +280,21 @@ def test_claude_intent_strips_self_closing_placeholder_content() -> None:
     assert claude_record_intent(record) == ("检查一下", "")
 
 
+def test_claude_intent_strips_pasted_content_envelope() -> None:
+    record = {
+        "type": "user",
+        "message": {"content": (
+            '检查一下 <pasted_content id="7fd7">private pasted body</pasted_content>'
+        )},
+    }
+    assert claude_record_intent(record) == ("检查一下", "")
+    unclosed = {
+        "type": "user",
+        "message": {"content": '检查一下 <pasted_content id="7fd7">private body'},
+    }
+    assert claude_record_intent(unclosed) == ("检查一下", "")
+
+
 def test_claude_intent_keeps_real_text_beside_synthetic_envelopes() -> None:
     record = {
         "type": "user",
