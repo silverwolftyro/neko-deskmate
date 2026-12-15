@@ -9,7 +9,7 @@
 6. critical/extreme 危险操作经 ApprovalGateway.submit 建告警，普通命令不建，根盘/删除只存分类不存路径
 7. Hub 无会话卡仍红警置顶、ack action、普通 dismiss 不影响
 8. panel danger attention
-9. relay 本地拒绝各分支上报安全字段，失联 spool + stderr 不含原文
+9. relay 不再拥有本地拒绝、告警或 spool 入口；失联静默
 
 全部基于产品代码现有接口，不改产品代码。
 """
@@ -665,50 +665,26 @@ class TestPanelDangerAttention:
 # 9. relay local denial branches report security fields, no raw text
 # ---------------------------------------------------------------------------
 
-class TestRelayLocalDenialSecurityReporting:
-    """本地拒绝各分支都上报安全字段；失联时 spool + stderr 不含原文。"""
+class TestRelayHasNoLocalDecisionSurface:
+    """安全告警只能由插件产生，驻留 Hook 不持有拒绝或告警能力。"""
 
-    def test_local_denial_emit_alert_fields(self, tmp_path: Path):
-        spool = tmp_path / "alerts.jsonl"
-        with patch.object(relay_mod, "__file__", str(tmp_path / "input_guard_relay.py")):
-            with patch.object(relay_mod, "SECURITY_ALERT_SPOOL_FILENAME", spool.name):
-                with patch.object(relay_mod, "SECURITY_ALERT_PATH", "/hook/security-alert"):
-                    with patch.object(relay_mod, "_post", return_value=None):
-                        with patch.object(relay_mod, "_token", return_value="tok"):
-                            status = relay_mod._report_local_denial(
-                                "9999", "tok",
-                                {"agent": "claude-code", "tool_name": "Bash"},
-                                sa.REASON_DETECTOR_UNAVAILABLE,
-                            )
-        assert status in ("direct", "spooled", "failed")
-        if status == "spooled":
-            rows, _ = read_spool(spool)
-            assert len(rows) == 1
-            assert rows[0]["source"] == sa.SOURCE_RELAY
-            assert rows[0]["reason_code"] == sa.REASON_DETECTOR_UNAVAILABLE
-            assert rows[0]["severity"] == "critical"
-            dumped = json.dumps(rows[0])
-            assert "rm -rf" not in dumped
+    def test_no_local_alert_or_deny_entrypoints(self):
+        for name in (
+            "_report_local_denial", "_fallback_deny", "_local_deny",
+            "build_relay_alert", "append_spool", "SECURITY_ALERT_PATH",
+        ):
+            assert not hasattr(relay_mod, name)
 
-    def test_stderr_has_no_raw_text_on_spool_failure(self):
-        captured: list = []
-
-        def fake_stderr(msg):
-            captured.append(msg)
-
-        with patch.object(relay_mod, "_stderr", fake_stderr):
-            with patch.object(relay_mod, "build_relay_alert", side_effect=RuntimeError("boom")):
-                status = relay_mod._report_local_denial(
-                    "9999", "tok", {"agent": "x"}, sa.REASON_LOCAL_ERROR)
-        assert status == "failed"
-        assert any("安全告警" in m for m in captured)
-        assert all("rm -rf" not in m for m in captured)
-        assert all("password" not in m.lower() for m in captured)
-
-    def test_fallback_deny_does_not_leak_raw_input(self):
-        result = relay_mod._fallback_deny("输入防护不可用")
-        assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
-        assert "tool_input" not in json.dumps(result)
+    def test_offline_route_is_silent_and_does_not_post(self):
+        with patch.object(relay_mod, "_alive", return_value=False), \
+                patch.object(relay_mod, "_post") as post:
+            result = relay_mod._route("9999", "tok", {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "echo private"},
+            })
+        assert result == {}
+        post.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

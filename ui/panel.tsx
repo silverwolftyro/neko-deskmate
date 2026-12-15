@@ -13,8 +13,8 @@ import {
   PasswordInput,
   Select,
   Stack,
-  StatCard,
   StatusBadge,
+  StatCard,
   Switch,
   Tabs,
   Text,
@@ -61,24 +61,6 @@ type CodexHookStatus = {
   script?: string
   reason?: string
   trust?: "trusted" | "untrusted" | "unknown"
-}
-
-/**
- * ``codex_hook_install`` 的返回。``trust`` 是精确探测的授信状态；
- * ``requires_restart`` 为真表示运行中的 Codex 持有旧配置快照，
- * 下次启动才加载这条授信。
- */
-type CodexInstallResult = {
-  installed?: boolean
-  config_file?: string
-  backup?: string | null
-  relay_file?: string
-  port?: number
-  trust?: "trusted" | "untrusted" | "unknown"
-  trust_config_file?: string
-  trust_backup?: string | null
-  requires_restart?: boolean
-  message?: string
 }
 
 /** 七个 state → 色调。与 ``codex_hooksetup.status`` 的返回值一一对应。 */
@@ -199,6 +181,13 @@ type DeskmateState = {
     closed_session_clear_seconds?: number
     closed_unknown_seconds?: number
     background_silence_seconds?: number
+    hub_intent_mode?: string
+    hub_tool_name_mode?: string
+    hub_detail_natural?: boolean
+    hub_detail_stage?: boolean
+    hub_detail_concise?: boolean
+    hub_recent_behavior?: boolean
+    hub_task_card_mode?: string
     input_guard_enabled?: boolean
     input_guard_timeout_seconds?: number
     input_guard_active_lease_seconds?: number
@@ -211,6 +200,25 @@ type DeskmateState = {
   recent?: LogItem[]
   agents?: AgentRow[]
   agent_summary?: Record<string, number>
+  external_events?: {
+    queued?: number
+    capacity?: number
+    received?: number
+    dropped?: number
+    last_received_at?: number
+  }
+  dsh_observer?: {
+    state?: string
+    detected?: boolean
+    profile?: string
+    profile_inferred?: boolean
+    version?: string
+    installed?: boolean
+    configured?: boolean
+    restart_required?: boolean
+    reason?: string
+    message?: string
+  }
 }
 
 const TONE_OF: Record<string, Tone> = {
@@ -246,14 +254,14 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   const t = props.t
   const state = props.state || {}
   const running = !!state.running
-  const hook = state.hook || {}
-  const receivedRequest = !!state.onboarding?.received_request
   const attention = state.attention || []
   const sessions = state.sessions || []
   const recent = state.recent || []
   const roots = state.roots || []
   const agents = state.agents || []
   const summary = state.agent_summary || {}
+  const externalEvents = state.external_events || {}
+  const dshObserver = state.dsh_observer || {}
   // 磁盘上真实存在的会话数（绕开事件流水线单独盘的）。
   // 与上面的 ``sessions``（流水线读到的）是两回事，空状态文案要靠它区分。
   const diskSessions = agents.reduce(
@@ -280,9 +288,9 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   const [probing, setProbing] = useLocalState("probing", false)
   const [sendingTestCard, setSendingTestCard] = useState(false)
   const [authorizing, setAuthorizing] = useState(false)
-  // Tabs 的 activeId 是受控的：状态页的「去声明」要能把它切到设置页。
-  // （原来用 querySelector 猜 data-neko-tab，Tabs 没这个属性，点了没反应。）
-  const [tab, setTab] = useLocalState("tabs:deskmate", "status")
+  const [installingDsh, setInstallingDsh] = useState(false)
+  const [uninstallingDsh, setUninstallingDsh] = useState(false)
+  const [tab, setTab] = useState("status")
   // 模型连接表单。
   const [savingModel, setSavingModel] = useLocalState("saving_model", false)
   const [testingModel, setTestingModel] = useLocalState("testing_model", false)
@@ -310,6 +318,10 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   const [backgroundSilenceDraft, setBackgroundSilenceDraft] = useLocalState(
     "background_silence_draft",
     String(state.notifications?.background_silence_seconds ?? 1800),
+  )
+  const [hubTaskCardModeDraft, setHubTaskCardModeDraft] = useLocalState(
+    "hub_task_card_mode_draft",
+    state.notifications?.hub_task_card_mode || "minimal",
   )
   const [inputGuardEnabledDraft, setInputGuardEnabledDraft] = useLocalState(
     "input_guard_enabled_draft",
@@ -342,11 +354,12 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     "codex_trust_pending",
     false,
   )
-  const [installingCodex, setInstallingCodex] = useLocalState(
-    "installing_codex",
-    false,
-  )
-  const [uninstallingCodex, setUninstallingCodex] = useState(false)
+  const [hookInventory, setHookInventory] = useState<any>(null)
+  const [installedClaudeHooks, setInstalledClaudeHooks] = useState<string[]>([])
+  const [installedCodexHook, setInstalledCodexHook] = useState(false)
+  const [selectedClaudeHooks, setSelectedClaudeHooks] = useState<string[]>([])
+  const [selectedCodexHook, setSelectedCodexHook] = useState(false)
+  const [savingHooks, setSavingHooks] = useState(false)
 
   const loadCodexStatus = async () => {
     if (!hasAction("codex_hook_status")) return
@@ -366,11 +379,64 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     }
   }
 
+  const loadHookInventory = async () => {
+    if (!hasAction("hook_manage_status")) return
+    try {
+      const res: any = await props.api.call("hook_manage_status", {}, {})
+      setHookInventory(res)
+      const installedClaude = Array.isArray(res?.claude?.installed) ? res.claude.installed : []
+      const installedCodex = res?.codex?.installed === true
+      setInstalledClaudeHooks(installedClaude)
+      setInstalledCodexHook(installedCodex)
+      setSelectedClaudeHooks(installedClaude)
+      setSelectedCodexHook(installedCodex)
+    } catch {
+      setHookInventory(null)
+    }
+  }
+
+  const onSaveHooks = async () => {
+    const ok = await confirm({
+      title: t("panel.hook.manage_save_title", { defaultValue: "应用 Hook 设置" }),
+      message: t("panel.hook.manage_save_message", {
+        defaultValue:
+          "启用的连接会安装，停用的连接会卸载；只修改同桌猫自己的条目，写入前先备份。重启对应 Agent 后生效。",
+      }),
+      confirmLabel: t("panel.hook.manage_save", { defaultValue: "保存并应用" }),
+    })
+    if (!ok) return
+    setSavingHooks(true)
+    try {
+      await props.api.call(
+        "hook_manage_save",
+        {
+          claude_events: selectedClaudeHooks,
+          codex: selectedCodexHook,
+          confirm: true,
+          user_initiated: true,
+        },
+        { userInitiated: true, timeoutMs: 200_000 },
+      )
+      await props.api.refresh()
+      await loadHookInventory()
+      await loadCodexStatus()
+      toast.success(t("panel.hook.manage_saved", { defaultValue: "Hook 设置已保存，重启对应 Agent 后生效。" }))
+    } catch (err: any) {
+      toast.error(installErrorText(err, running))
+    } finally {
+      setSavingHooks(false)
+    }
+  }
+
   // ``running`` 进 deps：面板常在插件启动前就挂上了，那一次问不到；
   // 插件起来了要再问一遍，否则这张卡要等手动刷新才出现。
   useEffect(() => {
     loadCodexStatus()
   }, [running])
+
+  useEffect(() => {
+    if (tab === "hooks") void loadHookInventory()
+  }, [tab, running])
 
   useEffect(() => {
     setClosedUserExitDraft(String(state.notifications?.closed_user_exit_seconds ?? 15))
@@ -424,102 +490,65 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     }
   }
 
-  const onInstallHook = async () => {
+  const onInstallDsh = async () => {
     const ok = await confirm({
-      title: "连接 Claude Code",
-      message:
-        "会写入 Claude Code 的 ~/.claude/settings.json（写之前先备份），" +
-        "连接审批请求、会话关闭状态与后台任务状态。重启 Claude Code 后生效；" +
-        "插件没启动时会交还给 Claude Code 原生权限弹窗，不会卡住你。",
-      confirmLabel: "连接",
-    })
-    if (!ok) return
-    try {
-      const res = await props.api.call(
-        "hook_install",
-        {},
-        { userInitiated: true },
-      )
-      await props.api.refresh()
-      const msg =
-        res && typeof res === "object" && "message" in res
-          ? String((res as any).message)
-          : "已连接。重启 Claude Code 后生效。"
-      toast.success(msg)
-    } catch (err: any) {
-      toast.error(installErrorText(err, running))
-    }
-  }
-
-  // Codex 那条与 CC 那条是两套文件、两套授信门，按钮并排放：
-  // 用户要同时开着两个 agent 时，不该猜"装配"到底装的是哪个。
-  const onInstallCodex = async () => {
-    const ok = await confirm({
-      title: "装配并授信 Codex hook",
-      message:
-        "会合并进 Codex 的 ~/.codex/hooks.json（保留其他 hook，写之前先备份）、" +
-        "同步中继脚本，并把这条 hook 写入 ~/.codex/config.toml 的授信记录。" +
-        "点确认就等于在插件里明确授信，不需要再去 Codex 里按 t。",
-      confirmLabel: "装配并授信",
-    })
-    if (!ok) return
-    setInstallingCodex(true)
-    try {
-      const res: any = await props.api.call(
-        "codex_hook_install",
-        { trust: true },
-        { userInitiated: true },
-      )
-      await props.api.refresh()
-      await loadCodexStatus()
-      if (res && typeof res === "object" && res.trust === "untrusted") {
-        setCodexTrustPending(true)
-      }
-      const msg =
-        res && typeof res === "object" && "message" in res
-          ? String(res.message)
-          : "已装配并授信。Codex 需要审批的动作会先来问你。"
-      toast.success(msg)
-    } catch (err: any) {
-      toast.error(installErrorText(err, running))
-    } finally {
-      setInstallingCodex(false)
-    }
-  }
-
-  const onUninstallCodex = async () => {
-    const ok = await confirm({
-      title: t("panel.codex.uninstall_title", {
-        defaultValue: "卸载 Codex 审批 hook",
-      }),
-      message: t("panel.codex.uninstall_confirm", {
+      title: t("panel.dsh.confirm_title", { defaultValue: "安装并重启 DSH" }),
+      message: t("panel.dsh.confirm_message", {
         defaultValue:
-          "只会移除同桌猫的 hook 和与之匹配的授信记录；其他 hook 和设置都会保留。"
-          + "修改前会备份，重启 Codex 后生效。",
+          "会调用 DSH 官方 CLI 安装 observer、配对 token、备份当前 profile 配置，并重启 DSH。"
+          + "当前 DSH 应用会中断；不会读取或展示会话正文。",
       }),
-      confirmLabel: t("panel.codex.uninstall", { defaultValue: "卸载" }),
+      confirmLabel: t("panel.dsh.install", { defaultValue: "安装并重启" }),
     })
     if (!ok) return
-    setUninstallingCodex(true)
+    setInstallingDsh(true)
     try {
       const res: any = await props.api.call(
-        "codex_hook_uninstall",
-        {},
-        { userInitiated: true },
+        "dsh_observer_install",
+        { confirm: true, user_initiated: true },
+        { userInitiated: true, timeoutMs: 200_000 },
       )
       await props.api.refresh()
-      await loadCodexStatus()
       const msg =
         res && typeof res === "object" && "message" in res
           ? String(res.message)
-          : t("panel.codex.uninstalled", {
-              defaultValue: "已卸载同桌猫的 Codex 审批 hook，请重启 Codex。",
-            })
+          : "DSH observer 已配置；请用真实任务验证。"
       toast.success(msg)
     } catch (err: any) {
-      toast.error(String(err && err.message ? err.message : err))
+      toast.error(installErrorText(err, running))
     } finally {
-      setUninstallingCodex(false)
+      setInstallingDsh(false)
+    }
+  }
+
+  const onUninstallDsh = async () => {
+    const ok = await confirm({
+      title: t("panel.dsh.uninstall_title", { defaultValue: "卸载 DSH observer" }),
+      message: t("panel.dsh.uninstall_message", {
+        defaultValue:
+          "会调用 DSH 官方 CLI 移除 observer、清理配对配置与本地 bundle，并重启 DSH。"
+          + "当前 DSH 应用会中断；备份会保留，其他插件配置不动。",
+      }),
+      confirmLabel: t("panel.dsh.uninstall", { defaultValue: "卸载并重启" }),
+    })
+    if (!ok) return
+    setUninstallingDsh(true)
+    try {
+      const res: any = await props.api.call(
+        "dsh_observer_uninstall",
+        { confirm: true, user_initiated: true },
+        { userInitiated: true, timeoutMs: 200_000 },
+      )
+      await props.api.refresh()
+      const msg =
+        res && typeof res === "object" && "message" in res
+          ? String(res.message)
+          : "DSH observer 已卸载。"
+      toast.success(msg)
+    } catch (err: any) {
+      toast.error(installErrorText(err, running))
+    } finally {
+      setUninstallingDsh(false)
     }
   }
 
@@ -688,6 +717,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
           input_guard_timeout_seconds: inputTimeout,
           input_guard_active_lease_seconds: inputLease,
           input_guard_emergency_backend: "off",
+          hub_task_card_mode: hubTaskCardModeDraft,
         },
         { userInitiated: true },
       )
@@ -810,48 +840,6 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     />
   )
 
-  const hookTone: Tone = hook.state === "ok" ? "success" : toneOf(hook.tone)
-  const hookStatusLabel = (item?: HookState) => {
-    if (!item || item.state === "service_down") {
-      return t("panel.hook.unknown", { defaultValue: "无法检查" })
-    }
-    if (item.state === "ok") {
-      return t("panel.hook.connected", { defaultValue: "已连接" })
-    }
-    if (item.state === "missing") {
-      return t("panel.hook.missing", { defaultValue: "未连接" })
-    }
-    return t("panel.hook.reconnect_required", { defaultValue: "需重连" })
-  }
-  const claudeHookRows = [
-    {
-      key: "approval",
-      label: t("panel.hook.connection.approval", { defaultValue: "审批请求" }),
-      event: "PermissionRequest",
-      health: hook,
-    },
-    {
-      key: "session_end",
-      label: t("panel.hook.connection.session_end", { defaultValue: "会话关闭" }),
-      event: "SessionEnd",
-      health: hook.session_end,
-    },
-    {
-      key: "stop",
-      label: t("panel.hook.connection.stop", { defaultValue: "后台任务状态" }),
-      event: "Stop",
-      health: hook.stop,
-    },
-    {
-      key: "input_guard",
-      label: t("panel.hook.connection.input_guard", { defaultValue: "键鼠接管防护" }),
-      event: "PreToolUse",
-      health: hook.input_guard,
-    },
-  ]
-  const claudeHooksNeedAttention = claudeHookRows.some(
-    (row) => !row.health || row.health.state !== "ok",
-  )
   // Codex 的体检是异步问来的，没问到就不渲染这张卡——
   // 摆一个"需要装配"在那儿，等于拿猜测当事实（红线 3 的同一条理由）。
   const codexState = codexStatus ? codexStatus.state || "" : ""
@@ -861,43 +849,11 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   const cards = (
     <Grid cols={2}>
       <StatCard
-        label={t("panel.card.approval", { defaultValue: "审批功能" })}
-        value={
-          <StatusBadge
-            tone={hookTone}
-            label={
-              hook.state === "ok"
-                ? t("panel.hook.ok", { defaultValue: "已连接" })
-                : t("panel.hook.broken", { defaultValue: "需要装配" })
-            }
-          />
-        }
-      />
-      {/* 上面那张是 Claude Code 的。两个 agent 各有一条审批路，
-          并排放才不会让人以为"审批功能"那一格把两个都代表了。 */}
-      {hasAction("codex_hook_status") && codexStatus ? (
-        <StatCard
-          label={t("panel.codex.card", { defaultValue: "Codex 审批" })}
-          value={
-            <StatusBadge
-              tone={codexTone}
-              label={t("panel.codex.state." + codexState, {
-                defaultValue: "还没查到",
-              })}
-            />
-          }
-        />
-      ) : null}
-      <StatCard
         label={t("panel.card.roots", { defaultValue: "高危归因" })}
         value={
           <StatusBadge
             tone={roots.length > 0 ? "success" : "warning"}
-            label={
-              roots.length > 0
-                ? "已声明 " + roots.length + " 个目录"
-                : "未声明"
-            }
+            label={roots.length > 0 ? "已声明 " + roots.length + " 个目录" : "未声明"}
           />
         }
       />
@@ -914,40 +870,12 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
 
   const actionRow = (
     <Inline gap="sm">
-      {hasAction("hook_install") && claudeHooksNeedAttention ? (
-        <Button tone="primary" onClick={onInstallHook} disabled={!running}>
-          连接 / 修复 Claude Code
-        </Button>
-      ) : null}
-      {/* Codex 那条并排：两个 agent 各写一个文件、各有一道授信门，
-          分成两个按钮，用户才不用猜"装配"装的是哪一个。
-          体检还没问到（状态为空）时照样显示——置灰的理由是插件没在跑，
-          与 CC 那条同一条规矩。 */}
-      {hasAction("codex_hook_install") &&
-      (codexState !== "ready" || codexStatus.trust !== "trusted") ? (
-        <Button
-          tone="primary"
-          onClick={onInstallCodex}
-          disabled={!running || installingCodex || uninstallingCodex}
-        >
-          {installingCodex
-            ? t("panel.codex.installing", { defaultValue: "装配中…" })
-            : t("panel.codex.install", { defaultValue: "装配并授信" })}
-        </Button>
-      ) : null}
       {roots.length === 0 ? (
-        <Button
-          tone="primary"
-          onClick={() => {
-            setTab("settings")
-          }}
-        >
+        <Button onClick={() => { setTab("settings") }}>
           {t("panel.action.declare", { defaultValue: "去声明" })}
         </Button>
       ) : null}
-      <RefreshButton
-        label={t("panel.action.refresh", { defaultValue: "刷新" })}
-      />
+      <RefreshButton label={t("panel.action.refresh", { defaultValue: "刷新" })} />
     </Inline>
   )
 
@@ -963,38 +891,38 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
       case "not_configured":
         return t("panel.codex.hint.not_configured", {
           defaultValue:
-            "Codex 的审批现在只用它自己的弹窗，插件看不见也拦不住。"
-            + "点上面的「装配并授信」，文件我们写，你不用自己建。",
+            "Codex 的审批现在只用它自己的弹窗，N.E.K.O 还看不到。"
+            + "勾选上方「审批连接」并保存，即可完成安装和本机授信。",
         })
       case "unreadable":
         return t("panel.codex.hint.unreadable", {
           defaultValue:
-            "配置文件不是合法 JSON，插件已备份并拒绝覆盖。先修复或移走这份"
-            + "损坏配置，再点「装配并授信」；其他 hook 不会被删。",
+            "Codex 的配置文件格式有误，插件已备份并停止覆盖，避免破坏其他设置。"
+            + "请先修复或移走损坏的配置，再回到这里保存；同桌猫不会删除其他 Hook。",
         })
       case "missing_script":
         return t("panel.codex.hint.missing_script", {
           defaultValue:
-            "配置文件指着的中继脚本不在了（可能是清理工具删的）。"
-            + "点「装配并授信」更新我们这条 hook，不用自己动手。",
+            "配置中记录的中继脚本已丢失，可能是清理工具移除了它。"
+            + "勾选上方「审批连接」并保存，即可重新安装。",
         })
       case "missing_source":
         return t("panel.codex.hint.missing_source", {
           defaultValue:
-            "插件目录里没有中继源码，这次装得不完整。重装或更新插件，"
-            + "然后再点「装配并授信」。",
+            "插件目录里缺少审批中继文件，说明这次安装不完整。"
+            + "请先重装或更新插件，再回到这里保存。",
         })
       case "outdated":
         return t("panel.codex.hint.outdated", {
           defaultValue:
-            "配置文件指着的中继还是旧版，下一次审批会拿旧协议说话。"
-            + "点「装配并授信」更新成现在这份。",
+            "配置指向的审批中继还是旧版，可能无法正确处理新的审批请求。"
+            + "勾选上方「审批连接」并保存，即可更新。",
         })
       case "selfcheck_failed":
         return t("panel.codex.hint.selfcheck_failed", {
           defaultValue:
-            "中继在，但它自己跑不过自检。先翻「日志」页看是哪一句；"
-            + "不行就点「装配并授信」更新我们这条 hook。",
+            "审批中继文件存在，但自检没有通过。可以先到「日志」页查看原因；"
+            + "也可以在下方重新勾选并保存，尝试修复。",
         })
       default:
         return t("panel.codex.hint.unknown", {
@@ -1034,16 +962,6 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
             })}
           </Text>
         ) : null}
-        {hasAction("codex_hook_uninstall") && codexStatus.config_file ? (
-          <Button
-            onClick={onUninstallCodex}
-            disabled={!running || uninstallingCodex || installingCodex}
-          >
-            {uninstallingCodex
-              ? t("panel.codex.uninstalling", { defaultValue: "卸载中…" })
-              : t("panel.codex.uninstall", { defaultValue: "卸载" })}
-          </Button>
-        ) : null}
         {/* 未授信必须留在屏幕上，不能只在装配成功的那枚 toast 里亮一秒。
             **判据是精确探测出来的 `trust`**：key 存在但 hash 不同也算未授信。
             `unknown`（读不到 config.toml）不提示：没有证据就说人家没授信，
@@ -1053,8 +971,8 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
             tone="info"
             message={t("panel.codex.needs_trust", {
               defaultValue:
-                "这条 hook 还没授信。点上面的「装配并授信」即可，"
-                + "不需要去 Codex 里按 t。运行中的 Codex 下次启动加载。",
+                "连接文件已安装，但 Codex 还没有信任它。保持上方「审批连接」为勾选并保存，"
+                + "同桌猫会自动完成本机授信，不需要你手动编辑配置。",
             })}
           />
         ) : null}
@@ -1069,80 +987,11 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     </Card>
   ) : null
 
-  const hookReady = hook.state === "ok" || codexStatus?.state === "ready"
-  const onboardingCard = (
-    <Card title={t("panel.onboarding.title", { defaultValue: "三步开始使用" })}>
-      <Stack gap="sm">
-        <Text>
-          {t("panel.onboarding.hint", {
-            defaultValue: "先确认插件在运行、审批连接已就绪，再让 Agent 触发一次真实审批。",
-          })}
-        </Text>
-        <Inline gap="sm">
-          <StatusBadge
-            tone={running ? "success" : "warning"}
-            label={running
-              ? t("panel.onboarding.done", { defaultValue: "已完成" })
-              : t("panel.onboarding.todo", { defaultValue: "待完成" })}
-          />
-          <Text>{t("panel.onboarding.step_running", { defaultValue: "插件已启动" })}</Text>
-        </Inline>
-        <Text>
-          {t("panel.onboarding.step_running_hint", {
-            defaultValue: "没在运行时，先去插件管理器启动同桌猫。",
-          })}
-        </Text>
-        <Inline gap="sm">
-          <StatusBadge
-            tone={hookReady ? "success" : "warning"}
-            label={hookReady
-              ? t("panel.onboarding.done", { defaultValue: "已完成" })
-              : t("panel.onboarding.todo", { defaultValue: "待完成" })}
-          />
-          <Text>{t("panel.onboarding.step_hook", { defaultValue: "审批连接已就绪" })}</Text>
-        </Inline>
-        <Text>
-          {t("panel.onboarding.step_hook_hint", {
-            defaultValue: "点上面的连接按钮；Codex 需要另外授权并重启。",
-          })}
-        </Text>
-        <Inline gap="sm">
-          <StatusBadge
-            tone={receivedRequest ? "success" : "warning"}
-            label={receivedRequest
-              ? t("panel.onboarding.done", { defaultValue: "已完成" })
-              : t("panel.onboarding.todo", { defaultValue: "待完成" })}
-          />
-          <Text>{t("panel.onboarding.step_request", { defaultValue: "已收到一次真实审批" })}</Text>
-        </Inline>
-        <Text>
-          {t("panel.onboarding.step_request_hint", {
-            defaultValue: "让 Agent 触发一次普通权限请求；测试卡不算真实审批。",
-          })}
-        </Text>
-        {hasAction("onboarding_test_card") ? (
-          <Button onClick={onSendTestCard} disabled={!running || sendingTestCard}>
-            {sendingTestCard
-              ? t("panel.onboarding.sending", { defaultValue: "发送中…" })
-              : t("panel.onboarding.send_test", { defaultValue: "弹一张测试卡" })}
-          </Button>
-        ) : null}
-        <Text>
-          {t("panel.onboarding.test_note", {
-            defaultValue: "测试卡只验证聊天卡能否弹出，不代表 Agent 审批链路已经打通；重载插件后，真实审批计数会重置。",
-          })}
-        </Text>
-      </Stack>
-    </Card>
-  )
-
   const statusTab = (
     <Stack gap="md">
       {statusStrip}
-      {onboardingCard}
       {cards}
       {actionRow}
-      {codexCard}
       {agents.length > 0 ? (
         <Card title={t("panel.card.agents", { defaultValue: "本机 Agent" })}>
           <Stack gap="sm">
@@ -1172,7 +1021,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
                 {t("panel.agents.summary_caveat", {
                   defaultValue:
                     "「完整观测」只说明这个 agent 的记录读得到、结构也够出审批卡；"
-                    + "其中 Codex 的审批还要 hook 装好才连得上，见上面「Codex 审批 hook」。",
+                    + "其中 Codex 的审批还要在「Hook 管理」里启用并保存，才会送到你面前。",
                 })}
               </Text>
             ) : null}
@@ -1239,6 +1088,41 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
           </Stack>
         </Card>
       ) : null}
+      <Card title={t("panel.external_events.title", { defaultValue: "外部 Agent 事件入口" })}>
+        <Stack gap="sm">
+          <Text>
+            {t("panel.external_events.hint", {
+              defaultValue:
+                "DSH 等观察插件通过本机回环入口投递安全事实；这里只显示计数，不显示事件正文。",
+            })}
+          </Text>
+          <Text>
+            {t("panel.external_events.counts", {
+              defaultValue: "本次启动已接收 {received} 条，丢弃 {dropped} 条，队列 {queued} / {capacity}",
+              received: String(externalEvents.received || 0),
+              dropped: String(externalEvents.dropped || 0),
+              queued: String(externalEvents.queued || 0),
+              capacity: String(externalEvents.capacity || 0),
+            })}
+          </Text>
+          <Text>
+            {t("panel.external_events.last_seen", {
+              defaultValue: "最近接收：{time}",
+              time: externalEvents.last_received_at
+                ? whenText(externalEvents.last_received_at)
+                : t("panel.external_events.never", { defaultValue: "尚未收到" }),
+            })}
+          </Text>
+          {(externalEvents.dropped || 0) > 0 ? (
+            <Text>
+              {t("panel.external_events.drop_hint", {
+                defaultValue:
+                  "丢弃表示该条观察事实未进入状态机；插件不会补播旧状态。持续增长时请检查 sidecar 与插件日志。",
+              })}
+            </Text>
+          ) : null}
+        </Stack>
+      </Card>
       <Text>
         {t("panel.status.idle_hint", {
           defaultValue: "不响是正常的——它只在你需要决定时开口。",
@@ -1294,32 +1178,218 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
     </Stack>
   )
 
-  const claudeHooksCard = (
-    <Card title={t("panel.settings.claude_hooks", { defaultValue: "Claude Code Hook 连接" })}>
+  // ── Hook 管理页 ─────────────────────────────────────────────────────
+  const hookItems: Array<{
+    id: string
+    label: string
+    description: string
+    group: "core" | "advanced"
+  }> = [
+    {
+      id: "PermissionRequest",
+      label: t("panel.hook.event.permission", { defaultValue: "审批请求" }),
+      description: t("panel.hook.event.permission_help", { defaultValue: "Claude Code 询问权限时，把请求交给你确认。" }),
+      group: "core",
+    },
+    {
+      id: "SessionEnd",
+      label: t("panel.hook.event.session_end", { defaultValue: "会话结束" }),
+      description: t("panel.hook.event.session_end_help", { defaultValue: "会话结束时同步卡片状态。" }),
+      group: "core",
+    },
+    {
+      id: "Stop",
+      label: t("panel.hook.event.stop", { defaultValue: "本轮任务结束" }),
+      description: t("panel.hook.event.stop_help", { defaultValue: "一轮工作结束时更新卡片。" }),
+      group: "core",
+    },
+    {
+      id: "UserPromptSubmit",
+      label: t("panel.hook.event.prompt", { defaultValue: "新任务开始" }),
+      description: t("panel.hook.event.prompt_help", { defaultValue: "你发来新任务时，恢复这张会话卡。" }),
+      group: "core",
+    },
+    {
+      id: "PreToolUse",
+      label: t("panel.hook.event.pre_tool", { defaultValue: "工具执行前提醒" }),
+      description: t("panel.hook.event.pre_tool_help", { defaultValue: "检测到真实键鼠接管时提醒你；不会阻断操作。" }),
+      group: "advanced",
+    },
+    {
+      id: "PreSkillShellCommand",
+      label: t("panel.hook.event.pre_skill", { defaultValue: "技能命令执行前提醒" }),
+      description: t("panel.hook.event.pre_skill_help", { defaultValue: "对技能启动的命令做同样检查；不会阻断。" }),
+      group: "advanced",
+    },
+    {
+      id: "PostToolUse",
+      label: t("panel.hook.event.post_tool", { defaultValue: "工具完成状态" }),
+      description: t("panel.hook.event.post_tool_help", { defaultValue: "工具完成后更新正在进行的动作。" }),
+      group: "advanced",
+    },
+    {
+      id: "PostToolUseFailure",
+      label: t("panel.hook.event.post_failure", { defaultValue: "工具失败状态" }),
+      description: t("panel.hook.event.post_failure_help", { defaultValue: "工具失败时及时更新卡片。" }),
+      group: "advanced",
+    },
+  ]
+  const hookItemStatus = (item: typeof hookItems[number]) => {
+    if (!hookInventory) return { label: t("panel.hook.checking", { defaultValue: "检查中…" }), tone: "default" as Tone }
+    const installed = installedClaudeHooks.includes(item.id)
+    const selected = selectedClaudeHooks.includes(item.id)
+    const currentLabel = installed
+      ? t("panel.hook.installed", { defaultValue: "已连接" })
+      : t("panel.hook.not_installed", { defaultValue: "未连接" })
+    if (selected !== installed) {
+      const pendingLabel = selected
+        ? t("panel.hook.pending_enable", { defaultValue: "待启用" })
+        : t("panel.hook.pending_disable", { defaultValue: "待停用" })
+      return { label: currentLabel + " · " + pendingLabel, tone: "info" as Tone }
+    }
+    return { label: currentLabel, tone: installed ? "success" as Tone : "default" as Tone }
+  }
+  const renderHookItem = (item: typeof hookItems[number]) => {
+    const status = hookItemStatus(item)
+    return (
+      <Stack key={item.id} gap="sm">
+        <Inline gap="sm">
+          <Switch
+            checked={selectedClaudeHooks.includes(item.id)}
+            onChange={(checked: boolean) => setSelectedClaudeHooks((current) =>
+              checked ? [...current, item.id] : current.filter((id) => id !== item.id))}
+            label={item.label}
+            disabled={!running || !hookInventory}
+          />
+          <StatusBadge tone={status.tone} label={status.label} />
+        </Inline>
+        <Text>{item.description}</Text>
+      </Stack>
+    )
+  }
+  const codexSelectedStatus = !hookInventory
+    ? { label: t("panel.hook.checking", { defaultValue: "检查中…" }), tone: "default" as Tone }
+    : selectedCodexHook !== installedCodexHook
+      ? {
+          label: (installedCodexHook
+            ? t("panel.hook.installed", { defaultValue: "已连接" })
+            : t("panel.hook.not_installed", { defaultValue: "未连接" }))
+            + " · "
+            + (selectedCodexHook
+              ? t("panel.hook.pending_enable", { defaultValue: "待启用" })
+              : t("panel.hook.pending_disable", { defaultValue: "待停用" })),
+          tone: "info" as Tone,
+        }
+      : installedCodexHook
+        ? { label: t("panel.hook.installed", { defaultValue: "已连接" }), tone: "success" as Tone }
+        : { label: t("panel.hook.not_installed", { defaultValue: "未连接" }), tone: "default" as Tone }
+  const dshConnectionStatus = dshObserver.configured
+    ? { label: t("panel.dsh.connected", { defaultValue: "已连接" }), tone: "success" as Tone }
+    : dshObserver.state === "blocked"
+      ? { label: t("panel.dsh.needs_attention", { defaultValue: "需处理" }), tone: "warning" as Tone }
+      : dshObserver.detected
+        ? { label: t("panel.dsh.not_connected", { defaultValue: "未连接" }), tone: "default" as Tone }
+        : { label: t("panel.dsh.unavailable", { defaultValue: "未检测到" }), tone: "default" as Tone }
+  const hooksTab = (
+    <Card title={t("panel.hook.manage_title", { defaultValue: "Hook 连接管理" })}>
       <Stack gap="sm">
-        {claudeHookRows.map((row) => (
-          <Inline key={row.key} gap="sm">
-            <Text>{row.label}</Text>
-            <StatusBadge
-              tone={row.health?.state === "ok" ? "success" : toneOf(row.health?.tone)}
-              label={hookStatusLabel(row.health)}
-            />
-            <Text>{row.event}</Text>
-          </Inline>
-        ))}
         <Text>
-          {t("panel.settings.claude_hooks_help", {
-            defaultValue:
-              "三条 Hook 分别负责审批请求、会话关闭与后台任务状态。已连接时也可以重连；重连会先备份 settings.json，重启 Claude Code 后生效。",
+          {t("panel.hook.manage_hint", {
+            defaultValue: "按需启用连接。修改后点「保存并应用」，再重启对应 Agent。",
           })}
         </Text>
-        {hasAction("hook_install") ? (
-          <Button onClick={onInstallHook} disabled={!running}>
-            {claudeHooksNeedAttention
-              ? t("panel.hook.connect_or_repair", { defaultValue: "连接 / 修复 Claude Code" })
-              : t("panel.hook.reconnect", { defaultValue: "重新连接 Claude Code" })}
-          </Button>
-        ) : null}
+        <Accordion id="deskmate-hooks-claude-core" title={t("panel.hook.group.claude_core", { defaultValue: "Claude Code · 基本连接" })} open>
+          <Stack gap="sm">
+            {hookItems.filter((item) => item.group === "core").map(renderHookItem)}
+            {hasAction("onboarding_test_card") ? (
+              <Button onClick={onSendTestCard} disabled={!running || sendingTestCard}>
+                {sendingTestCard
+                  ? t("panel.onboarding.sending", { defaultValue: "发送中…" })
+                  : t("panel.onboarding.send_test", { defaultValue: "弹一张测试卡" })}
+              </Button>
+            ) : null}
+            <Text>
+              {t("panel.onboarding.test_note", {
+                defaultValue: "测试卡只验证聊天卡能否弹出，不代表 Agent 审批链路已经打通。",
+              })}
+            </Text>
+          </Stack>
+        </Accordion>
+        <Accordion id="deskmate-hooks-claude-advanced" title={t("panel.hook.group.claude_advanced", { defaultValue: "Claude Code · 状态与提醒" })}>
+          <Stack gap="sm">
+            {hookItems.filter((item) => item.group === "advanced").map(renderHookItem)}
+          </Stack>
+        </Accordion>
+        <Accordion id="deskmate-hooks-codex" title={t("panel.hook.group.codex", { defaultValue: "Codex · 审批连接" })} open>
+          <Stack gap="sm">
+            <Inline gap="sm">
+              <Switch
+                checked={selectedCodexHook}
+                onChange={setSelectedCodexHook}
+                label={t("panel.hook.event.codex", { defaultValue: "审批连接" })}
+                disabled={!running || !hookInventory}
+              />
+              <StatusBadge tone={codexSelectedStatus.tone} label={codexSelectedStatus.label} />
+            </Inline>
+            <Text>
+              {t("panel.hook.event.codex_help", {
+                defaultValue: "让 Codex 的审批请求出现在 N.E.K.O，由你决定允许或拒绝。首次启用会自动完成本机授信。",
+              })}
+            </Text>
+            {codexCard}
+          </Stack>
+        </Accordion>
+        <Accordion id="deskmate-hooks-dsh" title={t("panel.hook.group.dsh", { defaultValue: "DeepSeek Harness · 观察连接" })} open={!dshObserver.configured}>
+          <Stack gap="sm">
+            <Inline gap="sm">
+              <Text>{t("panel.dsh.connection", { defaultValue: "观察连接" })}</Text>
+              <StatusBadge tone={dshConnectionStatus.tone} label={dshConnectionStatus.label} />
+            </Inline>
+            <Text>
+              {t("panel.dsh.hint", {
+                defaultValue: "把 DSH 的真实任务接入同桌猫；安装器会调用官方 CLI、配对 token、备份配置并重启 DSH。",
+              })}
+            </Text>
+            {dshObserver.profile ? (
+              <Text>
+                {t("panel.dsh.profile", { defaultValue: "当前 profile：{profile}", profile: dshObserver.profile })}
+              </Text>
+            ) : null}
+            {dshObserver.version ? (
+              <Text>
+                {t("panel.dsh.version", { defaultValue: "DSH 版本：{version}", version: dshObserver.version })}
+              </Text>
+            ) : null}
+            <Inline gap="sm">
+              {hasAction("dsh_observer_install") && !dshObserver.configured ? (
+                <Button
+                  tone="primary"
+                  onClick={onInstallDsh}
+                  disabled={!running || installingDsh || uninstallingDsh || !dshObserver.detected || dshObserver.state === "blocked"}
+                >
+                  {installingDsh
+                    ? t("panel.dsh.installing", { defaultValue: "正在安装并重启 DSH…" })
+                    : t("panel.dsh.install", { defaultValue: "安装并重启 DSH" })}
+                </Button>
+              ) : null}
+              {hasAction("dsh_observer_uninstall") && dshObserver.configured ? (
+                <Button
+                  onClick={onUninstallDsh}
+                  disabled={!running || installingDsh || uninstallingDsh}
+                >
+                  {uninstallingDsh
+                    ? t("panel.dsh.uninstalling", { defaultValue: "正在卸载并重启 DSH…" })
+                    : t("panel.dsh.uninstall", { defaultValue: "卸载 DSH observer" })}
+                </Button>
+              ) : null}
+            </Inline>
+          </Stack>
+        </Accordion>
+        <Button tone="primary" onClick={onSaveHooks} disabled={!running || savingHooks || !hookInventory}>
+          {savingHooks
+            ? t("panel.hook.manage_saving", { defaultValue: "正在保存…" })
+            : t("panel.hook.manage_save", { defaultValue: "保存并应用" })}
+        </Button>
       </Stack>
     </Card>
   )
@@ -1327,7 +1397,6 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   // ── 设置页 ─────────────────────────────────────────────────────────────
   const settingsTab = (
     <Stack gap="md">
-      {claudeHooksCard}
       <Card title={t("panel.settings.notifications", { defaultValue: "通知与播报" })}>
         <Stack gap="sm">
           <Inline gap="sm">
@@ -1487,6 +1556,22 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
                 defaultValue: "超时后只标记“后台状态未确认”并提供手动确认，不会自动结束会话；0 表示不标记超时。",
               })}
             </Text>
+            <Field
+              label={t("panel.settings.hub_task_card_mode", { defaultValue: "Hub 卡片模式" })}
+              help={t("panel.settings.hub_task_card_mode_help", {
+                defaultValue: "极简保留当前三行卡；任务树在同一卡片上增加可展开的子代理信息。",
+              })}
+            >
+              <Select
+                value={hubTaskCardModeDraft}
+                disabled={!running || savingHubCards}
+                options={[
+                  { label: t("panel.settings.hub_task_card_mode.minimal", { defaultValue: "极简（推荐）" }), value: "minimal" },
+                  { label: t("panel.settings.hub_task_card_mode.tree", { defaultValue: "任务树" }), value: "tree" },
+                ]}
+                onChange={(value: string) => setHubTaskCardModeDraft(value)}
+              />
+            </Field>
             <Switch
               checked={inputGuardEnabledDraft}
               label={t("panel.settings.input_guard_enabled", { defaultValue: "启用键鼠接管防护" })}
@@ -1513,7 +1598,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
             </Field>
             <Text>
               {t("panel.settings.input_guard_help", {
-                defaultValue: "命中后在执行前拦截并要求当场单次授权；超时拒绝并停止本轮。可信 F11 急停尚未获政策批准，当前只能撤销后续授权，不能硬停外部进程。",
+                defaultValue: "命中后在执行前要求当场单次授权；超时或失联不阻断，交还 Claude Code 原生权限流程。可信 F11 急停尚未获政策批准，当前只能撤销后续授权，不能硬停外部进程。",
               })}
             </Text>
             <Button
@@ -1566,7 +1651,7 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
                 >
                   <Input
                     value={modelBaseUrl}
-                    placeholder="https://api.deepseek.com"
+                    placeholder="https://provider.example/v1"
                     disabled={!running || savingModel}
                     onChange={(value: string) => setModelBaseUrl(value)}
                   />
@@ -1731,10 +1816,6 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
   const onAttentionAction = async (item: AttentionItem) => {
     if (item.action === "approval_authorize") {
       await onRequestAuthorization(item.action_scopes || "auto_review")
-    } else if (item.action === "hook_install") {
-      await onInstallHook()
-    } else if (item.action === "codex_hook_install") {
-      await onInstallCodex()
     }
   }
 
@@ -1750,24 +1831,6 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
           {authorizing
             ? t("panel.settings.saving", { defaultValue: "保存中…" })
             : t("panel.action.authorize", { defaultValue: "去签字" })}
-        </Button>
-      )
-    }
-    if (item.action === "hook_install") {
-      return (
-        <Button tone="primary" disabled={!running} onClick={() => onAttentionAction(item)}>
-          {t("panel.action.install", { defaultValue: "连接" })}
-        </Button>
-      )
-    }
-    if (item.action === "codex_hook_install") {
-      return (
-        <Button
-          tone="primary"
-          disabled={!running || installingCodex || uninstallingCodex}
-          onClick={() => onAttentionAction(item)}
-        >
-          {t("panel.codex.install", { defaultValue: "装配并授信" })}
         </Button>
       )
     }
@@ -1877,6 +1940,11 @@ export default function DeskmatePanel(props: PluginSurfaceProps<DeskmateState>) 
             id: "status",
             label: t("panel.tab.status", { defaultValue: "状态" }),
             content: statusTab,
+          },
+          {
+            id: "hooks",
+            label: t("panel.tab.hooks", { defaultValue: "Hook 管理" }),
+            content: hooksTab,
           },
           {
             id: "settings",

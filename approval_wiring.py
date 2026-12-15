@@ -104,6 +104,7 @@ def start_approval_service(host: Any, config: dict[str, Any], deps: ApprovalServ
         session_end_handler=host._on_agent_session_end,
         stop_handler=lambda agent, session, status, tasks, crons: host._stop_queue.put(
             (agent, session, status, tasks, crons, deps.time.time())),
+        agent_event_handler=getattr(host, "_on_agent_observation_event", None),
         input_guard=host._input_guard,
         security_alerts=host._security_alerts,
         timeout_seconds=max(1.0, timeout),

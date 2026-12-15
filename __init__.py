@@ -27,11 +27,11 @@ import json
 import os
 import queue
 import subprocess
+import threading
 import time
 from collections import OrderedDict, deque
 from concurrent.futures import Future as Future
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -131,6 +131,18 @@ from .approval_card_runtime import (
     create_approval_card,
     settle_approval_card,
 )
+from .approval_contracts import (
+    DEFAULT_RETENTION_SECONDS as DEFAULT_RETENTION_SECONDS,
+)
+from .approval_contracts import (
+    DEFAULT_TIMEOUT_SECONDS as DEFAULT_TIMEOUT_SECONDS,
+)
+from .approval_contracts import (
+    HOOK_TIMEOUT_SECONDS as HOOK_TIMEOUT_SECONDS,
+)
+from .approval_contracts import (
+    HOOKS_DEFAULT_PORT as HOOKS_DEFAULT_PORT,
+)
 from .approval_decide_runtime import ApprovalDecideDeps, decide_approval
 from .approval_explanation import ApprovalExplanationDeps, build_approval_explanation
 from .approval_wiring import ApprovalServiceDeps, start_approval_service
@@ -147,9 +159,6 @@ from .broadcast import (
 from .broadcast_review_settings import BroadcastReviewSettingsDeps, set_broadcast_review
 from .broadcast_speak_settings import BroadcastSpeakSettingsDeps, set_speak
 from .card_advice import CardAdviceDeps, advice_for_card
-from .codex_hook_install import CodexHookInstallDeps, install_codex_hook
-from .codex_hook_status_runtime import CodexHookStatusDeps
-from .codex_hook_status_runtime import codex_hook_status as run_codex_hook_status
 from .codex_hooksetup import (
     CC_RELAY_SCRIPT_NAME,
     CODEX_RELAY_SCRIPT_NAME,
@@ -201,7 +210,12 @@ from .configuration import (  # noqa: F401
     _expand,
     _explain_context_enabled,
     _has_model_key,
+    _hub_card_mode,
     _hub_card_retention,
+    _hub_detail_options,
+    _hub_intent_mode,
+    _hub_recent_behavior,
+    _hub_tool_name_mode,
     _input_guard_settings,
     _mine_roots,
     _normalize_root,
@@ -226,9 +240,7 @@ from .configuration import (
 )
 from .delivery import (
     MAX_PENDING_PUSHES,
-    _NoticeJob,
     _prune_pending_jobs,
-    _PushJob,
     job_sort_key,
     trim_pending_overflow,
 )
@@ -245,11 +257,18 @@ from .delivery import (
     _deliver_notice as _deliver_notice,
 )
 from .delivery import (
+    _NoticeJob as _NoticeJob,
+)
+from .delivery import (
+    _PushJob as _PushJob,
+)
+from .delivery import (
     _should_speak as _should_speak,
 )
 from .delivery import (
     _speak_notice as _speak_notice,
 )
+from .dsh_setup import dsh_status, install_action, uninstall_action
 from .dump_events_runtime import DumpEventsDeps, dump_events
 from .event_order import EventOrderBuffer
 from .events import (
@@ -258,6 +277,9 @@ from .events import (
     UnifiedEvent,
     attribute,
     delegated_server,
+)
+from .events import (
+    EVENT_TOOL_USE as EVENT_TOOL_USE,
 )
 from .events import EVENT_TURN_END as EVENT_TURN_END
 from .explain_context_settings import ExplainContextSettingsDeps, set_explain_context
@@ -280,15 +302,27 @@ from .gated import (
 )
 from .guard_actions import (
     GuardActionDeps,
+    ack_input,
     ack_security_alert,
     decide_input,
     revoke_input,
 )
-from .hook_install_runtime import HookInstallDeps, install_claude_hook
-from .hook_uninstall_runtime import (
+from .hook_lifecycle import (
+    CodexHookInstallDeps,
+    CodexHookStatusDeps,
+    HookInstallDeps,
+    HookManageDeps,
     HookUninstallDeps,
+    cleanup_runtime_files,
+    install_claude_hook,
+    install_codex_hook,
+    manage_hook_save,
+    manage_hook_status,
     uninstall_claude_hook,
     uninstall_codex_hook,
+)
+from .hook_lifecycle import (
+    codex_hook_status as run_codex_hook_status,
 )
 from .hookhealth import (
     OUTDATED,
@@ -313,6 +347,7 @@ from .hooksetup import (
     input_guard_version_supported,
     install_hook,
     installed_hook,
+    installed_hook_events,
     relay_matches,
     settings_path,
     source_relay_path,
@@ -331,6 +366,7 @@ from .hub_actions import (
     restore_card,
     restore_cards,
     toggle_card,
+    toggle_subagents,
 )
 from .hub_card_settings import HubCardSettingsDeps, set_hub_cards
 from .input_control_guard import InputControlGuard
@@ -352,13 +388,31 @@ from .model_connection_settings import ModelConnectionSettingsDeps, set_model_co
 from .model_test_runtime import ModelTestDeps, test_model
 from .notification_settings import NotificationSettingsDeps, set_notifications
 from .observation_pipeline import ObservationDeps, run_observation_pipeline
+from .observation_policy import should_observe_workspace
 from .observation_wiring import WatcherDeps, ensure_watchers
 from .onboarding_card_runtime import OnboardingCardDeps, create_onboarding_card
 from .panel_agent_snapshot import PanelAgentSnapshotDeps, panel_agent_snapshot
 from .panel_context_runtime import PanelContextDeps, load_panel_context
 from .panel_hook_health import PanelHookHealthDeps, panel_hook_health
 from .panel_state import build_panel_state
-from .progress import ROLE_BOUNDARY, ROLE_WAITING, signal_from_event
+from .progress import signal_from_event
+from .project_advisor import (
+    TOOL_DESCRIPTION as ADVISOR_TOOL_DESCRIPTION,
+)
+from .project_advisor import (
+    TOOL_NAME as ADVISOR_TOOL_NAME,
+)
+from .project_advisor import (
+    TOOL_PARAMETERS as ADVISOR_TOOL_PARAMETERS,
+)
+from .project_advisor import (
+    TOOL_TIMEOUT as ADVISOR_TOOL_TIMEOUT,
+)
+from .project_advisor import (
+    ProjectContextProvider,
+    empty_advisor_snapshot,
+    validate_advisor_request,
+)
 from .rules import (
     RULE_DELETE,
     Coalescer,
@@ -367,7 +421,6 @@ from .rules import (
     evaluate_delete_segments,
     evaluate_failure,
     evaluate_transcript_error,
-    merge_multi_delete,
 )
 from .security_alert import (
     SECURITY_ALERT_SPOOL_FILENAME,
@@ -413,6 +466,8 @@ from .waiting_view import (
     HUB_RESTORE_CARD_ENTRY,
     HUB_SNOOZE_SECONDS,
     HUB_TOGGLE_ENTRY,
+    HUB_TOGGLE_SUBS_ENTRY,
+    INPUT_GUARD_ACK_ENTRY,
     INPUT_GUARD_DECIDE_ENTRY,
     INPUT_GUARD_REVOKE_ENTRY,
     MAX_SESSIONS,
@@ -436,7 +491,7 @@ from .waiting_view import (
 )
 from .waiting_view_runtime import WaitingViewDeps, sync_waiting_view
 from .warncount import COUNTS_FILENAME
-from .watch_state import WatchStateDeps, reset_watch_state
+from .watch_state import AGENT_EVENT_QUEUE_MAX, WatchStateDeps, reset_watch_state
 
 PENDING_COMPLETIONS_FILENAME = "pending-completions.json"
 
@@ -506,17 +561,6 @@ SCAN_SAMPLE_LIMIT = 3
 # 不记账的话同一会话每分钟又被"释放"一次。取两小时是留足余量，
 # 超时的条目对释放早就没有意义了（动作要么已闭环、要么已作废）。
 GATE_RELEASE_MEMORY_SECONDS = 7200.0
-
-# 审批中继默认端口。装进 Claude Code settings 的那条 command hook 用它，
-# 改它之后必须重跑 hook_install，否则中继还在打旧端口（启动时会核对并报警）。
-HOOKS_DEFAULT_PORT = 48921
-# Claude Code 的 hook 超时（官方默认 600s）。我们的到期时间必须明显小于它，
-# 否则我们还没到期宿主先断开，pending 永远等不到标记。
-HOOK_TIMEOUT_SECONDS = 600
-# 审批默认到期：hook 600s 前 30 秒。只标记 expired，不发任何决定。
-DEFAULT_TIMEOUT_SECONDS = 570.0
-DEFAULT_RETENTION_SECONDS = 3600.0
-
 
 def code_fingerprint(plugin_dir: Any) -> str:
     """当前加载的代码指纹。规格 §17.6：用户在插件管理器里看不出跑的是哪一版。
@@ -887,6 +931,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         self.logger = self.file_logger
         self._started_at: float | None = None
         self._watch_lock = asyncio.Lock()
+        self._observation_lock = threading.Lock()
         self._watch_paths: dict[str, str] | None = None
         self._transcript_adapter: ClaudeCodeAdapter | None = None
         self._gateway_adapter: GatewayAdapter | None = None
@@ -900,9 +945,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
         # ``_waiting_view_id`` 是当前那个视图的 id；None 表示没有。
         self._waiting_signature: tuple | None = None
         self._waiting_view_id: str | None = None
+        self._waiting_refreshed_at: float = 0.0
         # 纯展示层关闭 / 忽视；不写 tracker、不抑制通知，插件重载即清空。
         self._hub_dismissals: dict[tuple[str, str], HubDismissal] = {}
         self._hub_card_open: dict[tuple[str, str], bool] = {}
+        self._hub_subs_open: dict[tuple[str, str], bool] = {}
         # 最近几条通知，喂 AgentHUD 任务卡的"最近发生"那一块。
         # **只存 Notice**（detail 本来就是类别级、不含命令行），不存命令原文。
         self._recent_notices: deque = deque(maxlen=5)
@@ -1014,6 +1061,87 @@ class AgentDeskmatePlugin(NekoPluginBase):
             "source": SOURCE,
             "stage": STAGE,
         })
+
+    def _on_agent_observation_event(self, event: UnifiedEvent) -> bool:
+        """Accept one sidecar fact; reject instead of accumulating without bound."""
+        now = time.time()
+        lock = getattr(self, "_agent_event_lock", None)
+        if lock is None:
+            self._agent_event_received = getattr(self, "_agent_event_received", 0) + 1
+        else:
+            with lock:
+                self._agent_event_received += 1
+        if str(getattr(event, "event_id", "") or "").startswith("claude-code:hook:"):
+            if lock is None:
+                self._hook_events_received = getattr(self, "_hook_events_received", 0) + 1
+            else:
+                with lock:
+                    self._hook_events_received = getattr(self, "_hook_events_received", 0) + 1
+        try:
+            self._agent_event_queue.put_nowait((event, now))
+        except queue.Full:
+            if lock is None:
+                self._agent_event_dropped = getattr(self, "_agent_event_dropped", 0) + 1
+                last_drop = getattr(self, "_agent_event_last_drop_log", 0.0)
+                self._agent_event_last_drop_log = now
+            else:
+                with lock:
+                    self._agent_event_dropped += 1
+                    last_drop = self._agent_event_last_drop_log
+                    self._agent_event_last_drop_log = now
+            if now - last_drop >= 30.0:
+                capacity = getattr(self._agent_event_queue, "maxsize", 0)
+                self.logger.warning(
+                    "外部 Agent 事件队列已满（容量 %d），丢弃本条观察事件",
+                    capacity if capacity > 0 else AGENT_EVENT_QUEUE_MAX,
+                )
+            return False
+        if lock is None:
+            self._agent_event_last_received_at = now
+        else:
+            with lock:
+                self._agent_event_last_received_at = now
+        return True
+
+    def _external_event_status(self) -> dict[str, int]:
+        """Metadata-only sidecar intake health for the status entry."""
+        lock = getattr(self, "_agent_event_lock", None)
+        if lock is None:
+            received = int(getattr(self, "_agent_event_received", 0))
+            dropped = int(getattr(self, "_agent_event_dropped", 0))
+            last_received = float(getattr(self, "_agent_event_last_received_at", 0.0))
+        else:
+            with lock:
+                received = int(self._agent_event_received)
+                dropped = int(self._agent_event_dropped)
+                last_received = float(self._agent_event_last_received_at)
+        event_queue = getattr(self, "_agent_event_queue", None)
+        capacity = int(getattr(event_queue, "maxsize", 0) or 0)
+        return {
+            "queued": int(event_queue.qsize()) if event_queue is not None else 0,
+            "capacity": capacity if capacity > 0 else AGENT_EVENT_QUEUE_MAX,
+            "received": received,
+            "dropped": dropped,
+            "last_received_at": int(last_received),
+        }
+
+    def _dsh_observer_status(self) -> dict[str, Any]:
+        """只读检测 DSH 接入状态；失败只报错误码，不暴露路径或配置。"""
+        try:
+            return dsh_status(self)
+        except Exception as exc:
+            self.logger.warning("DSH 接入状态检查失败：%s", type(exc).__name__)
+            return {
+                "state": "unavailable",
+                "profile": None,
+                "profile_inferred": False,
+                "version": None,
+                "installed": False,
+                "configured": False,
+                "restart_required": False,
+                "reason": "status_failed",
+                "message": "DSH 接入状态暂时无法检查。",
+            }
 
     def _on_agent_session_end(self, agent: str, session: str, reason: str) -> None:
         if getattr(self, "_input_guard", None) is not None:
@@ -1403,6 +1531,26 @@ class AgentDeskmatePlugin(NekoPluginBase):
         永远配不上 outcome，570 秒后变成一条「有一步没有回包」，
         用一个假警报换掉另一个假警报。
         """
+        if not should_observe_workspace(
+            event.working_directory or "",
+            event_id=str(getattr(event, "event_id", "") or ""),
+        ):
+            return []
+        self._tracker.observe_session_title(
+            event.agent, event.session, getattr(event, "session_title", "") or "")
+        if event.event == EVENT_TURN_END:
+            self._tracker.clear_intent_lead(event.agent, event.session)
+        self._tracker.observe_intent(
+            event.agent, event.session,
+            getattr(event, "intent_user_task", "") or "",
+            getattr(event, "intent_agent_lead", "") or "",
+        )
+        self._tracker.observe_project_facts(event)
+        evidence = getattr(event, "project_evidence", None)
+        if evidence is not None:
+            store = getattr(self, "_project_evidence_store", None)
+            if store is not None:
+                store.add(evidence)
         signal = signal_from_event(
             event, self_inflicted=self._is_gate_caused(event))
         if signal is None:
@@ -1546,102 +1694,27 @@ class AgentDeskmatePlugin(NekoPluginBase):
         """丢掉超过 TTL 的旧任务，避免恢复时集中释放。"""
         self._pending_pushes = _prune_pending_jobs(self._pending_pushes, now)
 
-    def _drain_stop_events(self) -> None:
-        """把 HTTP Stop 快照放入与轮询事件共享的全局时间缓冲。"""
-        order = _event_order_buffer(self)
-        while len(order) < EVENT_ORDER_MAX:
-            try:
-                agent, session, status, tasks, crons, at = self._stop_queue.get_nowait()
-            except queue.Empty:
-                return
-            order.add_hook(
-                "stop", (agent, session, status, tasks, crons, at), at)
-
-    def _drain_session_ends(self) -> None:
-        """把 HTTP SessionEnd 放入与轮询事件共享的全局时间缓冲。"""
-        order = _event_order_buffer(self)
-        while len(order) < EVENT_ORDER_MAX:
-            try:
-                agent, session, reason, at = self._session_end_queue.get_nowait()
-            except queue.Empty:
-                return
-            order.add_hook("session_end", (agent, session, reason, at), at)
-
-    def _event_key(self, event: UnifiedEvent) -> str:
-        """生产事件由适配器给稳定 ID；旧桩/缺字段时才用元数据回退。"""
-        if event.event_id:
-            return event.event_id
-        parts = (
-            event.agent, event.session, event.event, event.ts,
-            event.tool_use_id or "", event.source_type,
-            str(event.status_code), str(event.is_error),
-            event.subagent_id,
-        )
-        return "fallback:" + "|".join(parts)
-
-    def _remember_event(self, event_id: str, state: int) -> None:
-        ledger = getattr(self, "_event_ledger", None)
-        if ledger is None:
-            ledger = self._event_ledger = OrderedDict()
-        ledger[event_id] = state
-        ledger.move_to_end(event_id)
-        while len(ledger) > EVENT_DEDUP_MAX:
-            ledger.popitem(last=False)
-
-    def _flush_event_outbox(self, event_id: str, *, reviewer: Any,
-                            broadcaster: Broadcaster, now: float,
-                            voice_on: bool, has_key: bool) -> bool:
-        """把一个候选事件的输出整体入队；pending 硬顶不够时原样留着重试。"""
-        outbox = getattr(self, "_event_outbox", None)
-        if outbox is None:
-            outbox = self._event_outbox = {}
-        effects = outbox.get(event_id)
-        if effects is None:
-            self._remember_event(event_id, EVENT_STATE_DONE)
-            return True
-
-        hits = list(effects.get("hits", []))
-        notices = list(effects.get("ready_notices", []))
-        if reviewer is None:
-            hits = merge_multi_delete(hits)
-
-        jobs: list[Callable[[], str]] = []
-        review_hits: list[Any] = []
-        for hit in hits:
-            if reviewer is not None and _reviewable_broadcast(hit):
-                review_hits.append(hit)
-                continue
-            jobs.append(_PushJob(
-                partial(broadcaster.broadcast,
-                        _downgrade_unconfirmed_critical(hit)),
-                now, event_id=event_id,
-            ))
-        notices.sort(key=lambda notice: 0 if notice.role in {
-            ROLE_BOUNDARY, ROLE_WAITING} else 1)
-        for notice in notices:
-            jobs.append(_NoticeJob(
-                self, notice, created_at=now, voice_on=voice_on,
-                has_key=has_key, event_id=event_id,
-            ))
-
-        if len(self._pending_pushes) + len(jobs) > MAX_PENDING_PUSHES:
-            return False
-
-        # 先确认 pending 容得下，再碰合并器/审查队列，避免重放被自己的窗口吞掉。
-        for hit in review_hits:
-            kept = broadcaster.coalesce(hit)
-            if kept is not None:
-                self._review_queue.append(kept)
-        self._pending_pushes.extend(jobs)
-        del outbox[event_id]
-        self._remember_event(event_id, EVENT_STATE_DONE)
-        return True
-
     def _job_sort_key(self, job: Callable[[], str]) -> tuple[int, int]:
         return job_sort_key(job)
 
     def _trim_pending_overflow(self, jobs: list[Callable[[], str]]) -> list[Callable[[], str]]:
         return trim_pending_overflow(jobs, logger=self.logger)
+
+    def _poll_locked(self, config: dict[str, Any]) -> list[str]:
+        """Serialize timer and manual-refresh polls across their thread pools."""
+        with self._observation_lock:
+            return self._poll_once(config)
+
+    async def _refresh_observations(self) -> None:
+        """Run one bounded observation poll for an explicit Hub refresh."""
+        try:
+            config = await self._plugin_config()
+            poller = (self._poll_locked if hasattr(self, "_observation_lock")
+                      else self._poll_once)
+            await asyncio.to_thread(poller, config)
+        except Exception as exc:  # noqa: BLE001 - refresh must still redraw the Hub
+            self.logger.warning(
+                "Hub 主动刷新观测失败（{}）：{}", type(exc).__name__, exc)
 
     def _poll_once(self, config: dict[str, Any]) -> list[str]:
         """扫观测源 → 全局重排 → 规则/状态机 → 入队 → 提交水位。"""
@@ -1664,6 +1737,8 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 event_state_done=EVENT_STATE_DONE,
                 max_broadcast_per_tick=MAX_BROADCAST_PER_TICK,
                 max_pending_pushes=MAX_PENDING_PUSHES,
+                reviewable=_reviewable_broadcast,
+                downgrade=_downgrade_unconfirmed_critical,
             ),
         )
 
@@ -1768,6 +1843,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 self._review_log.append({
                     "ts": now,
                     "kind": "suppressed",
+                    "agent": str(hit.agent or ""),
                     "text": f"没播 · {hit.summary}",
                     "severity": hit.severity,
                     "attempts": attempts,
@@ -1791,7 +1867,9 @@ class AgentDeskmatePlugin(NekoPluginBase):
         async with self._watch_lock:
             try:
                 config = await self._plugin_config()
-                await asyncio.to_thread(self._poll_once, config)
+                poller = (self._poll_locked if hasattr(self, "_observation_lock")
+                          else self._poll_once)
+                await asyncio.to_thread(poller, config)
             except Exception as exc:  # noqa: BLE001  一轮失败不能杀死 timer
                 self.logger.warning("观测轮询异常（{}）：{}", type(exc).__name__, exc)
 
@@ -1929,6 +2007,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
         await sync_waiting_view(self, now, lanlan, deps=WaitingViewDeps(
             hub_card_retention=_hub_card_retention,
             background_silence_seconds=_background_silence_seconds,
+            hub_intent_mode=_hub_intent_mode,
+            hub_tool_name_mode=_hub_tool_name_mode,
+            hub_detail_options=_hub_detail_options,
+            hub_recent_behavior=_hub_recent_behavior,
+            hub_card_mode=_hub_card_mode,
             session_cards=session_cards,
             hub_dismissal_hides=hub_dismissal_hides,
             ignored_card=ignored_card,
@@ -2223,6 +2306,45 @@ class AgentDeskmatePlugin(NekoPluginBase):
             answer = empty_answer()
         return Ok({"answer": answer})
 
+    @llm_tool(
+        name=ADVISOR_TOOL_NAME,
+        description=ADVISOR_TOOL_DESCRIPTION,
+        parameters=ADVISOR_TOOL_PARAMETERS,
+        timeout=ADVISOR_TOOL_TIMEOUT,
+        # role=None：对所有猫娘可见；只走宿主聊天，不进入普通插件入口集合。
+    )
+    async def ask_project_advisor(self, *, question: str = "", project: str = "",
+                                  session: str = "", scope: str = "", **_):
+        """Return project-isolated safety facts; the host model writes the answer.
+
+        This tool is intentionally read-only and chat-only: no timer, push,
+        view, card, Hub, dispatch, command, or approval mutation is reachable
+        from this path.  Natural-language intent stays with the host model.
+        """
+        try:
+            question_text, project_text, session_text, scope_text = validate_advisor_request(
+                question=question, project=project, session=session, scope=scope,
+            )
+        except ValueError as exc:
+            return Err(SdkError(str(exc)))
+
+        provider = ProjectContextProvider(
+            tracker=getattr(self, "_tracker", None),
+            approval=getattr(self, "_approval", None),
+            now=time.time,
+        )
+        try:
+            snapshot = provider.snapshot(
+                question=question_text,
+                project=project_text,
+                session=session_text,
+                scope=scope_text,
+            )
+        except Exception as exc:  # noqa: BLE001 - advisor must fail closed, not leak
+            self.logger.warning("项目顾问快照失败（{}）", type(exc).__name__)
+            snapshot = empty_advisor_snapshot()
+        return Ok(snapshot)
+
     # ── AgentHUD 视图探针（2026-11-27，create_view 首次接入）────────────────
     #
     # **这三个入口是探针，不是产品功能。** 它们验证的是宿主 11-27 新增的
@@ -2398,6 +2520,25 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 lanlan_of=_lanlan_of,
             ))
 
+    @ui.action(id=INPUT_GUARD_ACK_ENTRY, label=tr(
+        "entry.input_guard_ack.name", default="收起键鼠防护警示"))
+    @plugin_entry(
+        id=INPUT_GUARD_ACK_ENTRY,
+        name=tr("entry.input_guard_ack.name", default="收起键鼠防护警示"),
+        description=tr(
+            "entry.input_guard_ack.description",
+            default="确认你已看到警示并收起卡片；保留审计记录，不代表操作已停止。",
+        ),
+    )
+    async def input_guard_ack(self, incident_id: str, _ctx: dict):
+        return await ack_input(self, incident_id, _ctx, deps=GuardActionDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                time=time,
+                lanlan_of=_lanlan_of,
+            ))
+
     @ui.action(id=SECURITY_ALERT_ACK_ENTRY, label=tr(
         "entry.security_alert_ack.name", default="确认已知晓安全告警"))
     @plugin_entry(
@@ -2436,10 +2577,47 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 session_cards=session_cards,
                 hub_card_retention=_hub_card_retention,
                 background_silence_seconds=_background_silence_seconds,
+                hub_intent_mode=_hub_intent_mode,
+                hub_tool_name_mode=_hub_tool_name_mode,
+                hub_detail_options=_hub_detail_options,
+                hub_recent_behavior=_hub_recent_behavior,
+                hub_card_mode=_hub_card_mode,
                 hub_dismissal=HubDismissal,
                 hub_snooze_seconds=HUB_SNOOZE_SECONDS,
                 time=time,
                 lanlan_of=_lanlan_of,
+                refresh_observations=self._refresh_observations,
+            ))
+
+    @ui.action(id=HUB_TOGGLE_SUBS_ENTRY, label=tr(
+        "entry.hub_toggle_subagents.name", default="展开或收起子代理"))
+    @plugin_entry(
+        id=HUB_TOGGLE_SUBS_ENTRY,
+        name=tr("entry.hub_toggle_subagents.name", default="展开或收起子代理"),
+        description=tr(
+            "entry.hub_toggle_subagents.description",
+            default="只切换 Hub 子代理列表，不改变父会话阶段、完成判定或通知。",
+        ),
+    )
+    async def hub_toggle_subagents(self, agent: str, session: str,
+                                   expanded: bool, _ctx: dict):
+        return await toggle_subagents(self, agent, session, expanded, _ctx, deps=HubActionDeps(
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+                session_cards=session_cards,
+                hub_card_retention=_hub_card_retention,
+                background_silence_seconds=_background_silence_seconds,
+                hub_intent_mode=_hub_intent_mode,
+                hub_tool_name_mode=_hub_tool_name_mode,
+                hub_detail_options=_hub_detail_options,
+                hub_recent_behavior=_hub_recent_behavior,
+                hub_card_mode=_hub_card_mode,
+                hub_dismissal=HubDismissal,
+                hub_snooze_seconds=HUB_SNOOZE_SECONDS,
+                time=time,
+                lanlan_of=_lanlan_of,
+                refresh_observations=self._refresh_observations,
             ))
 
     @ui.action(id=HUB_DISMISS_ENTRY, label=tr(
@@ -2462,6 +2640,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 session_cards=session_cards,
                 hub_card_retention=_hub_card_retention,
                 background_silence_seconds=_background_silence_seconds,
+                hub_intent_mode=_hub_intent_mode,
+                hub_tool_name_mode=_hub_tool_name_mode,
+                hub_detail_options=_hub_detail_options,
+                hub_recent_behavior=_hub_recent_behavior,
+                hub_card_mode=_hub_card_mode,
                 hub_dismissal=HubDismissal,
                 hub_snooze_seconds=HUB_SNOOZE_SECONDS,
                 time=time,
@@ -2488,6 +2671,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 session_cards=session_cards,
                 hub_card_retention=_hub_card_retention,
                 background_silence_seconds=_background_silence_seconds,
+                hub_intent_mode=_hub_intent_mode,
+                hub_tool_name_mode=_hub_tool_name_mode,
+                hub_detail_options=_hub_detail_options,
+                hub_recent_behavior=_hub_recent_behavior,
+                hub_card_mode=_hub_card_mode,
                 hub_dismissal=HubDismissal,
                 hub_snooze_seconds=HUB_SNOOZE_SECONDS,
                 time=time,
@@ -2512,6 +2700,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 session_cards=session_cards,
                 hub_card_retention=_hub_card_retention,
                 background_silence_seconds=_background_silence_seconds,
+                hub_intent_mode=_hub_intent_mode,
+                hub_tool_name_mode=_hub_tool_name_mode,
+                hub_detail_options=_hub_detail_options,
+                hub_recent_behavior=_hub_recent_behavior,
+                hub_card_mode=_hub_card_mode,
                 hub_dismissal=HubDismissal,
                 hub_snooze_seconds=HUB_SNOOZE_SECONDS,
                 time=time,
@@ -2536,6 +2729,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 session_cards=session_cards,
                 hub_card_retention=_hub_card_retention,
                 background_silence_seconds=_background_silence_seconds,
+                hub_intent_mode=_hub_intent_mode,
+                hub_tool_name_mode=_hub_tool_name_mode,
+                hub_detail_options=_hub_detail_options,
+                hub_recent_behavior=_hub_recent_behavior,
+                hub_card_mode=_hub_card_mode,
                 hub_dismissal=HubDismissal,
                 hub_snooze_seconds=HUB_SNOOZE_SECONDS,
                 time=time,
@@ -2744,6 +2942,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
             to_bool=_to_bool,
             final_reply_mode=final_reply_mode,
             background_silence_seconds=_background_silence_seconds,
+            hub_intent_mode=_hub_intent_mode,
+            hub_tool_name_mode=_hub_tool_name_mode,
+            hub_detail_options=_hub_detail_options,
+            hub_recent_behavior=_hub_recent_behavior,
+            hub_card_mode=_hub_card_mode,
             input_guard_settings=_input_guard_settings,
             explain_context_enabled=_explain_context_enabled,
             time=time,
@@ -2911,7 +3114,7 @@ class AgentDeskmatePlugin(NekoPluginBase):
         name=tr("entry.settings_set_hub_cards.name", default="保存任务卡设置"),
         description=tr(
             "entry.settings_set_hub_cards.description",
-            default="调整已关闭卡片保留时长、后台状态静默上限与键鼠接管防护。",
+            default="调整已关闭卡片保留时长、后台状态静默上限、胶囊意图展示与键鼠接管防护。",
         ),
         params=HubCardSettingsUpdate,
     )
@@ -3040,10 +3243,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
         description=tr(
             "entry.hook_install.description",
             default="把同桌猫接到 Claude Code 的审批请求、会话关闭状态、后台任务状态与键鼠接管防护上。"
-                    "审批失联时交还原生弹窗；键鼠操作命中防护后失联会拒绝执行。",
+                    "审批与键鼠防护在插件失联时都会交还原生权限流程，不阻断、不爆红。",
         ),
     )
-    async def hook_install(self, **_):
+    async def hook_install(self, confirm: bool = False,
+                           user_initiated: bool = False, **_):
         """装配审批 hook。幂等：重复调用是替换，不会多出一条。
 
         **只动 ``~/.claude/settings.json``**，写之前先备份到
@@ -3053,17 +3257,21 @@ class AgentDeskmatePlugin(NekoPluginBase):
         自检不过就不写文件：装一条跑不起来的 command hook，等于让用户每次
         权限请求都看一次报错，比不装更糟。
         """
-        return await install_claude_hook(self, deps=HookInstallDeps(
-            input_guard_version_supported=input_guard_version_supported,
-            claude_code_version=claude_code_version,
-            asyncio=asyncio,
-            install_hook=install_hook,
-            settings_path=settings_path,
-            err=Err,
-            ok=Ok,
-            sdk_error=SdkError,
-        ))
+        return await install_claude_hook(
+            self, deps=HookInstallDeps(
+                input_guard_version_supported=input_guard_version_supported,
+                claude_code_version=claude_code_version,
+                asyncio=asyncio,
+                install_hook=install_hook,
+                settings_path=settings_path,
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+            ),
+            confirm=confirm, user_initiated=user_initiated,
+        )
 
+    @ui.action(id="hook_uninstall", label=tr("entry.hook_uninstall.name", default="断开 Claude Code"))
     @plugin_entry(
         id="hook_uninstall",
         name=tr("entry.hook_uninstall.name", default="断开 Claude Code"),
@@ -3072,9 +3280,11 @@ class AgentDeskmatePlugin(NekoPluginBase):
             default="只移除同桌猫接到 Claude Code 的审批、关闭状态、后台任务与键鼠防护连接，不改其他配置。",
         ),
     )
-    async def hook_uninstall(self, **_):
+    async def hook_uninstall(self, confirm: bool = False,
+                             user_initiated: bool = False, **_):
         """卸载。同样只动 settings.json，先备份再写。"""
-        return await uninstall_claude_hook(self, deps=HookUninstallDeps(
+        return await uninstall_claude_hook(
+            self, deps=HookUninstallDeps(
                 uninstall_hook=uninstall_hook,
                 settings_path=settings_path,
                 uninstall_config=uninstall_config,
@@ -3083,7 +3293,62 @@ class AgentDeskmatePlugin(NekoPluginBase):
                 err=Err,
                 ok=Ok,
                 sdk_error=SdkError,
-            ))
+            ),
+            confirm=confirm, user_initiated=user_initiated,
+        )
+
+    @ui.action(id="hook_manage_status",
+               label=tr("entry.hook_manage_status.name", default="Hook 安装状态"))
+    @plugin_entry(
+        id="hook_manage_status",
+        name=tr("entry.hook_manage_status.name", default="Hook 安装状态"),
+        description=tr("entry.hook_manage_status.description",
+                       default="只读列出 Claude Code 与 Codex 的 Hook 安装状态。"),
+    )
+    async def hook_manage_status(self, **_):
+        return await manage_hook_status(self, deps=self._hook_manage_deps())
+
+    @ui.action(id="hook_manage_save",
+               label=tr("entry.hook_manage_save.name", default="保存 Hook 选择"))
+    @plugin_entry(
+        id="hook_manage_save",
+        name=tr("entry.hook_manage_save.name", default="保存 Hook 选择"),
+        description=tr("entry.hook_manage_save.description",
+                       default="按面板选择安装或卸载 Claude Code 与 Codex Hook；只保存变化项。"),
+    )
+    async def hook_manage_save(self, claude_events: list[str] | None = None,
+                               codex: bool = False, confirm: bool = False,
+                               user_initiated: bool = False, **_):
+        return await manage_hook_save(
+            self, deps=self._hook_manage_deps(),
+            claude_events=list(claude_events or []), codex=codex is True,
+            confirm=confirm, user_initiated=user_initiated,
+        )
+
+    def _hook_manage_deps(self) -> HookManageDeps:
+        def cleanup(host: Any, *, claude_removed: bool):
+            return cleanup_runtime_files(host, deps=HookUninstallDeps(
+                uninstall_hook=uninstall_hook,
+                settings_path=settings_path,
+                uninstall_config=uninstall_config,
+                codex_hooks_path=codex_hooks_path,
+                asyncio=asyncio,
+                err=Err,
+                ok=Ok,
+                sdk_error=SdkError,
+            ), claude_removed=claude_removed)
+        return HookManageDeps(
+            installed_hook_events=installed_hook_events,
+            install_hook=install_hook,
+            settings_path=settings_path,
+            codex_hook_status_of=codex_hook_status_of,
+            codex_hooks_path=codex_hooks_path,
+            cleanup_runtime_files=cleanup,
+            asyncio=asyncio,
+            err=Err,
+            ok=Ok,
+            sdk_error=SdkError,
+        )
 
     # ── 5a-2：Codex 的审批 hook ──────────────────────────────────────────
     #
@@ -3158,6 +3423,83 @@ class AgentDeskmatePlugin(NekoPluginBase):
             ok=Ok,
             sdk_error=SdkError,
         ))
+
+    @ui.action(id="dsh_observer_status",
+               label=tr("entry.dsh_observer_status.name", default="DSH observer 状态"))
+    @plugin_entry(
+        id="dsh_observer_status",
+        name=tr("entry.dsh_observer_status.name", default="DSH observer 状态"),
+        description=tr(
+            "entry.dsh_observer_status.description",
+            default="只看不写：检测 DSH、当前 profile、observer 安装与配置状态；不返回 token 或配置正文。",
+        ),
+    )
+    async def dsh_observer_status(self, **_):
+        return Ok(await asyncio.to_thread(self._dsh_observer_status))
+
+    @ui.action(id="dsh_observer_install",
+               label=tr("entry.dsh_observer_install.name", default="安装并重启 DSH observer"))
+    @plugin_entry(
+        id="dsh_observer_install",
+        name=tr("entry.dsh_observer_install.name", default="安装并重启 DSH observer"),
+        timeout=180.0,
+        description=tr(
+            "entry.dsh_observer_install.description",
+            default="把同桌猫观察插件安装到当前 DSH profile、配对本机 token，备份配置并重启 DSH。会中断当前 DSH 应用；只允许用户在面板明确确认后执行。",
+        ),
+    )
+    async def dsh_observer_install(self, confirm: bool = False,
+                                   user_initiated: bool = False, **_):
+        call_chain = getattr(getattr(self, "ctx", None), "call_chain", None)
+        from_ui = getattr(getattr(call_chain, "origin", None), "kind", "") == "ui_action"
+        if not (confirm is True and user_initiated is True and from_ui):
+            return Err(SdkError("安装 DSH observer 需要用户在面板明确确认。", code="confirmation_required"))
+        try:
+            result = await asyncio.to_thread(
+                install_action, self,
+                user_initiated=True, confirm=True,
+            )
+        except Exception as exc:
+            self.logger.warning("DSH observer 安装失败：%s", type(exc).__name__)
+            return Err(SdkError("DSH observer 安装失败，请查看插件日志。", code="install_failed"))
+        if not result.get("ok"):
+            return Err(SdkError(
+                str(result.get("message") or "DSH observer 未完成配置。"),
+                code=str(result.get("reason") or "install_failed"),
+            ))
+        return Ok(result)
+
+    @ui.action(id="dsh_observer_uninstall",
+               label=tr("entry.dsh_observer_uninstall.name", default="卸载 DSH observer"))
+    @plugin_entry(
+        id="dsh_observer_uninstall",
+        name=tr("entry.dsh_observer_uninstall.name", default="卸载 DSH observer"),
+        timeout=180.0,
+        description=tr(
+            "entry.dsh_observer_uninstall.description",
+            default="通过 DSH 官方 CLI 移除 observer、清理配对配置并重启 DSH。会中断当前 DSH 应用；只允许用户在面板明确确认后执行。",
+        ),
+    )
+    async def dsh_observer_uninstall(self, confirm: bool = False,
+                                     user_initiated: bool = False, **_):
+        call_chain = getattr(getattr(self, "ctx", None), "call_chain", None)
+        from_ui = getattr(getattr(call_chain, "origin", None), "kind", "") == "ui_action"
+        if not (confirm is True and user_initiated is True and from_ui):
+            return Err(SdkError("卸载 DSH observer 需要用户在面板明确确认。", code="confirmation_required"))
+        try:
+            result = await asyncio.to_thread(
+                uninstall_action, self,
+                user_initiated=True, confirm=True,
+            )
+        except Exception as exc:
+            self.logger.warning("DSH observer 卸载失败：%s", type(exc).__name__)
+            return Err(SdkError("DSH observer 卸载失败，请查看插件日志。", code="uninstall_failed"))
+        if not result.get("ok"):
+            return Err(SdkError(
+                str(result.get("message") or "DSH observer 未完成卸载。"),
+                code=str(result.get("reason") or "uninstall_failed"),
+            ))
+        return Ok(result)
 
     @ui.action(id="codex_hook_uninstall",
                label=tr("entry.codex_hook_uninstall.name", default="卸载 Codex 审批 hook"))

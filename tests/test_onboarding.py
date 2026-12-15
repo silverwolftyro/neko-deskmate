@@ -165,10 +165,12 @@ def test_test_card_requires_a_running_plugin() -> None:
     assert ctx.cards == []
 
 
-def test_both_panels_render_the_checklist_and_test_button() -> None:
+def test_both_panels_render_test_button_in_hook_management() -> None:
     root = Path(__file__).parents[1] / "ui"
     for name in ("panel.tsx", "panel.en.tsx"):
         text = (root / name).read_text(encoding="utf-8")
-        assert "panel.onboarding.title" in text
-        assert "panel.onboarding.step_request" in text
+        assert "panel.onboarding.title" not in text
+        assert 'id="deskmate-hooks-claude-core"' in text
+        assert 'hasAction("onboarding_test_card")' in text
         assert 'props.api.call("onboarding_test_card"' in text
+        assert "panel.onboarding.test_note" in text

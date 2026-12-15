@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from .agent_identity import with_agent_prefix
+
 # 「正在观测的会话」最多列几个。同上。
 SESSION_LIMIT = 8
 # 最近审批记录最多列几条。
@@ -51,6 +53,8 @@ def build_panel_state(
     now: float,
     agents: list[dict[str, Any]] | None = None,
     agent_sessions: dict[str, list[dict[str, Any]]] | None = None,
+    external_events: dict[str, int] | None = None,
+    dsh_observer: dict[str, Any] | None = None,
     input_guard: list[dict[str, Any]] | None = None,
     security_alerts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -252,6 +256,9 @@ def build_panel_state(
         text = str(row.get("text") or "").strip()
         if not text:
             continue
+        agent = str(row.get("agent") or "").strip()
+        if agent:
+            text = with_agent_prefix(agent, text)
         recent.append({
             "ts": float(row.get("ts") or 0.0),
             "tone": "info",
@@ -380,6 +387,22 @@ def build_panel_state(
         "attention": attention,
         "recent": recent,
         "agents": agent_rows,
+        "external_events": {
+            key: int((external_events or {}).get(key, 0) or 0)
+            for key in ("queued", "capacity", "received", "dropped", "last_received_at")
+        },
+        "dsh_observer": {
+            "state": str((dsh_observer or {}).get("state") or "unknown"),
+            "detected": bool((dsh_observer or {}).get("detected")),
+            "profile": str((dsh_observer or {}).get("profile") or ""),
+            "profile_inferred": bool((dsh_observer or {}).get("profile_inferred")),
+            "version": str((dsh_observer or {}).get("version") or ""),
+            "installed": bool((dsh_observer or {}).get("installed")),
+            "configured": bool((dsh_observer or {}).get("configured")),
+            "restart_required": bool((dsh_observer or {}).get("restart_required")),
+            "reason": str((dsh_observer or {}).get("reason") or ""),
+            "message": str((dsh_observer or {}).get("message") or ""),
+        },
         # 顶部「本机 N 个 Agent，观测中 M 个」用的计数。
         # 自己数而不复用 discovery.summarize：那边吃 AgentProbe 对象，
         # 这边已经转成 dict 了，为了复用再转回去是纯浪费。
@@ -460,10 +483,12 @@ def _approval_text(row: dict[str, Any]) -> str:
 
     decided_by = str(row.get("decided_by") or "")
     if not decided_by:
-        return f"还在等你决定：{what}"
-    if decided_by in _DECIDED_BY_OUTCOME:
-        return f"{_DECIDED_BY_OUTCOME[decided_by]}：{what}"
-    who = _DECIDED_BY_SUBJECT.get(decided_by, "有东西")
-    verb = "拒绝" if str(row.get("decision") or "") == "deny" else (
-        "允许" if who == "你" else "放行")
-    return f"{who}{verb}了 {what}"
+        text = f"还在等你决定：{what}"
+    elif decided_by in _DECIDED_BY_OUTCOME:
+        text = f"{_DECIDED_BY_OUTCOME[decided_by]}：{what}"
+    else:
+        who = _DECIDED_BY_SUBJECT.get(decided_by, "有东西")
+        verb = "拒绝" if str(row.get("decision") or "") == "deny" else (
+            "允许" if who == "你" else "放行")
+        text = f"{who}{verb}了 {what}"
+    return with_agent_prefix(str(row.get("agent") or ""), text)

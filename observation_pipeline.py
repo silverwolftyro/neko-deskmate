@@ -23,6 +23,15 @@ from .events import (
     UnifiedEvent,
 )
 from .final_reply import FINAL_REPLY_RETRY_SECONDS
+from .observation_policy import should_observe_workspace
+from .observation_runtime import (
+    drain_agent_events,
+    drain_session_ends,
+    drain_stop_events,
+    event_key,
+    flush_event_outbox,
+    remember_event,
+)
 from .progress import ROLE_BOUNDARY, ROLE_WAITING
 from .rules import RuleHit
 from .tracker import DEFAULT_CONFIG, Notice
@@ -56,6 +65,8 @@ class ObservationDeps:
     event_state_done: int
     max_broadcast_per_tick: int
     max_pending_pushes: int
+    reviewable: Callable[[RuleHit], bool]
+    downgrade: Callable[[RuleHit], RuleHit]
 
 
 def run_observation_pipeline(
@@ -76,8 +87,9 @@ def run_observation_pipeline(
         deps.tracker_section(config).get("waiting_view"), True)
 
     order = deps.event_order_buffer(self)
-    self._drain_stop_events()
-    self._drain_session_ends()
+    drain_stop_events(self, order, max_items=deps.event_order_max)
+    drain_session_ends(self, order, max_items=deps.event_order_max)
+    drain_agent_events(self, order, max_items=deps.event_order_max)
     pending_batches = getattr(self, "_pending_source_batches", None)
     if pending_batches is None:
         pending_batches = self._pending_source_batches = {}
@@ -98,10 +110,13 @@ def run_observation_pipeline(
                     self._final_reply_manager.stage(event_id, text, deps.time.time())
             sidecar.clear()
         for event in batch.events:
+            if not should_observe_workspace(
+                event.working_directory or "", event_id=event.event_id):
+                continue
             if _is_subagent_boundary(event):
                 continue
             if not order.has_event(batch, event):
-                order.add_event(batch, event, self._event_key(event))
+                order.add_event(batch, event, event_key(self, event, max_items=deps.event_dedup_max))
         return batch
 
     batches: list[tuple[str, PollBatch]] = []
@@ -183,7 +198,12 @@ def run_observation_pipeline(
             order.resolve(item)
             continue
 
+        if item.kind == "agent_event":
+            item.kind = "event"
         event, event_id = item.payload
+        is_hook = str(event_id).startswith("claude-code:hook:")
+        if is_hook and stale:
+            self._hook_events_stale = getattr(self, "_hook_events_stale", 0) + 1
         if stale:
             # Late events must not mutate tracker state, but read-only rule
             # broadcasts still carry user-visible safety information.
@@ -196,6 +216,8 @@ def run_observation_pipeline(
                 session=event.session)
         state = ledger.get(event_id, 0)
         if state == deps.event_state_done:
+            if is_hook:
+                self._hook_events_deduped = getattr(self, "_hook_events_deduped", 0) + 1
             self._final_reply_manager.discard(event_id)
             order.resolve(item)
             continue
@@ -207,6 +229,9 @@ def run_observation_pipeline(
                 stage = "feed"
                 notices = (self._feed_tracker(event)
                            if not stale and state != deps.event_state_fed else [])
+                if is_hook and not stale and state != deps.event_state_fed:
+                    self._hook_events_processed = getattr(
+                        self, "_hook_events_processed", 0) + 1
                 if not stale and event.event == EVENT_TURN_END:
                     quiet = (self._tracker_cfg.completion_quiet_seconds
                              if self._tracker_cfg is not None
@@ -228,7 +253,7 @@ def run_observation_pipeline(
                     "prepared": False,
                 }
                 if not stale and state != deps.event_state_fed:
-                    self._remember_event(event_id, deps.event_state_fed)
+                    remember_event(self, event_id, deps.event_state_fed, max_items=deps.event_dedup_max)
             effects = outbox[event_id]
             if not effects["prepared"]:
                 stage = "merge"
@@ -237,10 +262,15 @@ def run_observation_pipeline(
                     self._merger.offer(notices, now) if notices else [])
                 effects["prepared"] = True
             stage = "flush"
-            flushed = self._flush_event_outbox(
-                event_id, reviewer=reviewer, broadcaster=broadcaster,
-                now=now, voice_on=voice_on, has_key=has_key)
+            flushed = flush_event_outbox(
+                self, event_id, reviewer=reviewer, broadcaster=broadcaster,
+                now=now, voice_on=voice_on, has_key=has_key,
+                state_done=deps.event_state_done, dedup_max=deps.event_dedup_max,
+                max_pending_pushes=deps.max_pending_pushes,
+                reviewable=deps.reviewable, downgrade=deps.downgrade)
         except Exception as exc:
+            if is_hook:
+                self._hook_events_failed = getattr(self, "_hook_events_failed", 0) + 1
             # 单事件确定性异常不能卡住整条轮询，也不能静默丢事件。
             # 前两次保留批次重试；第三次隔离该事件并继续后续事件。
             count = failures.get(event_id, 0) + 1
@@ -254,7 +284,7 @@ def run_observation_pipeline(
             if count >= 3:
                 failures.pop(event_id, None)
                 outbox.pop(event_id, None)
-                self._remember_event(event_id, deps.event_state_done)
+                remember_event(self, event_id, deps.event_state_done, max_items=deps.event_dedup_max)
                 order.resolve(item)
                 continue
             break
@@ -262,6 +292,18 @@ def run_observation_pipeline(
         if not flushed:
             break
         order.resolve(item)
+
+    hook_received = int(getattr(self, "_hook_events_received", 0) or 0)
+    if hook_received and now - float(getattr(self, "_hook_events_last_log", 0.0) or 0.0) >= 30.0:
+        self.logger.info(
+            "Hook 观测诊断：收到=%d 处理=%d 过期=%d 重复=%d 失败=%d",
+            hook_received,
+            int(getattr(self, "_hook_events_processed", 0) or 0),
+            int(getattr(self, "_hook_events_stale", 0) or 0),
+            int(getattr(self, "_hook_events_deduped", 0) or 0),
+            int(getattr(self, "_hook_events_failed", 0) or 0),
+        )
+        self._hook_events_last_log = now
 
     if stale_count:
         self.logger.warning(

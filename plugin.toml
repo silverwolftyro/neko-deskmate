@@ -2,7 +2,7 @@
 id = "agent_deskmate"
 name = "同桌猫"
 description = "替你看着本机的编码 Agent：在需要审批、完成、出错、卡住时按你可调的强度播报与解释，并在 N.E.K.O 里完成同意/拒绝，不必切进 Agent 界面。当前直接观测 Claude Code 与 Codex，网关侧可见走 cc-switch 的 Agent；面板「本机 Agent」会逐个说明其余的是看得见、有条件、还是暂无数据源。"
-version = "0.6.224"
+version = "0.6.260"
 type = "plugin"
 entry = "plugin.plugins.agent_deskmate:AgentDeskmatePlugin"
 
@@ -191,6 +191,44 @@ type = "object"
 [entries.input_schema.properties]
 
 [[entries]]
+id = "dsh_observer_install"
+
+[entries.name]
+"$i18n" = "entry.dsh_observer_install.name"
+default = "安装并重启 DSH observer"
+
+[entries.description]
+"$i18n" = "entry.dsh_observer_install.description"
+default = "把同桌猫观察插件安装到当前 DSH profile、配对本机 token，备份配置并重启 DSH。会中断当前 DSH 应用；只允许用户在面板明确确认后执行。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties.confirm]
+type = "boolean"
+default = false
+
+[entries.input_schema.properties.user_initiated]
+type = "boolean"
+default = false
+
+[[entries]]
+id = "dsh_observer_status"
+
+[entries.name]
+"$i18n" = "entry.dsh_observer_status.name"
+default = "DSH observer 状态"
+
+[entries.description]
+"$i18n" = "entry.dsh_observer_status.description"
+default = "只读检查 DSH 是否已检测、当前 profile、observer 依赖与配置是否就绪；不返回 token 或配置正文。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties]
+
+[[entries]]
 id = "dump_events"
 
 [entries.name]
@@ -209,6 +247,61 @@ default = 10
 type = "integer"
 
 [[entries]]
+id = "dsh_observer_uninstall"
+
+[entries.name]
+"$i18n" = "entry.dsh_observer_uninstall.name"
+default = "卸载 DSH observer"
+
+[entries.description]
+"$i18n" = "entry.dsh_observer_uninstall.description"
+default = "通过 DSH 官方 CLI 移除 observer、清理配对配置并重启 DSH。会中断当前 DSH 应用；只允许用户在面板明确确认后执行。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties]
+
+[[entries]]
+id = "hook_manage_status"
+
+[entries.name]
+"$i18n" = "entry.hook_manage_status.name"
+default = "Hook 安装状态"
+
+[entries.description]
+"$i18n" = "entry.hook_manage_status.description"
+default = "只读列出 Claude Code 与 Codex 的 Hook 安装状态。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties]
+
+[[entries]]
+id = "hook_manage_save"
+
+[entries.name]
+"$i18n" = "entry.hook_manage_save.name"
+default = "保存 Hook 选择"
+
+[entries.description]
+"$i18n" = "entry.hook_manage_save.description"
+default = "按面板选择安装或卸载 Claude Code 与 Codex Hook；只保存变化项。"
+
+[entries.input_schema]
+type = "object"
+
+[entries.input_schema.properties]
+confirm = { type = "boolean", default = false }
+user_initiated = { type = "boolean", default = false }
+codex = { type = "boolean", default = false }
+
+[entries.input_schema.properties.claude_events]
+type = "array"
+items = { type = "string" }
+
+[[entries]]
 id = "hook_install"
 
 [entries.name]
@@ -217,7 +310,7 @@ default = "连接 Claude Code"
 
 [entries.description]
 "$i18n" = "entry.hook_install.description"
-default = "把同桌猫接到 Claude Code 的审批请求、会话关闭状态、后台任务状态与键鼠接管防护上。审批失联时交还原生弹窗；键鼠操作命中防护后失联会拒绝执行。"
+default = "把同桌猫接到 Claude Code 的审批请求、会话关闭状态、后台任务状态与键鼠接管防护上。输入防护 Hook 只转发，由插件预筛并持续告警；插件失联时静默交还原生权限流程，不阻断、不爆红。"
 
 [entries.input_schema]
 type = "object"
@@ -361,6 +454,34 @@ type = "boolean"
 type = "string"
 
 [[entries]]
+id = "hub_toggle_subagents"
+
+[entries.name]
+"$i18n" = "entry.hub_toggle_subagents.name"
+default = "展开或收起子代理"
+
+[entries.description]
+"$i18n" = "entry.hub_toggle_subagents.description"
+default = "只切换 Hub 子代理列表，不改变父会话阶段、完成判定或通知。"
+
+[entries.input_schema]
+required = [
+    "agent",
+    "session",
+    "expanded",
+]
+type = "object"
+
+[entries.input_schema.properties.agent]
+type = "string"
+
+[entries.input_schema.properties.expanded]
+type = "boolean"
+
+[entries.input_schema.properties.session]
+type = "string"
+
+[[entries]]
 id = "input_guard_decide"
 
 [entries.name]
@@ -398,6 +519,26 @@ default = "撤销键鼠授权"
 [entries.description]
 "$i18n" = "entry.input_guard_revoke.description"
 default = "撤销后续键鼠授权；没有可信停止确认时不会宣称正在执行的操作已停止。"
+
+[entries.input_schema]
+required = [
+    "incident_id",
+]
+type = "object"
+
+[entries.input_schema.properties.incident_id]
+type = "string"
+
+[[entries]]
+id = "input_guard_ack"
+
+[entries.name]
+"$i18n" = "entry.input_guard_ack.name"
+default = "收起键鼠防护警示"
+
+[entries.description]
+"$i18n" = "entry.input_guard_ack.description"
+default = "确认你已看到警示并收起卡片；保留审计记录，不代表操作已停止。"
 
 [entries.input_schema]
 required = [
@@ -546,7 +687,7 @@ default = "保存任务卡设置"
 
 [entries.description]
 "$i18n" = "entry.settings_set_hub_cards.description"
-default = "调整已关闭卡片保留时长、后台状态静默上限与键鼠接管防护。"
+default = "调整已关闭卡片保留时长、后台状态静默上限、Hub 卡片模式、胶囊意图展示与键鼠接管防护。"
 
 [entries.input_schema]
 description = "Hub 已关闭卡片保留时长；未提供的字段保持不变。"
@@ -580,6 +721,55 @@ anyOf = [
     { type = "null" },
 ]
 title = "Closed User Exit Seconds"
+
+[entries.input_schema.properties.hub_intent_mode]
+anyOf = [
+  { enum = ["stage", "expected", "compare", "both", "goal", "direction"], type = "string" },
+  { type = "null" },
+]
+title = "Hub Stage Mode"
+
+[entries.input_schema.properties.hub_tool_name_mode]
+anyOf = [
+  { enum = ["original", "zh", "both"], type = "string" },
+  { type = "null" },
+]
+title = "Hub Tool Name Mode"
+
+[entries.input_schema.properties.hub_detail_natural]
+anyOf = [
+  { type = "boolean" },
+  { type = "null" },
+]
+title = "Hub Detail Natural"
+
+[entries.input_schema.properties.hub_detail_stage]
+anyOf = [
+  { type = "boolean" },
+  { type = "null" },
+]
+title = "Hub Detail Stage"
+
+[entries.input_schema.properties.hub_detail_concise]
+anyOf = [
+  { type = "boolean" },
+  { type = "null" },
+]
+title = "Hub Detail Concise"
+
+[entries.input_schema.properties.hub_recent_behavior]
+anyOf = [
+  { type = "boolean" },
+  { type = "null" },
+]
+title = "Hub Recent Behavior"
+
+[entries.input_schema.properties.hub_task_card_mode]
+anyOf = [
+  { enum = ["minimal", "tree"], type = "string" },
+  { type = "null" },
+]
+title = "Hub Task Card Mode"
 
 [entries.input_schema.properties.input_guard_active_lease_seconds]
 anyOf = [

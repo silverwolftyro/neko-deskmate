@@ -22,9 +22,11 @@ tick 只负责**评估**是否超时，不自行产生播报；发射仍是边�
 from __future__ import annotations
 
 import re
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Container, Iterable
 
+from .agent_identity import agent_display, with_agent_prefix
 from .background import (
     BACKGROUND_ACTIVE,
     BACKGROUND_CLEAR,
@@ -33,12 +35,29 @@ from .background import (
     BACKGROUND_UNOBSERVED,
     normalize_background_silence,
 )
+from .events import transport_session
 from .progress import (
     Light,
     Role,
     Signal,
     failure_is_loud,
     notify_enabled,
+)
+from .project_facts import result_from_start
+from .project_facts import timestamp as fact_timestamp
+from .session_policy import BLOCKING_WAITING_KINDS
+from .session_policy import RECENT_ACTION_TTL_SECONDS as RECENT_ACTION_TTL_SECONDS
+from .stage_policy import (
+    StageContext,
+    StagePolicy,
+    StageTask,
+    apply_stage_policy,
+    expected_from_lead,
+    finished_stage,
+    merge_stage,
+    stage_from_lead,
+    stage_from_tool,
+    waiting_stage,
 )
 
 # 审批等待只由审批卡 / Hub / HUD 呈现；状态仍进入 tracker，但不生成
@@ -177,14 +196,34 @@ class Notice:
     # 私密解读只把正文推给用户，日志与失败诊断仅记录长度，不记录内容。
     log_content: bool = True
 
+    def display_headline(self) -> str:
+        return with_agent_prefix(self.agent, self.headline)
+
     def lines(self) -> tuple[str, ...]:
         """普通视图只返回有信息的行；空 detail 不占第二行。"""
+        headline = self.display_headline()
         if self.detail:
-            return (self.headline, self.detail)
-        return (self.headline,)
+            return (headline, self.detail)
+        return (headline,)
 
 
 # ── 每会话状态 ──────────────────────────────────────────────────────────
+
+#: 第二行“近期行为”只留最近 2 分钟、最多 6 个直接工具动作；展示时再取 3 条。
+#: 这里绝不保存命令、参数、输出、prompt 或模型推理。
+RECENT_ACTION_LIMIT = 6
+
+
+@dataclass
+class RecentAction:
+    """一个有界的直接工具动作；只含类别、时间与结果。"""
+
+    action_id: str
+    kind: str
+    started_at: float
+    ended_at: float = 0.0
+    ok: bool | None = None
+
 
 @dataclass
 class SessionState:
@@ -193,6 +232,15 @@ class SessionState:
     agent: str
     session: str
     workspace: str | None = None
+    # 官方会话标题只用于 Hub 展示；不参与 Signal、播报正文、模型或日志。
+    session_title: str = ""
+    # 有界的当前用户目标与 agent 意图说明；长期保留到新目标出现。
+    intent_user_task: str = ""
+    intent_agent_lead: str = ""
+    # 折叠胶囊第三行：只在阶段变化时替换原文，预期无依据时留空。
+    stage_task: str = ""
+    expected_task: str = ""
+    stage_kind: str = ""
     light: Light = Light.IDLE
     # SessionEnd 的关闭时刻与原因。保留原因而不保留原始 reason，Hub 才能
     # 对“用户退出 / 清会话 / 未知结束”实行不同保留时长。
@@ -216,6 +264,9 @@ class SessionState:
     # 前一个的 outcome 永远配不上。真机 dry run 第一次就抓到这条：
     # 105 条"失败"全是这么来的假货，占单个会话通知数的 55%。
     open_actions: dict[str, tuple[str, float]] = field(default_factory=dict)
+    # 仅供 Hub 第二行展示；内存有界，不进入通知、模型、日志或持久化。
+    recent_actions: deque[RecentAction] = field(
+        default_factory=lambda: deque(maxlen=RECENT_ACTION_LIMIT))
     rounds: int = 0            # 单调计数，不是比例
     actions: int = 0
     # **本轮**步数（2026-11-29 加）。boundary 时清零。
@@ -279,6 +330,8 @@ class SessionState:
     subagent_fail: dict[str, int] = field(default_factory=dict)
     #: 子代理 → 它最近在失败的那个类别。通知里说清"它在兜什么"。
     subagent_kind: dict[str, str] = field(default_factory=dict)
+    #: 子代理 → 最近一次直接工具类别。只存类别，不存命令、参数或输出。
+    subagent_activity_kind: dict[str, str] = field(default_factory=dict)
     #: 子代理 → 最近一次活动时刻。将来面板排序用；也用来收尾
     #: （长时间不活动的子代理条目该退掉，不然 26 个子代理能把面板撑爆）。
     subagent_seen: dict[str, float] = field(default_factory=dict)
@@ -309,6 +362,13 @@ class SessionState:
     background_crons: int = 0
     # 最近一次 Stop 后台快照时刻；超时只改变展示，不自动放行完成。
     background_observed_at: float = 0.0
+    # YUI 阶段2：只存安全结构化事实，不含标题、计划正文、命令或输出。
+    project_tasks: dict[str, Any] | None = None
+    project_plan: dict[str, Any] | None = None
+    project_test: dict[str, Any] | None = None
+    project_last_round: dict[str, Any] | None = None
+    project_completion: dict[str, Any] | None = None
+    _project_test_starts: dict[str, Any] = field(default_factory=dict, repr=False)
 
     def key(self) -> tuple[str, str]:
         return (self.agent, self.session)
@@ -356,8 +416,10 @@ def _subagent_clause(state: "SessionState", kind: str, subagent: str = "") -> st
 class ProgressTracker:
     """把 `Signal` 流变成 `Notice` 流。**零 I/O、零 key、零模型调用。**"""
 
-    def __init__(self, config: TrackerConfig | None = None) -> None:
+    def __init__(self, config: TrackerConfig | None = None, *,
+                 stage_policy: StagePolicy | None = None) -> None:
         self._config = config or DEFAULT_CONFIG
+        self._stage_policy = stage_policy
         self._sessions: dict[tuple[str, str], SessionState] = {}
 
     # ── 查询 ─────────────────────────────────────────────────────────────
@@ -371,6 +433,129 @@ class ProgressTracker:
 
     def state_of(self, agent: str, session: str) -> SessionState | None:
         return self._sessions.get((agent, session))
+
+    def observe_session_title(self, agent: str, session: str, title: str) -> bool:
+        """Merge bounded official display metadata without advancing activity state."""
+        if (not isinstance(title, str) or not title or len(title) > 120
+                or any(ord(char) < 32 or ord(char) == 127 for char in title)):
+            return False
+        key = (agent, session)
+        state = self._sessions.get(key)
+        if state is None:
+            state = SessionState(agent=agent, session=session)
+            self._sessions[key] = state
+        if state.light is Light.STOPPED or state.session_title == title:
+            return False
+        state.session_title = title
+        return True
+
+    def _apply_stage(self, state: SessionState, candidate: StageTask) -> bool:
+        """Merge one stage observation without retaining raw event content."""
+        before = (state.stage_task, state.stage_kind, state.expected_task)
+        recent = list(state.recent_actions)
+        tool_ok = recent[-1].ok if recent else None
+        test_status = str((state.project_test or {}).get("status") or "")
+        context = StageContext(
+            stage_kind=candidate.kind,
+            tool_kinds=tuple(str(value[0] or "") for value in state.open_actions.values()),
+            tool_ok=tool_ok,
+            test_status=test_status,
+            waiting_kind=state.waiting_kind,
+            has_approval=state.waiting_kind == "approval",
+            finished=candidate.kind == "finish",
+            expected_task=candidate.expected,
+            observed_at=state.last_event_at,
+        )
+        selected = apply_stage_policy(self._stage_policy, context, candidate)
+        state.stage_task, state.stage_kind, state.expected_task = merge_stage(
+            state.stage_task, state.stage_kind, state.expected_task, selected)
+        return before != (state.stage_task, state.stage_kind, state.expected_task)
+
+    def observe_intent(self, agent: str, session: str, user_task: str = "",
+                       agent_lead: str = "") -> bool:
+        """Merge bounded display intent without advancing activity or notification state."""
+        def clean(value: str) -> str:
+            if (not isinstance(value, str) or len(value) > 120
+                    or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+                return ""
+            return value.strip()
+        task = clean(user_task)
+        lead = clean(agent_lead)
+        if not task and not lead:
+            return False
+        key = (agent, session)
+        state = self._sessions.get(key)
+        if state is None:
+            state = SessionState(agent=agent, session=session)
+            self._sessions[key] = state
+        if state.light is Light.STOPPED:
+            return False
+        changed = False
+        if task and state.intent_user_task != task:
+            state.intent_user_task = task
+            state.intent_agent_lead = lead
+            state.stage_task = ""
+            state.expected_task = ""
+            state.stage_kind = ""
+            changed = True
+        elif lead and state.intent_agent_lead != lead:
+            state.intent_agent_lead = lead
+            changed = True
+        candidate = stage_from_lead(state.intent_agent_lead)
+        if candidate is not None:
+            if self._apply_stage(state, candidate):
+                changed = True
+        else:
+            expected = expected_from_lead(state.intent_agent_lead)
+            if expected and state.expected_task != expected:
+                state.expected_task = expected
+                changed = True
+        return changed
+
+    def clear_intent_lead(self, agent: str, session: str) -> bool:
+        """Clear only the recent behavior explanation at a turn boundary."""
+        state = self._sessions.get((agent, session))
+        if state is None or not state.intent_agent_lead:
+            return False
+        state.intent_agent_lead = ""
+        return True
+
+    def observe_project_facts(self, event: Any) -> None:
+        """Merge count-only project facts from a unified event into memory."""
+        facts = getattr(event, "project_facts", None)
+        if facts is None and str(getattr(event, "event", "") or "") != "tool_result":
+            return
+        state = self._sessions.get((event.agent, event.session))
+        if state is None:
+            if facts is None:
+                return
+            state = SessionState(agent=event.agent, session=event.session)
+            self._sessions[(event.agent, event.session)] = state
+        if state.light is Light.STOPPED:
+            return
+        at = fact_timestamp(getattr(event, "ts", ""))
+        if at:
+            state.last_event_at = max(state.last_event_at, at)
+        if facts is not None and facts.task_summary is not None:
+            state.project_tasks = facts.task_summary.model_dump()
+        if facts is not None and facts.plan_status is not None:
+            state.project_plan = facts.plan_status.model_dump()
+        action_id = str(getattr(event, "tool_use_id", "") or "")
+        if facts is not None and facts.test_start is not None and action_id:
+            state._project_test_starts[action_id] = facts.test_start
+            while len(state._project_test_starts) > 64:
+                state._project_test_starts.pop(next(iter(state._project_test_starts)))
+        if (facts is not None and facts.test_start is not None
+                and not getattr(event, "subagent_id", "")):
+            self._apply_stage(state, StageTask(text="运行回归与验证", kind="verify"))
+        if str(getattr(event, "event", "") or "") == "tool_result" and action_id:
+            start = state._project_test_starts.pop(action_id, None)
+            if start is not None:
+                state.project_test = result_from_start(
+                    start, is_error=getattr(event, "is_error", None),
+                    exit_code=getattr(event, "status_code", None),
+                    finished_at=at,
+                ).model_dump()
 
     @staticmethod
     def _clear_completion_summary(state: SessionState) -> None:
@@ -466,7 +651,7 @@ class ProgressTracker:
         valid = (
             state.light is not Light.STOPPED
             and state.light is not Light.ERROR
-            and state.waiting_kind not in {"approval", "plan_review", "question"}
+            and state.waiting_kind not in BLOCKING_WAITING_KINDS
             and state.background_status not in {
                 BACKGROUND_ACTIVE, BACKGROUND_SCHEDULED,
                 BACKGROUND_UNKNOWN,
@@ -617,6 +802,7 @@ class ProgressTracker:
         state.waiting_action_id = None
         state.waiting_episode = None
         state.waiting_escalated = False
+        self._apply_stage(state, waiting_stage("input"))
         return True
 
     # ── 主入口 ───────────────────────────────────────────────────────────
@@ -628,11 +814,14 @@ class ProgressTracker:
             state = SessionState(agent=signal.agent, session=signal.session)
             self._sessions[signal.key()] = state
 
-        if state.light is Light.STOPPED:
+        if state.light is Light.STOPPED and signal.role is not Role.ACTIVITY:
             return []
-        if signal.role in (Role.BOUNDARY, Role.WAITING) and signal.subagent_id:
+        if signal.role in (Role.ACTIVITY, Role.BOUNDARY, Role.WAITING) and signal.subagent_id:
             # 子代理交接只记可观测事实，不能推进父会话完成判定所用的时钟。
             state.subagent_seen[signal.subagent_id] = signal.at
+            kind = str(getattr(signal, "kind", "") or "").strip()
+            if kind:
+                state.subagent_activity_kind[signal.subagent_id] = kind[:80]
             return []
         if signal.workspace and not state.workspace:
             state.workspace = signal.workspace
@@ -744,11 +933,12 @@ class ProgressTracker:
             state.completion_due_at = (
                 at + self._config.completion_quiet_seconds
                 if state.last_round is not None else None)
+            self._apply_stage(state, waiting_stage("input"))
             return True
         if status not in {BACKGROUND_ACTIVE, BACKGROUND_SCHEDULED,
                           BACKGROUND_UNKNOWN}:
             return False
-        if state.waiting_kind in {"plan_review", "question", "approval"}:
+        if state.waiting_kind in BLOCKING_WAITING_KINDS:
             return True
         state.completion_due_at = None
         state.completion_summary_expected = False
@@ -762,6 +952,7 @@ class ProgressTracker:
         else:
             state.light = Light.WAITING
             state.waiting_kind = "background"
+            self._apply_stage(state, waiting_stage("background"))
         return True
 
     def confirm_background_clear(self, agent: str, session: str, at: float,
@@ -800,6 +991,7 @@ class ProgressTracker:
         state.completion_due_at = (
             at + self._config.completion_quiet_seconds
             if state.last_round is not None else None)
+        self._apply_stage(state, waiting_stage("input"))
         return True
 
     def stop(self, agent: str, session: str, at: float,
@@ -823,6 +1015,7 @@ class ProgressTracker:
         state.close_cause = classify_session_end_reason(reason)
         state.last_event_at = max(state.last_event_at, at)
         state.open_actions.clear()
+        state.recent_actions.clear()
         state.unclosed_reported.clear()
         state.pending_failures.clear()
         state.reported_incidents.clear()
@@ -837,6 +1030,9 @@ class ProgressTracker:
         state.background_tasks = 0
         state.background_crons = 0
         state.background_observed_at = at
+        state.stage_task = ""
+        state.expected_task = ""
+        state.stage_kind = ""
         return True
 
     def release_gate(self, keys: Container[tuple[str, str]]) -> dict[tuple[str, str], int]:
@@ -919,7 +1115,7 @@ class ProgressTracker:
                     state, now,
                     role=Role.OUTCOME, light=Light.ERROR,
                     fingerprint=f"unclosed|{state.agent}|{state.session}|{action_id}",
-                    headline=f"{self._who(state)} 有一步没有回包",
+                    headline=self._headline(state, "有一步没有回包"),
                     detail=(f"{kind or '某一步'} 执行了 {_elapsed(now - since)}"
                             "，没有结果——它可能卡住了"),
                     kind=kind,
@@ -939,7 +1135,7 @@ class ProgressTracker:
                     role=Role.WAITING, light=Light.WAITING,
                     fingerprint=(f"wait_esc|{state.agent}|{state.session}"
                                  f"|{state.waiting_episode:g}"),
-                    headline=f"{self._who(state)} 还在等你",
+                    headline=self._headline(state, "还在等你"),
                     detail=f"已经 {_elapsed(now - state.waiting_episode)}，它完全停着",
                     spoken=self._says(
                         state,
@@ -968,7 +1164,7 @@ class ProgressTracker:
             return []
         if state.light in (Light.IDLE, Light.ERROR, Light.STOPPED):
             return []
-        if state.waiting_kind in {"plan_review", "question", "approval"}:
+        if state.waiting_kind in BLOCKING_WAITING_KINDS:
             return []
 
         rounds, _actions, _ranked, ended_at = state.last_round
@@ -990,14 +1186,19 @@ class ProgressTracker:
         summary = state.completion_summary
         summary_status = state.completion_summary_status
         summary_expected = state.completion_summary_expected
-        who = self._who(state)
-        subject = who if who == state.agent else f"{who} · {state.agent}"
+        state.project_last_round = {
+            "round": rounds, "steps": _actions, "finished_at": ended_at,
+        }
+        state.project_completion = {
+            "status": summary_status or "unknown", "observed_at": ended_at,
+        }
         state.last_round = None
         state.completion_due_at = None
         state.round_started_at = None
         state.waiting_kind = ""
         state.waiting_action_id = None
         state.light = Light.IDLE
+        self._apply_stage(state, finished_stage())
         self._clear_completion_summary(state)
         state.completion_summary_expected = False
 
@@ -1006,7 +1207,8 @@ class ProgressTracker:
                 state, now,
                 role=Role.BOUNDARY, light=Light.IDLE,
                 fingerprint=f"round|{state.agent}|{state.session}|{rounds}",
-                headline=summary,
+                window=float("inf"),
+                headline=self._headline(state, summary),
                 detail="",
                 spoken=summary,
                 kind="completion_summary",
@@ -1015,18 +1217,19 @@ class ProgressTracker:
             )
         elif summary_status in {"failed", "missed"} or summary_expected:
             if summary_status == "missed":
-                headline = f"{subject} 本轮结束，但最终回复未捕获"
+                headline = self._headline(state, "本轮结束，但最终回复未捕获")
                 detail = "完成静默窗口内未读到最终回复；请查看 Agent 原始回复"
                 spoken = (f"{state.agent} 这轮结束了，但最终回复没读到，"
                           "你看一下原始回复。")
             else:
-                headline = f"{subject} 本轮结束，但摘要生成失败"
+                headline = self._headline(state, "本轮结束，但摘要生成失败")
                 detail = "未能生成完成摘要；请查看 Agent 原始回复"
                 spoken = f"{state.agent} 这轮结束了，但摘要没生成出来，你看一下原始回复。"
             notice = self._emit(
                 state, now,
                 role=Role.BOUNDARY, light=Light.IDLE,
                 fingerprint=f"round|{state.agent}|{state.session}|{rounds}",
+                window=float("inf"),
                 headline=headline,
                 detail=detail,
                 spoken=spoken,
@@ -1037,11 +1240,42 @@ class ProgressTracker:
                 state, now,
                 role=Role.BOUNDARY, light=Light.IDLE,
                 fingerprint=f"round|{state.agent}|{state.session}|{rounds}",
-                headline=f"{subject} 停下来了，等你继续",
+                window=float("inf"),
+                headline=self._headline(state, "停下来了，等你继续"),
                 detail=detail,
                 spoken=_spoken_line(state.agent),
             )
         return [notice] if notice is not None else []
+
+    def _on_activity(self, state: SessionState, signal: Signal) -> list[Notice]:
+        """A new user task supersedes the previous failure/waiting episode."""
+        state.pending_failures.clear()
+        state.reported_incidents.clear()
+        state.failure_notified.clear()
+        state.failure_voice_at.clear()
+        state.last_model_failure = None
+        state.fail_streak.clear()
+        state.ok_streak.clear()
+        state.retry_reported.clear()
+        state.open_actions.clear()
+        state.recent_actions.clear()
+        state.unclosed_reported.clear()
+        state.last_round = None
+        state.round_actions = 0
+        state.round_kinds = {}
+        state.round_started_at = None
+        state.stage_task = ""
+        state.expected_task = ""
+        state.stage_kind = ""
+        state.waiting_kind = ""
+        state.waiting_action_id = None
+        state.waiting_episode = None
+        state.waiting_escalated = False
+        state.completion_due_at = None
+        state.completion_summary_expected = False
+        self._clear_completion_summary(state)
+        state.light = Light.RUNNING
+        return []
 
     def _on_action(self, state: SessionState, signal: Signal) -> list[Notice]:
         # Agent 继续执行就是恢复信号。一次诊断命令失败后，只要它又发起
@@ -1060,6 +1294,10 @@ class ProgressTracker:
             state.round_kinds[signal.kind] = state.round_kinds.get(signal.kind, 0) + 1
         if signal.action_id:
             state.open_actions[signal.action_id] = (signal.kind, signal.at)
+            if signal.kind and not signal.subagent_id:
+                state.recent_actions.append(RecentAction(
+                    action_id=signal.action_id, kind=signal.kind,
+                    started_at=signal.at))
         # 还在跑就不是"在等你"了：用户处理完了，或者它自己往下走了。
         if state.light is Light.WAITING:
             state.waiting_episode = None
@@ -1073,6 +1311,13 @@ class ProgressTracker:
         self._clear_completion_summary(state)
         if state.light is not Light.ERROR:
             state.light = Light.RUNNING
+        if not signal.subagent_id:
+            candidate = stage_from_lead(state.intent_agent_lead)
+            if candidate is None and signal.action_id in state._project_test_starts:
+                candidate = StageTask(text="运行回归与验证", kind="verify")
+            if candidate is None:
+                candidate = stage_from_tool(signal.kind)
+            self._apply_stage(state, candidate)
         # action 默认不播（见 progress.NOTIFY_DEFAULTS）。留这条分支
         # 是为了开关表改的时候有地方可改，也为了让测试能断言"它真的没播"。
         return []
@@ -1085,9 +1330,33 @@ class ProgressTracker:
         else:
             kind = signal.kind
 
-        # 审批闸门自己造成的失败只闭环，不当成 Agent 的失败。
+        # 审批闸门自己造成的失败只闭环，不当成 Agent 的失败，也不进入
+        # 第二行近期行为（否则用户会看到工具失败，实际只是审批未放行）。
         if signal.self_inflicted:
             return []
+
+        ok = bool(signal.ok)
+        if not signal.subagent_id:
+            if not state.stage_task:
+                self._apply_stage(state, stage_from_tool(kind))
+            elif state.stage_kind == "other" and state.project_test:
+                finished_at = float(state.project_test.get("finished_at") or 0)
+                if finished_at and finished_at >= signal.at - 1:
+                    self._apply_stage(state, StageTask(text="运行回归与验证", kind="verify"))
+        if action_id and not signal.subagent_id:
+            # 只闭环最近行为，不把子代理任务混进父会话的第二行。
+            for recent in reversed(state.recent_actions):
+                if recent.action_id != action_id:
+                    continue
+                recent.kind = kind or recent.kind
+                recent.ended_at = signal.at
+                recent.ok = ok
+                break
+            else:
+                if kind:
+                    state.recent_actions.append(RecentAction(
+                        action_id=action_id, kind=kind, started_at=signal.at,
+                        ended_at=signal.at, ok=ok))
 
         # Agent 自己的交互工具返回了：用户已经回到会话并完成操作。
         if ((state.waiting_action_id and action_id == state.waiting_action_id)
@@ -1104,7 +1373,6 @@ class ProgressTracker:
         state.completion_summary_expected = False
         self._clear_completion_summary(state)
 
-        ok = bool(signal.ok)
         if ok:
             # 并行工具里只要有一个成功 outcome，就说明会话仍在推进。
             # 取消此前尚未确认的失败，避免把一次已恢复的命令错误报成
@@ -1178,7 +1446,7 @@ class ProgressTracker:
                     role=Role.OUTCOME, light=Light.ERROR,
                     fingerprint=(f"retry|{state.agent}|{state.session}|{kind}|"
                                  f"{subagent}|{threshold}"),
-                    headline=f"{self._who(state)} 在兜圈子",
+                    headline=self._headline(state, "在兜圈子"),
                     detail=(f"{kind} 连续失败 {streak_n} 次，"
                             "它可能在原地打转" + _subagent_clause(state, kind, subagent)),
                     spoken=self._says(
@@ -1226,7 +1494,7 @@ class ProgressTracker:
                 role=Role.OUTCOME, light=Light.ERROR,
                 fingerprint=f"fail|{state.agent}|{state.session}|{kind}|{subagent}",
                 window=cfg.fail_coalesce_seconds,
-                headline=f"{self._who(state)} 出事了",
+                headline=self._headline(state, "出事了"),
                 detail=f"{kind or '有一步'} 执行失败，它没自己恢复",
                 spoken=self._says(state, "出事了，它没自己恢复。"),
                 kind=kind,
@@ -1273,6 +1541,7 @@ class ProgressTracker:
         # 只有显式 boundary 才启动计时；单独的 waiting_input 不启动。
         if has_round:
             state.completion_due_at = at + self._config.completion_quiet_seconds
+        self._apply_stage(state, waiting_stage(state.waiting_kind))
 
     def _on_boundary(self, state: SessionState, signal: Signal) -> list[Notice]:
         # 网关每一行成功请求都映射 turn_end；它不是 Claude 的回合结束，
@@ -1284,10 +1553,30 @@ class ProgressTracker:
             state.last_model_failure = None
             if state.light is Light.ERROR and not state.pending_failures:
                 state.light = Light.RUNNING
+            # 0 token 的认证 / 传输失败按 Agent 聚合在合成桶里；成功请求
+            # 可能带另一个真实 session_id，必须跨桶清除这类失败，否则合成
+            # 错误卡会在真实会话恢复后永远留着。
+            transport = self._sessions.get(
+                (signal.agent, transport_session(signal.agent)))
+            if transport is not None and transport is not state:
+                failed_at = (transport.last_model_failure[0]
+                             if transport.last_model_failure else 0.0)
+                if not failed_at or signal.at >= failed_at:
+                    transport.pending_failures.pop(("模型请求", ""), None)
+                    transport.last_model_failure = None
+                    transport.reported_incidents.discard(("模型请求", ""))
+                    transport.failure_notified.pop(("模型请求", ""), None)
+                    transport.failure_voice_at.pop(("模型请求", ""), None)
+                    if not transport.pending_failures:
+                        self._sessions.pop(
+                            (signal.agent, transport_session(signal.agent)), None)
             return []
         if signal.subagent_id:
             # 子代理也写 end_turn，但它不代表父会话在等用户输入。
             state.subagent_seen[signal.subagent_id] = signal.at
+            kind = str(getattr(signal, "kind", "") or "").strip()
+            if kind:
+                state.subagent_activity_kind[signal.subagent_id] = kind[:80]
             return []
         if (state.round_actions <= 0 and state.last_round is not None
                 and abs(signal.at - float(state.last_round[3])) <= 0.001):
@@ -1320,6 +1609,7 @@ class ProgressTracker:
         # 判据从 state.actions 改成本轮步数：网关行也是 boundary，而它不带来
         # 任何工具调用。按累计 actions 判时这道门永远开着——于是每个网关请求
         # 都算"一轮"，rounds 被撑到 703（真机：694 行网关记录）。
+        state.expected_task = ""
         if state.round_actions <= 0:
             # 纯文字回合也显示等你输入，但不播“共 0 步”。
             self._wait_for_input(state, signal.at, has_round=False)
@@ -1354,6 +1644,9 @@ class ProgressTracker:
     def _on_waiting(self, state: SessionState, signal: Signal) -> list[Notice]:
         if signal.subagent_id:
             state.subagent_seen[signal.subagent_id] = signal.at
+            kind = str(getattr(signal, "kind", "") or "").strip()
+            if kind:
+                state.subagent_activity_kind[signal.subagent_id] = kind[:80]
             return []
         kind = signal.waiting_kind or "approval"
         if kind == "input":
@@ -1369,14 +1662,15 @@ class ProgressTracker:
         state.completion_summary_expected = False
         self._clear_completion_summary(state)
         state.light = Light.WAITING
+        self._apply_stage(state, waiting_stage(kind))
         if kind in CARD_ONLY_WAITING_KINDS:
             return []
         if kind == "question":
-            headline = f"{self._who(state)} 有问题等你回答"
-            detail = "请回到 Claude Code 回答它的问题"
-            spoken = self._says(state, "有问题等你回答，回到 Claude Code 吧。")
+            headline = self._headline(state, "有问题等你回答")
+            detail = f"请回到 {agent_display(state.agent)} 回答它的问题"
+            spoken = self._says(state, f"有问题等你回答，回到 {agent_display(state.agent)} 吧。")
         else:
-            headline = f"{self._who(state)} 在等你"
+            headline = self._headline(state, "在等你")
             detail = signal.reason or "它停在那儿，需要你处理才能继续"
             spoken = self._says(state, "在等你，它停住了。")
         notice = self._emit(
@@ -1397,6 +1691,13 @@ class ProgressTracker:
         text = str(state.workspace or "").strip().replace("\\", "/")
         name = text.rsplit("/", 1)[-1].strip() if text else ""
         return name or state.agent
+
+    def _headline(self, state: SessionState, text: str) -> str:
+        """Project name stays secondary; Agent attribution is always first."""
+        who = self._who(state)
+        project = "" if who == state.agent else who
+        body = f"{project} {text}" if project else str(text)
+        return with_agent_prefix(state.agent, body)
 
     def _says(self, state: SessionState, what: str) -> str:
         """给 Yui 念的那一句里的**主语**。只要 agent 名，不要路径。
@@ -1453,9 +1754,10 @@ class ProgressTracker:
 #: 哪些角色算"真实活动"。**boundary 不算**——它是"这一轮交接了"的记账，
 #: 不是"干了什么"；而网关每一行都映射成它（见 SessionState.last_activity_at）。
 #: 把 boundary 排除在外，后台收尾请求就推不动静音判据。
-_ACTIVITY_ROLES = frozenset({Role.ACTION, Role.OUTCOME})
+_ACTIVITY_ROLES = frozenset({Role.ACTIVITY, Role.ACTION, Role.OUTCOME})
 
 _HANDLERS = {
+    Role.ACTIVITY: ProgressTracker._on_activity,
     Role.ACTION: ProgressTracker._on_action,
     Role.OUTCOME: ProgressTracker._on_outcome,
     Role.BOUNDARY: ProgressTracker._on_boundary,

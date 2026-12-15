@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 # input_guard.py 是纯 stdlib，直接 import
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent.parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from input_guard import (
     InputControlMatch,
     _is_print_only,
@@ -92,52 +92,74 @@ class TestPositiveDetection:
         m = _match("Bash", {"command": "SwapMouseButton(True)"})
         _assert_match(m, "win32_input")
 
-    def test_uiautomation_client(self):
-        m = _match("Write", {"content": "from uiautomation import client"})
+    def test_uiautomation_import_is_not_input_injection(self):
+        _assert_no_match("Write", {"content": "from uiautomation import client"})
+        _assert_no_match("Bash", {"command": "python -c 'from uiautomation import client'"})
+
+    def test_obtaining_invokepattern_is_not_input_injection(self):
+        _assert_no_match("Bash", {
+            "command": "python -c 'ae.GetCurrentPattern(InvokePattern)'",
+        })
+
+    def test_valuepattern_setvalue_execution_is_detected(self):
+        m = _match("Bash", {
+            "command": "python -c 'valuepattern.SetValue(\"hello\")'",
+        })
         _assert_match(m, "ui_automation")
 
-    def test_automationelement_invokepattern(self):
-        m = _match("Write", {"content": "ae.GetCurrentPattern(InvokePattern)"})
-        _assert_match(m, "ui_automation")
-
-    def test_valuepattern(self):
-        m = _match("Write", {"content": "using valuepattern.SetValue to fill form"})
-        _assert_match(m, "ui_automation")
-
-    def test_windowpattern(self):
-        m = _match("Write", {"content": "using windowpattern to manage windows"})
-        _assert_match(m, "ui_automation")
+    def test_windowpattern_is_not_input_injection(self):
+        _assert_no_match("Bash", {
+            "command": "python -c 'windowpattern.WindowInteractionState'",
+        })
 
     def test_system_windows_forms_sendkeys(self):
         # \bsystem\.windows\.forms\.sendkeys\b requires word boundary after sendkeys,
         # but dotted call "SendKeys.SendWait" has a dot (non-word char), not a boundary.
         # This is a known false-negative in the regex: actual .NET usage is not caught.
         # We test cursor.position instead which has no trailing non-word char.
-        m = _match("Write", {"content": "cursor.position = (100, 200)"})
+        m = _match("PowerShell", {
+            "command": "$cursor.Position = (100, 200)",
+        })
         _assert_match(m, "windows_forms")
 
-    def test_wscript_shell(self):
-        m = _match("Write", {"content": "using wscript.shell for automation"})
-        _assert_match(m, "windows_forms")
+    def test_wscript_shell_appactivate_is_not_input_injection(self):
+        _assert_no_match("PowerShell", {
+            "command": (
+                "$shell = New-Object -ComObject WScript.Shell; "
+                "$shell.AppActivate('RAMMap64')"
+            ),
+        })
+
+    def test_wscript_shell_sendkeys_still_detected(self):
+        m = _match("PowerShell", {
+            "command": (
+                "$shell = New-Object -ComObject WScript.Shell; "
+                "$shell.SendKeys('^a')"
+            ),
+        })
+        _assert_match(m, "send_keys")
 
     def test_cursor_position_assignment(self):
-        m = _match("Write", {"content": "cursor.position = (x, y)"})
+        m = _match("PowerShell", {
+            "command": "$cursor.Position = (100, 200)",
+        })
         _assert_match(m, "windows_forms")
 
     def test_pyautogui_click(self):
-        m = _match("Write", {"content": "pyautogui.click(100, 200)"})
+        m = _match("Bash", {"command": "python -c 'pyautogui.click(100, 200)'"})
         _assert_match(m, "python_gui")
 
     def test_pyautogui_type(self):
-        m = _match("Write", {"content": "pyautogui.typewrite('hello')"})
+        m = _match("Bash", {"command": "python -c 'pyautogui.typewrite(\"hello\")'"})
         _assert_match(m, "python_gui")
 
-    def test_pynput_controller(self):
-        m = _match("Write", {"content": "from pynput import controller; c = controller.Controller()"})
-        _assert_match(m, "python_gui")
+    def test_pynput_controller_without_action_is_not_input_injection(self):
+        _assert_no_match("Bash", {
+            "command": "python -c 'from pynput import keyboard; keyboard.Controller()'",
+        })
 
     def test_keyboard_module_press(self):
-        m = _match("Write", {"content": "keyboard.press('space')"})
+        m = _match("Bash", {"command": "python -c 'keyboard.press(\"space\")'"})
         _assert_match(m, "python_gui")
 
     def test_controlclick(self):
@@ -153,9 +175,6 @@ class TestPositiveDetection:
         _assert_match(m, "autoit_ahk")
 
     def test_autohotkey(self):
-        m = _match("Write", {"content": "Send, ^a"})
-        # Send alone doesn't match; need AutoHotkey context
-        # Actually Send without context is not matched; let's test with ahk
         m = _match("Bash", {"command": "ahk script.ahk"})
         _assert_match(m, "autoit_ahk")
 
@@ -175,17 +194,40 @@ class TestPositiveDetection:
         m = _match("Bash", {"command": "dotool click MOUSE_LEFT"})
         _assert_match(m, "linux_input")
 
-    def test_cdp_input_dispatch_key(self):
-        m = _match("Write", {"content": 'input.dispatchKeyEvent({"type": "keyDown", "key": "a"})'})
-        _assert_match(m, "cdp_input")
+    def test_cdp_input_dispatch_key_is_not_desktop_input(self):
+        _assert_no_match("Bash", {
+            "command": "node -e 'input.dispatchKeyEvent({type: \"keyDown\", key: \"a\"})'",
+        })
 
-    def test_cdp_dispatch_mouse(self):
-        m = _match("Write", {"content": 'dispatchMouseEvent({"type": "mousePressed", "x": 0, "y": 0})'})
-        _assert_match(m, "cdp_input")
+    def test_cdp_dispatch_mouse_is_not_desktop_input(self):
+        _assert_no_match("Bash", {
+            "command": "node -e 'dispatchMouseEvent({type: \"mousePressed\", x: 0, y: 0})'",
+        })
 
-    def test_cdp_input_inserttext(self):
-        m = _match("Write", {"content": 'input.insertText("hello")'})
-        _assert_match(m, "cdp_input")
+    def test_cdp_input_inserttext_is_not_desktop_input(self):
+        _assert_no_match("Bash", {
+            "command": "node -e 'input.insertText(\"hello\")'",
+        })
+
+    def test_python_real_gui_call_still_detected(self):
+        command = "python -c 'import pyautogui; pyautogui.click(1, 2)'"
+        _assert_match(_match("Bash", {"command": command}), "python_gui")
+
+    def test_python_heredoc_real_gui_call_still_detected(self):
+        command = "python -I - <<'PY'\nimport pyautogui\npyautogui.click(1, 2)\nPY"
+        _assert_match(_match("Bash", {"command": command}), "python_gui")
+
+    def test_python_chained_input_call_still_detected(self):
+        command = "python -c 'print(\"ok\")'; xdotool key ctrl+c"
+        _assert_match(_match("Bash", {"command": command}), "linux_input")
+
+    def test_input_call_before_python_is_still_detected(self):
+        command = "xdotool key ctrl+c; python -c 'print(\"ok\")'"
+        _assert_match(_match("Bash", {"command": command}), "linux_input")
+
+    def test_python_dynamic_execution_string_still_detected(self):
+        command = "python -c 'import os; os.system(\"xdotool key ctrl+c\")'"
+        _assert_match(_match("Bash", {"command": command}), "linux_input")
 
 
 # ── 2. MCP 工具名：截图豁免 vs 非截图命中 ─────────────────────────────
@@ -208,6 +250,13 @@ class TestMCPInputToolExemption:
     def test_get_screenshot_is_exempt(self):
         m = _match("mouse__get_screenshot", {"action": "get_screenshot"})
         assert m is None
+
+    def test_generic_computer_snapshot_is_not_input_injection(self):
+        _assert_no_match("computer__call", {"action": "snapshot"})
+
+    def test_generic_computer_click_action_is_detected(self):
+        m = _match("computer__call", {"action": "left_click", "x": 100, "y": 200})
+        _assert_match(m, "mcp_input_tool")
 
     def test_non_screenshot_input_tool_is_detected(self):
         m = _match("computer__click", {"x": 100, "y": 200})
@@ -316,6 +365,99 @@ class TestNegativeDetection:
         m = _match("desktop__click", {"x": 10})
         _assert_match(m, "mcp_input_tool")
 
+    def test_python_printing_detector_keyword_is_exempt(self):
+        _assert_no_match("Bash", {
+            "command": "python -c 'print(\"ui_automation windowpattern\")'",
+        })
+
+    def test_compound_read_only_command_with_keyword_probe_is_exempt(self):
+        command = (
+            "echo start; "
+            "python -c 'print(\"ui_automation windowpattern\")'; "
+            "echo done"
+        )
+        _assert_no_match("Bash", {"command": command})
+
+    def test_python_heredoc_source_inspection_is_exempt(self):
+        command = (
+            "python -I - <<'PY'\n"
+            "from pathlib import Path\n"
+            "text = Path('input_guard.py').read_text()\n"
+            "print('ui_automation' in text, 'windowpattern' in text)\n"
+            "PY"
+        )
+        _assert_no_match("Bash", {"command": command})
+
+    def test_powershell_read_only_pipeline_is_exempt(self):
+        _assert_no_match("PowerShell", {
+            "command": "Get-Content input_guard.py | Select-String 'ui_automation'",
+        })
+
+    def test_bash_read_only_pipeline_is_exempt(self):
+        _assert_no_match("Bash", {
+            "command": "cat input_guard.py | grep windowpattern",
+        })
+
+    def test_compound_read_only_chain_with_keyword_probe_is_exempt(self):
+        command = (
+            "grep -n -E 'sendkeys|wscript.shell' input_guard.py | head -40 "
+            "&& sed -n '1,2p' input_guard.py"
+        )
+        _assert_no_match("Bash", {"command": command})
+
+    def test_powershell_compound_read_only_chain_is_exempt(self):
+        command = (
+            "Get-Content input_guard.py | Select-String 'SendKeys'; "
+            "Get-Process RAMMap64 | Select-Object Id, ProcessName"
+        )
+        _assert_no_match("PowerShell", {"command": command})
+
+    def test_compound_read_only_chain_does_not_hide_input_command(self):
+        m = _match("Bash", {
+            "command": "grep 'sendkeys' input_guard.py && xdotool key ctrl+c",
+        })
+        _assert_match(m, "send_keys")
+
+    def test_read_only_chain_with_redirection_is_not_exempt(self):
+        _assert_no_match("Bash", {
+            "command": "grep 'sendkeys' input_guard.py > out.txt",
+        })
+
+    def test_read_only_pipeline_does_not_hide_input_command(self):
+        m = _match("PowerShell", {
+            "command": "Get-Content input_guard.py | ForEach-Object { xdotool key ctrl+c }",
+        })
+        _assert_match(m, "linux_input")
+
+    def test_source_writes_are_never_input_injection(self):
+        _assert_no_match("Edit", {
+            "file_path": "D:/work/project/tests/test_input_guard.py",
+            "new_string": "pyautogui.click(1, 2)",
+        })
+        _assert_no_match("Write", {
+            "file_path": "D:/work/project/scripts/click.py",
+            "content": "pyautogui.click(1, 2)",
+        })
+        _assert_no_match("Write", {
+            "file_path": "D:/work/project/scripts/click.py",
+            "content": "xdotool key ctrl+c",
+        })
+
+    def test_runtime_code_is_still_detected(self):
+        _assert_match(_match("Bash", {
+            "command": "python -c 'pyautogui.click(1, 2)'",
+        }), "python_gui")
+
+    def test_source_text_in_python_heredoc_is_not_execution(self):
+        _assert_no_match("Bash", {
+            "command": (
+                "python -I - <<'PY'\n"
+                "import re\n"
+                "pattern = r\"uiautomation|InvokePattern|pyautogui.click\"\n"
+                "PY"
+            ),
+        })
+
 
 # ── 5. canonical_tool_input_digest ──────────────────────────────────────
 
@@ -373,8 +515,11 @@ class TestCanonicalToolInputDigest:
 class TestPromptMentionsInputControl:
     """上下文提示检测：命中规则关键词 → True，无关文字 → False。"""
 
-    def test_pyautogui_mention(self):
-        assert prompt_mentions_input_control("我想用 pyautogui 操作一下") is True
+    def test_pyautogui_mention_without_call_is_not_input_control(self):
+        assert prompt_mentions_input_control("我想用 pyautogui 操作一下") is False
+
+    def test_pyautogui_call_mention_is_context_only(self):
+        assert prompt_mentions_input_control("请运行 pyautogui.click(1, 2)") is True
 
     def test_sendkeys_mention(self):
         assert prompt_mentions_input_control("请帮我 sendkeys 输入密码") is True
@@ -382,8 +527,8 @@ class TestPromptMentionsInputControl:
     def test_xdotool_mention(self):
         assert prompt_mentions_input_control("用 xdotool 模拟按键") is True
 
-    def test_uiautomation_mention(self):
-        assert prompt_mentions_input_control("通过 UIAutomation 点击按钮") is True
+    def test_uiautomation_mention_without_call_is_not_input_control(self):
+        assert prompt_mentions_input_control("通过 UIAutomation 点击按钮") is False
 
     def test_irrelevant_prompt_is_false(self):
         assert prompt_mentions_input_control("请帮我写一个 Python 脚本来分析日志文件") is False
@@ -417,13 +562,23 @@ class TestResponseHelpers:
         r = deny_stop_response("未授权")
         assert r["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
         assert r["hookSpecificOutput"]["permissionDecision"] == "deny"
-        assert r["hookSpecificOutput"]["permissionDecisionReason"] == "未授权"
+        assert r["hookSpecificOutput"]["permissionDecisionReason"] == "插件拒绝：未授权"
         assert r["continue"] is False
-        assert "stopReason" in r
+        assert r["stopReason"] == "插件拒绝：未授权"
 
     def test_deny_stop_response_default_reason(self):
         r = deny_stop_response("")
-        assert "输入控制操作未获授权" in r["hookSpecificOutput"]["permissionDecisionReason"]
+        assert r["hookSpecificOutput"]["permissionDecisionReason"] == "插件拒绝：输入控制操作未获授权"
+
+    def test_deny_stop_response_preserves_user_denial(self):
+        r = deny_stop_response("用户拒绝，已停止本轮")
+        assert r["hookSpecificOutput"]["permissionDecisionReason"] == "用户拒绝，已停止本轮"
+        assert r["stopReason"] == "用户拒绝，已停止本轮"
+
+    def test_deny_stop_response_does_not_duplicate_plugin_label(self):
+        r = deny_stop_response("插件拒绝：输入防护不可用")
+        assert r["hookSpecificOutput"]["permissionDecisionReason"] == "插件拒绝：输入防护不可用"
+        assert r["stopReason"] == "插件拒绝：输入防护不可用"
 
     def test_allow_response_has_no_extra_fields(self):
         r = allow_once_response()

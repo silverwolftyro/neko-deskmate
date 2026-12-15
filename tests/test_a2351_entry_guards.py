@@ -48,7 +48,10 @@ class _Approval:
 
 def _host(tmp_path: Path) -> AgentDeskmatePlugin:
     host = AgentDeskmatePlugin.__new__(AgentDeskmatePlugin)
-    host.ctx = SimpleNamespace(config_path=tmp_path / "plugin.toml")
+    host.ctx = SimpleNamespace(
+        config_path=tmp_path / "plugin.toml",
+        call_chain=SimpleNamespace(origin=SimpleNamespace(kind="ui_action")),
+    )
     host.logger = _Logger()
     host._approval = _Approval()
     host.data_path = lambda *parts: tmp_path.joinpath(*parts)
@@ -89,7 +92,8 @@ def test_hook_install_offloads_blocking_selfcheck(
     monkeypatch.setattr(plugin_module, "install_hook", slow_install)
 
     async def scenario():
-        task = asyncio.create_task(host.hook_install())
+        task = asyncio.create_task(host.hook_install(
+            confirm=True, user_initiated=True))
         assert await asyncio.to_thread(started.wait, 1)
         # 自检仍在线程里等的时候，事件循环必须继续往下走。
         await asyncio.sleep(0)

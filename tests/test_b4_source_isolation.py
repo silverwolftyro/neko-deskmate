@@ -37,6 +37,11 @@ from plugin.plugins.agent_deskmate.adapters.gateway import (
     read_new_gateway_events,
 )
 from plugin.plugins.agent_deskmate.broadcast import NoticeMerger
+from plugin.plugins.agent_deskmate.events import (
+    EVENT_TURN_END,
+    UnifiedEvent,
+    to_iso_utc,
+)
 from plugin.plugins.agent_deskmate.final_reply import FinalReplyManager
 from plugin.plugins.agent_deskmate.gated import GatedFailureLog
 from plugin.plugins.agent_deskmate.tracker import ProgressTracker
@@ -100,16 +105,14 @@ class WatcherHost:
     _poll_source = AgentDeskmatePlugin._poll_source
     _poll_once = AgentDeskmatePlugin._poll_once
     _final_reply_capture_enabled = AgentDeskmatePlugin._final_reply_capture_enabled
-    _event_key = AgentDeskmatePlugin._event_key
-    _remember_event = AgentDeskmatePlugin._remember_event
-    _flush_event_outbox = AgentDeskmatePlugin._flush_event_outbox
+    _final_reply_completion_enabled = AgentDeskmatePlugin._final_reply_completion_enabled
     _job_sort_key = AgentDeskmatePlugin._job_sort_key
     _trim_pending_overflow = AgentDeskmatePlugin._trim_pending_overflow
 
     def _restore_pending_completions(self, config):
         return None
-    _drain_session_ends = AgentDeskmatePlugin._drain_session_ends
-    _drain_stop_events = AgentDeskmatePlugin._drain_stop_events
+    _on_agent_observation_event = AgentDeskmatePlugin._on_agent_observation_event
+    _external_event_status = AgentDeskmatePlugin._external_event_status
     _sync_tracker_config = AgentDeskmatePlugin._sync_tracker_config
     _sync_merge_window = AgentDeskmatePlugin._sync_merge_window
     _feed_tracker = AgentDeskmatePlugin._feed_tracker
@@ -146,6 +149,7 @@ class WatcherHost:
         self._event_outbox = {}
         self._session_end_queue = queue.SimpleQueue()
         self._stop_queue = queue.SimpleQueue()
+        self._agent_event_queue = queue.SimpleQueue()
         self.logger = ListLogger()
         self.push_message = RecordingPush()
         # 审批网关没起来 → 没有会话被阻塞（真插件 _approval 的初值是 None）。
@@ -503,3 +507,55 @@ def test_hits_for_event_is_untouched_by_source_isolation(tmp_path: Path) -> None
     assert len(hits) == 1
     assert hits[0].rule == "delete"
     assert hits[0].severity == "critical"
+
+
+def test_external_agent_events_work_without_any_local_source(tmp_path: Path, monkeypatch) -> None:
+    """DSH/OpenCode sidecars must not be accepted and then silently dropped."""
+    monkeypatch.setattr(module, "observed_data_path", lambda _agent: None)
+    host = WatcherHost()
+    config = _section(tmp_path)
+
+    broadcaster = host._ensure_watchers(config)
+
+    assert broadcaster is not None
+    assert broadcaster is host._broadcaster
+    assert host._transcript_adapter is None
+    assert host._gateway_adapter is None
+    assert host._codex_adapter is None
+    assert host._opencode_adapter is None
+    event = UnifiedEvent(
+        agent="dsh", session="sidecar-session", event=EVENT_TURN_END,
+        event_id="agent-event:dsh:sidecar-session:1",
+        summary="一轮结束", ts=to_iso_utc(time.time() - 10),
+        source_type="agent_event/dsh", executor="dsh",
+    )
+    host._agent_event_queue.put((event, time.time()))
+    fed: list[str] = []
+    host._feed_tracker = lambda item: fed.append(item.event_id) or []
+
+    host._poll_once(config)
+
+    assert fed == [event.event_id]
+    assert host._event_ledger[event.event_id] == module.EVENT_STATE_DONE
+
+
+def test_external_event_queue_rejects_overflow_and_reports_drops() -> None:
+    host = WatcherHost()
+    host._agent_event_queue = queue.Queue(maxsize=1)
+    first = UnifiedEvent(
+        agent="dsh", session="s1", event=EVENT_TURN_END,
+        event_id="agent-event:dsh:1", summary="一轮结束",
+        ts=to_iso_utc(time.time()),
+    )
+    second = first.model_copy(update={"event_id": "agent-event:dsh:2"})
+
+    assert host._on_agent_observation_event(first) is True
+    assert host._on_agent_observation_event(second) is False
+
+    status = host._external_event_status()
+    assert status["received"] == 2
+    assert status["dropped"] == 1
+    assert status["queued"] == 1
+    assert status["capacity"] == 1
+    assert status["last_received_at"] > 0
+    assert any("外部 Agent 事件队列已满" in text for text in host.logger.texts("warning"))

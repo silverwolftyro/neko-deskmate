@@ -1,15 +1,14 @@
 """A2619 InputControlGuard 状态机单测。
 
 覆盖：
-- 禁用放行、无匹配放行、缺标识拒绝
-- PreToolUse：授权单次/摘要绑定/重复/超时/等待队列上限
-- PreSkill：Always deny
-- PostToolUse：状态流转 + 审计
-- 会话结束清理 + 未结束 incident 不变为已停止
-- Tick：pending 超时 → expired；active 租约到期 → unconfirmed
-- 恢复：重启后 unresolved incident 重建 _by_tool index
-- 审计：不存原文、audit_callback 异常不影响授权流
-- 撤销/撤销所有/通知
+- 禁用 / 无匹配不介入
+- PreToolUse：只记录持续告警，不阻断、不等待、不超时拒绝
+- PreSkill：只记录持续告警，不阻断
+- PostToolUse：不自动清除未确认告警
+- 会话结束 / Tick：旧 pending 转为持续告警
+- 恢复：重启后 unresolved incident 重建 index
+- 审计：不存原文、audit_callback 异常不影响告警
+- 显式 deny / revoke 仅用于旧版兼容 incident
 
 全部 mock：不发送键鼠、不注册热键、不杀进程、不访问真实用户配置。
 """
@@ -25,6 +24,7 @@ from plugin.plugins.agent_deskmate.input_control_guard import (
     NullCancellationBackend,
     _Waiter,
 )
+from plugin.plugins.agent_deskmate.input_control_store import InputControlStore
 from plugin.plugins.agent_deskmate.input_guard import (
     detect_input_control,
 )
@@ -103,104 +103,71 @@ class TestBasicGate:
         result = guard.pre_tool(_payload())
         assert result == {}
 
-    def test_no_match_allows(self):
+    def test_no_match_abstains_without_an_allow_decision(self):
         guard = _make_guard()
         result = guard.pre_tool(_payload(tool_input={"command": "echo hello"}))
-        assert result["hookSpecificOutput"]["permissionDecision"] == "allow"
+        assert result == {}
 
-    def test_non_dict_payload_is_denied(self):
+    def test_non_dict_payload_abstains(self):
         guard = _make_guard()
         result = guard.pre_tool("not a dict")
-        assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert result == {}
 
-    def test_missing_session_id_is_denied(self):
+    def test_missing_session_id_abstains(self):
         guard = _make_guard()
         p = _payload()
         p["session_id"] = ""
         result = guard.pre_tool(p)
-        assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert result == {}
 
-    def test_missing_tool_use_id_is_denied(self):
+    def test_missing_tool_use_id_abstains(self):
         guard = _make_guard()
         p = _payload()
         p["tool_use_id"] = ""
         result = guard.pre_tool(p)
-        assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert result == {}
 
 
 # ── 2. PreToolUse 授权单次 ──────────────────────────────────────────────
 
-class TestPreToolAuthorizeOnce:
-    def test_authorize_once_returns_resolved(self):
+class TestPreToolAlertOnly:
+    def test_match_records_unconfirmed_alert_and_returns_empty(self):
         guard = _make_guard()
-        payload = _payload()
-        # pre_tool blocks waiting; run in thread
-        result_holder: list = []
-
-        def run_pre():
-            result_holder.append(guard.pre_tool(payload))
-
-        t = threading.Thread(target=run_pre)
-        t.start()
-        time.sleep(0.2)  # let it block
-
-        # Find the incident
+        result = guard.pre_tool(_payload())
+        assert result == {}
         rows = guard.store.snapshot()
         assert len(rows) == 1
-        iid = rows[0]["incident_id"]
+        assert rows[0]["state"] == "unconfirmed"
+        assert rows[0]["decision"] == "abstain"
+        assert rows[0]["cancel_result"] == "unconfirmed"
 
-        # Authorize
-        result = guard.authorize_once(iid, expected_digest=rows[0]["input_digest"])
-        t.join(timeout=5)
-
-        assert result == "resolved"
-        assert result_holder[0]["hookSpecificOutput"]["permissionDecision"] == "allow"
-
-    def test_authorize_once_wrong_digest_rejected(self):
+    def test_duplicate_tool_use_id_does_not_duplicate_alert(self):
         guard = _make_guard()
         payload = _payload()
-        result_holder = []
+        assert guard.pre_tool(payload) == {}
+        assert guard.pre_tool(payload) == {}
+        assert len(guard.store.snapshot()) == 1
 
-        def run_pre():
-            result_holder.append(guard.pre_tool(payload))
-
-        t = threading.Thread(target=run_pre)
-        t.start()
-        time.sleep(0.2)
-
-        rows = guard.store.snapshot()
-        iid = rows[0]["incident_id"]
-        result = guard.authorize_once(iid, expected_digest="wrong-digest")
-        t.join(timeout=5)
-
-        assert result == "unknown"
-        assert result_holder[0]["hookSpecificOutput"]["permissionDecision"] == "deny"
-
-    def test_authorize_twice_same_incident_is_already_resolved(self):
+    def test_unconfirmed_alert_survives_post_tool(self):
         guard = _make_guard()
         payload = _payload()
-        result_holder = []
-
-        def run_pre():
-            result_holder.append(guard.pre_tool(payload))
-
-        t = threading.Thread(target=run_pre)
-        t.start()
-        time.sleep(0.2)
+        guard.pre_tool(payload)
+        guard.post_tool(payload)
         rows = guard.store.snapshot()
-        iid = rows[0]["incident_id"]
-        guard.authorize_once(iid, expected_digest=rows[0]["input_digest"])
-        t.join(timeout=5)
+        assert rows[0]["state"] == "unconfirmed"
 
-        # Second authorize
-        result = guard.authorize_once(iid, expected_digest=rows[0]["input_digest"])
-        assert result == "already-resolved"
+    def test_acknowledge_clears_unconfirmed_alert(self):
+        guard = _make_guard()
+        guard.pre_tool(_payload())
+        iid = guard.store.snapshot()[0]["incident_id"]
+        assert guard.acknowledge(iid) == "acknowledged"
+        assert guard.snapshot(unresolved_only=True) == []
 
 
 # ── 3. 重复 tool_use_id 拒绝 ───────────────────────────────────────────
 
 class TestDuplicateRejection:
-    def test_duplicate_tool_use_id_is_denied(self):
+    def test_duplicate_tool_use_id_abstains_without_new_alert(self):
         guard = _make_guard()
         payload = _payload()
         guard.store.upsert({
@@ -211,45 +178,39 @@ class TestDuplicateRejection:
             "state": "pending",
             "input_digest": "abcd",
         })
-        # Need to populate _by_tool for the guard to detect duplicate
         guard._by_tool[("claude-code", "s1", "tu-1")] = "existing"
         result = guard.pre_tool(payload)
-        assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
-        assert "重复" in result["hookSpecificOutput"]["permissionDecisionReason"]
+        assert result == {}
+        assert len(guard.store.snapshot()) == 1
 
 
-# ── 4. 超时拒绝 ────────────────────────────────────────────────────────
+# ── 4. 旧 pending 转为持续告警 ─────────────────────────────────────────
 
-class TestTimeout:
-    def test_pending_timeout_denies(self):
+class TestLegacyPendingConversion:
+    def test_pending_timeout_becomes_persistent_alert(self):
         now = [100.0]
 
         def frozen_now():
             return now[0]
 
         guard = _make_guard(timeout=2.0, now_fn=frozen_now)
-        payload = _payload()
-
-        result_holder = []
-
-        def run_pre():
-            result_holder.append(guard.pre_tool(payload))
-
-        t = threading.Thread(target=run_pre)
-        t.start()
-        time.sleep(0.1)
-
-        guard.store.snapshot()
-        # Advance past timeout
+        guard.store.upsert({
+            "incident_id": "legacy1",
+            "agent": "claude-code",
+            "session_id": "s1",
+            "tool_use_id": "tu-1",
+            "state": "pending",
+            "input_digest": "abcd",
+            "expires_at": 101.0,
+        })
+        guard._by_tool[("claude-code", "s1", "tu-1")] = "legacy1"
         now[0] = 200.0
         guard.tick()
-        t.join(timeout=5)
+        row = guard.store.get("legacy1")
+        assert row["state"] == "unconfirmed"
+        assert row["decision"] == "abstain"
 
-        assert result_holder[0]["hookSpecificOutput"]["permissionDecision"] == "deny"
-        assert "超时" in result_holder[0]["hookSpecificOutput"]["permissionDecisionReason"]
-
-    def test_authorize_after_timeout_returns_expired(self):
-        """授权时 incident 已超期 → authorize_once 返回 'expired'。"""
+    def test_authorize_after_timeout_returns_expired_without_denial(self):
         now = [100.0]
 
         def frozen_now():
@@ -261,7 +222,6 @@ class TestTimeout:
             active_lease_seconds=1.0,
             now_fn=frozen_now,
         )
-        # 手工建一个 pending incident
         inc = {
             "incident_id": "to1",
             "agent": "claude-code",
@@ -273,7 +233,7 @@ class TestTimeout:
             "rule": "send_keys",
             "created_at": 100.0,
             "updated_at": 100.0,
-            "expires_at": 101.0,  # 将在 now=102 时过期
+            "expires_at": 101.0,
             "active_started_at": 0.0,
             "active_expires_at": 0.0,
             "revocation_epoch": 0,
@@ -283,19 +243,19 @@ class TestTimeout:
         guard._by_tool[("claude-code", "s1", "tu-1")] = "to1"
         w = _Waiter()
         guard._waiters["to1"] = w
-
-        # 推进时间到过期之后
         now[0] = 102.0
         result = guard.authorize_once("to1", expected_digest=inc["input_digest"])
         assert result == "expired"
         row = guard.store.get("to1")
         assert row["state"] == "expired"
+        assert row["decision"] == "abstain"
+        assert w.decision == "abstain"
 
 
 # ── 5. PreSkill 永远拒绝 ────────────────────────────────────────────────
 
-class TestPreSkillRejection:
-    def test_pre_skill_always_denies(self):
+class TestPreSkillAlertOnly:
+    def test_pre_skill_records_unconfirmed_alert_without_blocking(self):
         guard = _make_guard()
         payload = {
             "agent": "claude-code",
@@ -306,8 +266,10 @@ class TestPreSkillRejection:
             "hook_event_name": "PreSkillShellCommand",
         }
         result = guard.pre_skill(payload)
-        assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
-        assert "技能" in result["hookSpecificOutput"]["permissionDecisionReason"]
+        assert result == {}
+        row = guard.store.snapshot()[0]
+        assert row["state"] == "unconfirmed"
+        assert row["decision"] == "abstain"
 
     def test_pre_skill_no_match_returns_empty(self):
         guard = _make_guard()
@@ -535,6 +497,57 @@ class TestRevokeAll:
         assert count == 3
 
 
+class TestAcknowledge:
+    def test_unconfirmed_can_be_acknowledged_without_claiming_stop(self):
+        guard = _make_guard()
+        guard.store.upsert({
+            "incident_id": "ack1",
+            "agent": "claude-code",
+            "session_id": "s1",
+            "tool_use_id": "tu-1",
+            "state": "unconfirmed",
+            "input_digest": "abcd",
+            "summary": "test",
+            "rule": "send_keys",
+            "created_at": 1.0,
+            "updated_at": 1.0,
+            "expires_at": 2.0,
+            "active_started_at": 1.0,
+            "active_expires_at": 2.0,
+            "revocation_epoch": 0,
+            "cancel_result": "unconfirmed",
+        })
+
+        assert guard.acknowledge("ack1") == "acknowledged"
+        row = guard.store.get("ack1")
+        assert row["state"] == "acknowledged"
+        assert row["cancel_result"] == "unconfirmed"
+        assert guard.snapshot(unresolved_only=True) == []
+
+    def test_active_incident_cannot_be_acknowledged_directly(self):
+        guard = _make_guard()
+        guard.store.upsert({
+            "incident_id": "ack2",
+            "agent": "claude-code",
+            "session_id": "s1",
+            "tool_use_id": "tu-2",
+            "state": "active",
+            "input_digest": "abcd",
+            "summary": "test",
+            "rule": "send_keys",
+            "created_at": 1.0,
+            "updated_at": 1.0,
+            "expires_at": 2.0,
+            "active_started_at": 1.0,
+            "active_expires_at": 2.0,
+            "revocation_epoch": 0,
+            "cancel_result": "",
+        })
+
+        assert guard.acknowledge("ack2") == "not-acknowledgeable"
+        assert guard.store.get("ack2")["state"] == "active"
+
+
 # ── 10. session_end ─────────────────────────────────────────────────────
 
 class TestSessionEnd:
@@ -566,7 +579,7 @@ class TestSessionEnd:
         assert row["state"] == "ended"
         assert row["cancel_result"] == "confirmed_by_session_end"
 
-    def test_session_end_denies_pending(self):
+    def test_session_end_converts_pending_to_persistent_alert(self):
         guard = _make_guard()
         now = time.time()
         inc = {
@@ -593,8 +606,8 @@ class TestSessionEnd:
         guard.session_end("claude-code", "s1")
 
         row = guard.store.get("se2")
-        assert row["state"] == "revoked"
-        assert row["decision"] == "deny"
+        assert row["state"] == "unconfirmed"
+        assert row["decision"] == "abstain"
 
 
 # ── 11. tick 超时流转 ──────────────────────────────────────────────────
@@ -630,9 +643,10 @@ class TestTickTimeout:
         guard.tick()
         t.join(timeout=5)
 
-        assert result_holder[0]["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert result_holder[0] == {}
         row = guard.store.get(iid)
-        assert row["state"] == "expired"
+        assert row["state"] == "unconfirmed"
+        assert row["decision"] == "abstain"
 
     def test_tick_marks_active_as_unconfirmed(self):
         backend = MagicMock()
@@ -709,6 +723,48 @@ class TestRestoreIndex:
         assert key in guard._by_tool
         assert guard._by_tool[key] == "restore1"
 
+    def test_retired_cdp_rule_is_acknowledged_on_restore(self):
+        store = _make_store()
+        store.upsert({
+            "incident_id": "old-cdp",
+            "agent": "claude-code",
+            "session_id": "s1",
+            "tool_use_id": "tu-old",
+            "rule": "cdp_input",
+            "state": "unconfirmed",
+            "decision": "abstain",
+            "cancel_result": "unconfirmed",
+            "created_at": 1.0,
+            "updated_at": 1.0,
+        })
+        guard = _make_guard(store, now_fn=lambda: 10.0)
+        row = store.get("old-cdp")
+        assert row["state"] == "acknowledged"
+        assert row["decision"] == "abstain"
+        assert row["acknowledged_at"] == 10.0
+        assert ("claude-code", "s1", "tu-old") not in guard._by_tool
+
+    def test_legacy_ui_automation_alert_is_retired_but_new_alert_survives(self):
+        store = _make_store()
+        for incident_id, created_at in (("old-ui", 1.0), ("new-ui", 1797206401.0)):
+            store.upsert({
+                "incident_id": incident_id,
+                "agent": "claude-code",
+                "session_id": "s1",
+                "tool_use_id": incident_id,
+                "rule": "ui_automation",
+                "state": "unconfirmed",
+                "decision": "abstain",
+                "cancel_result": "unconfirmed",
+                "created_at": created_at,
+                "updated_at": created_at,
+            })
+        guard = _make_guard(store, now_fn=lambda: 1797206402.0)
+        assert store.get("old-ui")["state"] == "acknowledged"
+        assert store.get("new-ui")["state"] == "unconfirmed"
+        assert guard._by_tool[("claude-code", "s1", "new-ui")] == "new-ui"
+        assert ("claude-code", "s1", "old-ui") not in guard._by_tool
+
     def test_active_becomes_unconfirmed_on_restore(self):
         """重启时 active incident → unconfirmed（需要重新授权）。"""
         store = _make_store()
@@ -735,6 +791,37 @@ class TestRestoreIndex:
         row = guard.store.get("restore2")
         assert row["state"] == "unconfirmed"
         assert row["cancel_result"] == "unconfirmed"
+
+    def test_real_store_restart_restores_active_incident(self, tmp_path):
+        """真实持久化 store 重启时不能重复传入 incident_id。"""
+        path = tmp_path / "incidents.json"
+        store = InputControlStore(path)
+        now = time.time()
+        store.upsert({
+            "incident_id": "restore-real",
+            "agent": "claude-code",
+            "session_id": "s1",
+            "tool_use_id": "tu-1",
+            "state": "active",
+            "input_digest": "abcd",
+            "summary": "test",
+            "rule": "send_keys",
+            "created_at": now,
+            "updated_at": now,
+            "expires_at": now + 120,
+            "active_started_at": now,
+            "active_expires_at": now + 600,
+            "revocation_epoch": 0,
+            "cancel_result": "",
+        })
+
+        restarted_store = InputControlStore(path)
+        guard = _make_guard(store=restarted_store)
+
+        row = restarted_store.get("restore-real")
+        assert row["state"] == "unconfirmed"
+        assert row["cancel_result"] == "unconfirmed"
+        assert guard._by_tool[("claude-code", "s1", "tu-1")] == "restore-real"
 
 
 # ── 13. 审计：callback 异常不影响授权 ─────────────────────────────────
@@ -827,31 +914,17 @@ class TestNotices:
 
     def test_pre_tool_adds_notice_on_detection(self):
         guard = _make_guard()
-        payload = _payload()
-        result_holder = []
-
-        def run_pre():
-            result_holder.append(guard.pre_tool(payload))
-
-        t = threading.Thread(target=run_pre)
-        t.start()
-        time.sleep(0.1)
-        rows = guard.store.snapshot()
-        iid = rows[0]["incident_id"]
-        guard.authorize_once(iid, expected_digest=rows[0]["input_digest"])
-        t.join(timeout=5)
-
+        guard.pre_tool(_payload())
         notices = guard.drain_notices()
-        assert any("键鼠接管" in n for n in notices)
+        assert any("只告警" in n and "不自动阻断" in n for n in notices)
 
 
 # ── 16. 待决上限 ───────────────────────────────────────────────────────
 
 class TestPendingCap:
-    def test_too_many_pending_denies_new(self):
+    def test_too_many_unresolved_alerts_does_not_block_new(self):
         guard = _make_guard()
         now = time.time()
-        # Pre-fill with MAX pending incidents
         for i in range(8):
             inc = {
                 "incident_id": f"cap{i}",
@@ -873,11 +946,10 @@ class TestPendingCap:
             guard.store.upsert(inc)
             guard._by_tool[("claude-code", f"s{i}", f"tu-{i}")] = f"cap{i}"
 
-        # 9th request should be denied
         payload = _payload(session="s_new", tool_use_id="tu_new")
         result = guard.pre_tool(payload)
-        assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
-        assert "待决" in result["hookSpecificOutput"]["permissionDecisionReason"]
+        assert result == {}
+        assert len(guard.store.snapshot()) == 8
 
 
 # ── 17. NullCancellationBackend ────────────────────────────────────────
@@ -894,7 +966,7 @@ class TestNullCancellationBackend:
 class TestPromptNoteIntegration:
     def test_note_prompt_records_context(self):
         guard = _make_guard()
-        payload = {"prompt": "我想用 pyautogui 操作桌面", "session_id": "s1", "agent": "claude-code"}
+        payload = {"prompt": "请运行 pyautogui.click(1, 2)", "session_id": "s1", "agent": "claude-code"}
         guard.note_prompt(payload)
         key = ("claude-code", "s1")
         assert key in guard._prompt_context
@@ -917,36 +989,17 @@ class TestPromptNoteIntegration:
         assert len(guard._prompt_context) <= 256
 
 
-# ── 19. deny_stop_response / allow_once_response 通过 guard 返回 ──────
+# ── 19. guard 永远不代替 Claude Code 返回权限决定 ──────
 
 class TestGuardResponseOutput:
-    def test_pre_tool_deny_has_correct_schema(self):
+    def test_pre_tool_match_returns_empty_and_records_alert(self):
         guard = _make_guard()
-        payload = _payload()
-        result = guard.pre_tool(payload)
-        out = result["hookSpecificOutput"]
-        assert out["hookEventName"] == "PreToolUse"
-        assert out["permissionDecision"] == "deny"
-        assert out["permissionDecisionReason"]
-        assert result.get("continue") is False
-        assert "stopReason" in result
+        result = guard.pre_tool(_payload())
+        assert result == {}
+        assert guard.store.snapshot()[0]["state"] == "unconfirmed"
 
-    def test_pre_tool_allow_has_correct_schema(self):
+    def test_pre_tool_no_match_returns_empty_for_native_flow(self):
         guard = _make_guard()
-        payload = _payload()
-        result_holder = []
-
-        def run_pre():
-            result_holder.append(guard.pre_tool(payload))
-
-        t = threading.Thread(target=run_pre)
-        t.start()
-        time.sleep(0.1)
-        rows = guard.store.snapshot()
-        iid = rows[0]["incident_id"]
-        guard.authorize_once(iid, expected_digest=rows[0]["input_digest"])
-        t.join(timeout=5)
-
-        out = result_holder[0]["hookSpecificOutput"]
-        assert out["hookEventName"] == "PreToolUse"
-        assert out["permissionDecision"] == "allow"
+        result = guard.pre_tool(_payload(tool_input={"command": "echo hello"}))
+        assert result == {}
+        assert guard.store.snapshot() == []

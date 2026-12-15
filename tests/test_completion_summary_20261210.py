@@ -109,7 +109,7 @@ def test_summary_replaces_completion_text_and_voice_once() -> None:
     assert len(notices) == 1
     notice = notices[0]
     assert notice.kind == "completion_summary"
-    assert notice.headline == "测试全部通过。"
+    assert notice.headline == "[Claude Code] demo 测试全部通过。"
     assert notice.detail == ""
     assert notice.spoken == "测试全部通过。"
     assert notice.voice_allowed is True
@@ -130,7 +130,7 @@ def test_stop_clear_after_turn_end_does_not_invalidate_summary() -> None:
     notices = tracker.tick(T0 + 36)
     assert len(notices) == 1
     assert notices[0].kind == "completion_summary"
-    assert notices[0].headline == "Stop 之后的完成摘要。"
+    assert notices[0].headline == "[Claude Code] demo Stop 之后的完成摘要。"
 
 
 @pytest.mark.parametrize("result", ["", "长" * 241])
@@ -143,7 +143,7 @@ def test_empty_or_oversized_summary_falls_back_once(result: str) -> None:
     notices = tracker.tick(T0 + 32)
     assert len(notices) == 1
     assert notices[0].kind != "completion_summary"
-    assert notices[0].headline.endswith("claude-code 本轮结束，但摘要生成失败")
+    assert notices[0].headline == "[Claude Code] demo 本轮结束，但摘要生成失败"
     assert "请查看 Agent 原始回复" in notices[0].detail
     assert tracker.tick(T0 + 100) == []
 
@@ -192,7 +192,7 @@ def test_final_reply_arriving_late_in_quiet_window_still_uses_summary() -> None:
     notices = tracker.tick(T0 + 32)
     assert len(notices) == 1
     assert notices[0].kind == "completion_summary"
-    assert notices[0].headline == "最终回复的完成摘要。"
+    assert notices[0].headline == "[Claude Code] demo 最终回复的完成摘要。"
 
 
 def test_tracker_waits_for_manager_retry_even_when_poll_is_delayed() -> None:
@@ -260,7 +260,7 @@ def test_final_reply_retry_success_uses_summary() -> None:
     notices = tracker.tick(T0 + 32)
     assert len(notices) == 1
     assert notices[0].kind == "completion_summary"
-    assert notices[0].headline == "重试后的完成摘要。"
+    assert notices[0].headline == "[Claude Code] demo 重试后的完成摘要。"
 
 
 def test_model_exception_falls_back_once() -> None:
@@ -594,7 +594,7 @@ def test_new_real_round_restores_generic_without_final_reply() -> None:
     tracker.feed(_boundary(T0 + 33))
     notices = tracker.tick(T0 + 64)
     assert len(notices) == 1
-    assert notices[0].headline.endswith("claude-code 停下来了，等你继续")
+    assert notices[0].headline == "[Claude Code] demo 停下来了，等你继续"
 
 
 
@@ -623,7 +623,7 @@ def test_background_active_keeps_staged_summary_until_clear() -> None:
     notices = tracker.tick(T0 + 35)
     assert len(notices) == 1
     assert notices[0].kind == "completion_summary"
-    assert notices[0].headline == "后台结束后的完成摘要。"
+    assert notices[0].headline == "[Claude Code] demo 后台结束后的完成摘要。"
 
 
 def test_missing_sidecar_survives_background_active_until_clear() -> None:

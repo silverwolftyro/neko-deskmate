@@ -5,7 +5,12 @@ import json
 from pathlib import Path
 
 import pytest
-from plugin.plugins.agent_deskmate.agent_intent import read_agent_intent
+from plugin.plugins.agent_deskmate.agent_intent import (
+    claude_record_intent,
+    clean_intent_text,
+    codex_record_intent,
+    read_agent_intent,
+)
 
 
 def _write(path: Path, records: list[dict]) -> None:
@@ -241,3 +246,85 @@ def test_codex_intent_turn_context_after_user_does_not_hide_task(tmp_path: Path)
         "codex", str(path), tool_name="shell", command="git status",
         turn_id="t1", codex_root=root,
     ) == {"user_task": "检查状态", "agent_lead": ""}
+
+
+def test_claude_intent_ignores_task_notification_envelope() -> None:
+    record = {
+        "type": "user",
+        "message": {"content": (
+            "<task-notification><task-id>abc</task-id>"
+            "<output-file>private</output-file></task-notification>"
+        )},
+    }
+    assert claude_record_intent(record) == ("", "")
+
+
+def test_claude_intent_strips_image_placeholders_from_title() -> None:
+    record = {
+        "type": "user",
+        "message": {"content": (
+            "[Image #213] 修复面板加载错误\n"
+            "[Image: source: C:\\tmp\\screen.png]"
+        )},
+    }
+    assert claude_record_intent(record) == ("修复面板加载错误", "")
+
+
+def test_claude_intent_strips_self_closing_placeholder_content() -> None:
+    record = {
+        "type": "user",
+        "message": {"content": (
+            '检查一下 <placeholder_content id="7fd0aafb" />'
+        )},
+    }
+    assert claude_record_intent(record) == ("检查一下", "")
+
+
+def test_claude_intent_keeps_real_text_beside_synthetic_envelopes() -> None:
+    record = {
+        "type": "user",
+        "message": {"content": (
+            "<system-reminder>ignore me</system-reminder>"
+            "<task-notification>ignore me too</task-notification>"
+            "检查插件状态"
+        )},
+    }
+    assert claude_record_intent(record) == ("检查插件状态", "")
+
+
+def test_codex_user_text_strips_image_placeholders() -> None:
+    from plugin.plugins.agent_deskmate.agent_intent import _codex_user_text
+
+    assert _codex_user_text("[Image #1] 检查状态 [Image: source: C:\\tmp\\x.png]") == "检查状态"
+
+
+def test_intent_text_is_bounded_single_line_and_redacts_obvious_secrets() -> None:
+    text = clean_intent_text("修复\n标题 token=super-secret " + "x" * 200)
+    assert "\n" not in text
+    assert "super-secret" not in text
+    assert "[已隐藏]" in text
+    assert len(text) <= 120
+
+
+def test_claude_record_intent_uses_user_text_or_target_tool_preamble_only() -> None:
+    user = {"type": "user", "message": {"content": "修复 Hub 标题"}}
+    assert claude_record_intent(user) == ("修复 Hub 标题", "")
+    assistant = {
+        "type": "assistant",
+        "message": {"content": [
+            {"type": "text", "text": "先定位渲染分支。"},
+            {"type": "tool_use", "id": "t1", "name": "Read", "input": {}},
+            {"type": "tool_use", "id": "t2", "name": "Edit", "input": {}},
+        ]},
+    }
+    assert claude_record_intent(assistant, "t2") == ("", "先定位渲染分支。")
+
+
+def test_codex_record_intent_ignores_reasoning_and_tool_content() -> None:
+    assert codex_record_intent(_response("user", "修复标题")) == ("修复标题", "")
+    assert codex_record_intent(_response("assistant", "先读代码")) == ("", "先读代码")
+    poisoned = {
+        "type": "response_item",
+        "payload": {"type": "reasoning", "summary": [{"text": "secret reasoning"}]},
+    }
+    assert codex_record_intent(poisoned) == ("", "")

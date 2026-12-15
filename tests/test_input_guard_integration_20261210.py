@@ -36,10 +36,20 @@ def test_guard_hook_events_are_installed_and_removed(tmp_path: Path) -> None:
     assert installed["ok"] is True
     payload = json.loads(settings.read_text(encoding="utf-8"))
     hooks = payload["hooks"]
-    pre = hooks[hooksetup.PRE_TOOL_EVENT_NAME][0]["hooks"][0]
-    skill = hooks[hooksetup.PRE_SKILL_EVENT_NAME][0]["hooks"][0]
-    assert pre["onFailure"] == "block"
-    assert skill["onFailure"] == "block"
+    pre = next(
+        hook for group in hooks[hooksetup.PRE_TOOL_EVENT_NAME]
+        for hook in group["hooks"]
+        if hooksetup.INPUT_GUARD_MARKER in hook["command"]
+    )
+    skill = next(
+        hook for group in hooks[hooksetup.PRE_SKILL_EVENT_NAME]
+        for hook in group["hooks"]
+        if hooksetup.INPUT_GUARD_MARKER in hook["command"]
+    )
+    assert any(group.get("matcher") == ".*" and pre in group["hooks"]
+               for group in hooks[hooksetup.PRE_TOOL_EVENT_NAME])
+    assert pre["onFailure"] == "continue"
+    assert skill["onFailure"] == "continue"
     assert hooksetup.INPUT_GUARD_MARKER in pre["command"]
     assert hooksetup.INPUT_GUARD_MARKER in skill["command"]
     assert f"--event {hooksetup.PRE_TOOL_EVENT_NAME}" in pre["command"]
@@ -71,11 +81,11 @@ def test_guard_health_requires_skill_command_hook(tmp_path: Path) -> None:
     assert health.action == "hook_install"
 
 
-def test_timeout_layers_cover_maximum_authorization_wait() -> None:
+def test_timeout_layers_fail_open_quickly() -> None:
     from plugin.plugins.agent_deskmate.input_guard_relay import PRE_TIMEOUT
 
-    assert PRE_TIMEOUT > 240
-    assert hooksetup.INPUT_GUARD_TIMEOUT_SECONDS > PRE_TIMEOUT
+    assert PRE_TIMEOUT <= 3
+    assert PRE_TIMEOUT < hooksetup.INPUT_GUARD_TIMEOUT_SECONDS <= 15
 
 
 def test_hub_renders_guard_without_session_cards() -> None:
@@ -89,13 +99,28 @@ def test_hub_renders_guard_without_session_cards() -> None:
     state = WaitingState(cards=(), notices=(), input_guard=(row,))
     html = build_waiting_html(state)
     assert 'class="input-guard unconfirmed"' in html
-    assert "结束状态未确认" in html
-    assert "不会宣称已停止" in html
+    assert "N.E.K.O 同桌猫 · 检测到键鼠相关调用（未阻断）" in html
+    assert "插件只告警，不自动阻止" in html
     assert "input_guard_allow_inc1" not in html
-    assert "撤销后续授权" in html
+    assert "撤销后续授权" not in html
+    assert "已知晓，收起警示" in html
 
 
-def test_hub_allow_action_binds_incident_and_digest() -> None:
+def test_hub_ack_action_binds_incident():
+    row = InputGuardRow(
+        incident_id="inc1b", agent="claude-code", session="s1",
+        state="unconfirmed", summary="检测到键鼠注入命令",
+        action="键盘 / 鼠标输入注入", target="当前桌面",
+        created_at=1.0, updated_at=2.0, input_digest="a" * 64,
+        cancel_result="unconfirmed",
+    )
+    state = WaitingState(cards=(), notices=(), input_guard=(row,))
+    action = build_waiting_actions(state)["input_guard_ack_inc1b"]
+    assert action["entry"] == "input_guard_ack"
+    assert action["args"] == {"incident_id": "inc1b"}
+
+
+def test_hub_does_not_offer_automatic_authorization_actions() -> None:
     row = InputGuardRow(
         incident_id="inc2", agent="claude-code", session="s1",
         state="pending", summary="检测到键鼠注入命令",
@@ -103,11 +128,9 @@ def test_hub_allow_action_binds_incident_and_digest() -> None:
         created_at=1.0, updated_at=2.0, input_digest="b" * 64,
     )
     state = WaitingState(cards=(), notices=(), input_guard=(row,))
-    action = build_waiting_actions(state)["input_guard_allow_inc2"]
-    assert action["entry"] == "input_guard_decide"
-    assert action["args"] == {
-        "incident_id": "inc2", "decision": "allow", "input_digest": "b" * 64,
-    }
+    actions = build_waiting_actions(state)
+    assert "input_guard_allow_inc2" not in actions
+    assert "input_guard_deny_inc2" not in actions
 
 
 def test_input_control_command_fact_is_critical() -> None:
@@ -145,14 +168,13 @@ def test_allow_action_rejects_foreign_view() -> None:
     host._input_guard.authorize_once.assert_not_called()
 
 
-def test_relay_selfcheck_fails_without_detector(monkeypatch) -> None:
+def test_relay_selfcheck_confirms_transport_only(monkeypatch) -> None:
     from plugin.plugins.agent_deskmate import input_guard_relay as relay
 
     emitted: list[dict] = []
-    monkeypatch.setattr(relay, "detect_input_control", None)
     monkeypatch.setattr(relay, "_emit", emitted.append)
-    assert relay.main(["--selfcheck"]) == 2
-    assert emitted == [{"ok": False, "script": relay.__file__}]
+    assert relay.main(["--selfcheck"]) == 0
+    assert emitted[0]["transport_only"] is True
 
 
 def test_input_guard_settings_validate_bounds() -> None:

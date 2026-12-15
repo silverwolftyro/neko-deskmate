@@ -77,7 +77,7 @@ def test_restore_completion_settles_once_after_reload() -> None:
     notices = tracker.tick(ended + 31)
     assert len(notices) == 1
     assert notices[0].role == Role.BOUNDARY
-    assert notices[0].headline == "claude-code 停下来了，等你继续"
+    assert notices[0].headline == "[Claude Code] 停下来了，等你继续"
     assert notices[0].detail == "跑了 不到 1 分钟"
     assert notices[0].spoken == "claude-code 停下来了，等你看看。"
     assert tracker.tick(ended + 32) == []
@@ -93,7 +93,7 @@ def test_restore_without_started_at_has_headline_only() -> None:
     assert len(notices) == 1
     assert notices[0].detail == ""
     assert notices[0].lines() == (
-        "claude-code 停下来了，等你继续",)
+        "[Claude Code] 停下来了，等你继续",)
 
 
 def test_restore_rejects_a_session_that_already_moved_on() -> None:

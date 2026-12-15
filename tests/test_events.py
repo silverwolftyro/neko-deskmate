@@ -18,6 +18,7 @@ from plugin.plugins.agent_deskmate.events import (
     EVENT_TOOL_RESULT,
     EVENT_TOOL_USE,
     EVENT_TURN_END,
+    EVENT_TURN_START,
     EVIDENCE_MCP_DELEGATION,
     EVIDENCE_NONE,
     EVIDENCE_SIDECHAIN,
@@ -26,10 +27,12 @@ from plugin.plugins.agent_deskmate.events import (
     attribute,
     check_attribution,
     delegated_server,
+    is_transport_session,
     parse_gateway_row,
     parse_transcript_line,
     parse_transcript_line_with_text,
     to_iso_utc,
+    transport_session,
 )
 from pydantic import ValidationError
 
@@ -328,16 +331,19 @@ def test_tool_result_content_is_never_read() -> None:
     assert secret not in repr(events[0])
 
 
-def test_a_user_record_whose_content_is_a_string_is_skipped() -> None:
-    # 实测 192 条：用户直接说话，content 是字符串不是列表。不许炸。
+def test_a_user_record_whose_content_is_a_string_emits_content_free_activity() -> None:
+    # 用户直接说话只产生恢复信号；正文不得进入任何事件字段。
     record = {"type": "user", "sessionId": SESSION,
               "timestamp": "2026-11-15T06:00:00.500Z",
               "message": {"role": "user", "content": "帮我看一下"}}
-    assert parse_transcript_line(_json(record)) == []
+    events = parse_transcript_line(_json(record))
+    assert len(events) == 1
+    assert events[0].event == EVENT_TURN_START
+    assert "帮我看一下" not in repr(events[0])
 
 
-def test_non_tool_result_blocks_in_user_content_are_skipped() -> None:
-    # 实测 12 条 image / text 块。只取 tool_result。
+def test_user_text_and_tool_result_emit_activity_then_outcome() -> None:
+    # 实测 12 条 image / text 块。文本只作为新任务信号，不进入事件。
     record = {"type": "user", "sessionId": SESSION,
               "timestamp": "2026-11-15T06:00:00.500Z",
               "message": {"role": "user", "content": [
@@ -346,8 +352,8 @@ def test_non_tool_result_blocks_in_user_content_are_skipped() -> None:
                   {"type": "tool_result", "tool_use_id": "toolu_1"},
               ]}}
     events = parse_transcript_line(_json(record))
-    assert len(events) == 1
-    assert events[0].event == EVENT_TOOL_RESULT
+    assert [item.event for item in events] == [EVENT_TURN_START, EVENT_TOOL_RESULT]
+    assert "看图" not in repr(events[0])
 
 
 def test_a_tool_result_without_an_id_is_skipped() -> None:
@@ -475,6 +481,28 @@ def test_gateway_failure_row_is_error() -> None:
     assert event.event == EVENT_ERROR
     assert "429" in event.summary
     assert "concurrency reached" in event.summary
+
+
+def test_zero_token_gateway_failures_are_grouped_per_agent() -> None:
+    first = parse_gateway_row(dict(
+        GATEWAY_FAIL_ROW, app_type="claude-desktop", status_code=401,
+        input_tokens=0, output_tokens=0, session_id="retry-a"))
+    second = parse_gateway_row(dict(
+        GATEWAY_FAIL_ROW, app_type="claude-desktop", status_code=401,
+        input_tokens=0, output_tokens=0, session_id="retry-b"))
+    assert first is not None and second is not None
+    assert first.session == second.session == transport_session("claude-desktop")
+    assert is_transport_session(first.session)
+    assert first.event == EVENT_ERROR and first.status_code == 401
+
+
+def test_gateway_failure_with_token_usage_keeps_real_session() -> None:
+    event = parse_gateway_row(dict(
+        GATEWAY_FAIL_ROW, input_tokens=0, output_tokens=12,
+        session_id="real-session"))
+    assert event is not None
+    assert event.session == "real-session"
+    assert not is_transport_session(event.session)
 
 
 def test_gateway_tolerates_bad_cost() -> None:

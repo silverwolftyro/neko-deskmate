@@ -52,13 +52,13 @@ def _notice(role: str, light: str = Light.IDLE) -> Notice:
 # ── 1. 该念的才念 ────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("role", sorted(
-    {Role.ACTION, Role.OUTCOME, Role.BOUNDARY, Role.WAITING}))
+    {Role.ACTIVITY, Role.ACTION, Role.OUTCOME, Role.BOUNDARY, Role.WAITING}))
 @pytest.mark.parametrize("light", sorted(
     {Light.IDLE, Light.RUNNING, Light.WAITING, Light.ERROR}))
 def test_speak_matrix_is_exactly_three_cases(role: str, light: str) -> None:
     """全组合只有三个 True，多一个少一个都红。
 
-    穷举 4×4 而不是挑几条：这张表是**产品口径**（`待处理命题` §2 定稿那张），
+    穷举 5×4 而不是挑几条：这张表是**产品口径**（`待处理命题` §2 定稿那张），
     漏一种组合就等于给某个没人讨论过的情形定了性。
     """
     expected = (

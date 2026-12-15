@@ -27,7 +27,20 @@
 
 from __future__ import annotations
 
+import time as _real_time
+
+import plugin.plugins.agent_deskmate as _entrypoint_module
 import pytest
+
+# Out-of-tree release checks import the plugin through an alias. Importing a
+# same-named submodule through that alias can replace the package attribute
+# imported by the entry point. Keep the callable stable across test collection.
+_ENTRYPOINT_EXPLANATION_REVIEW = _entrypoint_module.explanation_review
+
+
+@pytest.fixture(autouse=True)
+def _restore_entrypoint_explanation_review() -> None:
+    _entrypoint_module.explanation_review = _ENTRYPOINT_EXPLANATION_REVIEW
 
 
 @pytest.fixture(autouse=True)
@@ -41,3 +54,22 @@ def _no_auto_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(module, "observed_data_path",
                         lambda *_args, **_kwargs: None)
+
+
+class _ScopedTime:
+    def __init__(self, **overrides):
+        self._overrides = overrides
+
+    def __getattr__(self, name):
+        try:
+            return self._overrides[name]
+        except KeyError:
+            return getattr(_real_time, name)
+
+
+@pytest.fixture
+def patch_module_clock():
+    """Provide the host suite's module-local clock fixture out of tree."""
+    def patch(monkeypatch, module, **overrides):
+        monkeypatch.setattr(module, "time", _ScopedTime(**overrides))
+    return patch

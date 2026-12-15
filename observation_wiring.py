@@ -32,7 +32,7 @@ class WatcherDeps:
 
 
 def ensure_watchers(host: Any, config: dict[str, Any], deps: WatcherDeps) -> Any | None:
-    """按当前配置建好适配器与播报器。配置没给路径就返回 None（不猜默认值）。"""
+    """按配置建适配器与播报器；无本地源时仍保留外部事件入口。"""
     if host._broadcaster is not None:
         return host._broadcaster
 
@@ -65,8 +65,12 @@ def ensure_watchers(host: Any, config: dict[str, Any], deps: WatcherDeps) -> Any
     opencode_db = deps.expand(section.get("opencode_db"))             or deps.observed_data_path("opencode")
     opencode_ok = opencode_db is not None and opencode_db.is_file()
     if not transcript_ok and not gateway_ok and not codex_ok and not opencode_ok:
-        host.logger.warning(
-            "所有观测源都不可用（transcript={} gateway={} codex={} opencode={}），本轮跳过",
+        # DSH/OpenCode 等 sidecar 只走 POST /hook/agent-event。
+        # 没有本地转录/数据库不代表没有观测源：这里必须继续建 broadcaster，
+        # 否则 HTTP 入口返回 200 后，watch tick 会在 drain 前提前返回。
+        host.logger.info(
+            "本地观测源均不可用（transcript={} gateway={} codex={} opencode={}），"
+            "外部 Agent 事件入口保持可用",
             projects_dir or "未配置", db_path or "未配置",
             codex_dir or "未配置", opencode_db or "未配置",
         )
@@ -80,7 +84,6 @@ def ensure_watchers(host: Any, config: dict[str, Any], deps: WatcherDeps) -> Any
             "path_missing" if codex_dir is not None else "unconfigured")
         host._source_state["opencode_db"] = (
             "path_missing" if opencode_db is not None else "unconfigured")
-        return None
 
     coalesce_seconds = deps.to_number(config.get("coalesce_seconds"), 60.0)
     # 路径配了但不存在时同样不建适配器——建了也只会 poll 出空，还误导日志。
@@ -147,7 +150,7 @@ def ensure_watchers(host: Any, config: dict[str, Any], deps: WatcherDeps) -> Any
         detail_card_resolver=host._detail_card_for_hit,
     )
     host.logger.info(
-        "观测适配器就绪 transcript={} gateway={} codex={} opencode={} "
+        "观测适配器与外部事件入口就绪 transcript={} gateway={} codex={} opencode={} "
         "合并窗口={}s 播报方式={}",
         projects_dir, db_path, codex_dir or "未配置",
         opencode_db or "未配置", coalesce_seconds,

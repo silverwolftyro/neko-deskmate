@@ -39,6 +39,7 @@ async def build_status(host: Any, deps: StatusDeps):
         stage=deps.stage,
         uptime_sec=uptime,
         adapters=host._adapter_status(),
+        external_events=host._external_event_status(),
         approval=host._approval.stats() if host._approval is not None else {"running": 0},
         authorization=(host._approval.authorization_snapshot()
                        if host._approval is not None else None),

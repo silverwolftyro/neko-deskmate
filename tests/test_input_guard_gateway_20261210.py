@@ -41,17 +41,17 @@ def _payload() -> dict:
     }
 
 
-def _wait_for_pending(store: InputControlStore) -> dict:
+def _wait_for_incident(store: InputControlStore) -> dict:
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
         rows = store.snapshot()
         if rows:
             return rows[0]
         time.sleep(0.01)
-    raise AssertionError("real gateway did not create a pending input incident")
+    raise AssertionError("real gateway did not create an input incident")
 
 
-def test_real_gateway_pre_authorize_allow_and_durable_audit(tmp_path: Path) -> None:
+def test_real_gateway_pre_records_alert_without_blocking(tmp_path: Path) -> None:
     store = InputControlStore(tmp_path / "incidents.json")
     audit_path = tmp_path / "audit.jsonl"
 
@@ -87,18 +87,17 @@ def test_real_gateway_pre_authorize_allow_and_durable_audit(tmp_path: Path) -> N
     thread = threading.Thread(target=run_pre, daemon=True)
     thread.start()
     try:
-        incident = _wait_for_pending(store)
-        assert guard.authorize_once(
-            incident["incident_id"], expected_digest=incident["input_digest"]
-        ) == "resolved", incident["state"]
+        incident = _wait_for_incident(store)
+        assert incident["state"] == "unconfirmed"
+        assert incident["decision"] == "abstain"
         thread.join(timeout=10)
         assert not thread.is_alive()
         assert errors == []
-        assert result[0]["hookSpecificOutput"]["permissionDecision"] == "allow"
+        assert result[0] == {}
         rows = gateway.audit_rows()
-        assert [row["decision"] for row in rows] == ["allow", None]
+        assert [row["decision"] for row in rows] == ["abstain"]
         disk = audit_path.read_text(encoding="utf-8")
-        assert len(disk.splitlines()) == 2
+        assert len(disk.splitlines()) == 1
         assert "computer__click" not in disk
         assert incident["input_digest"] not in disk
     finally:
@@ -106,7 +105,7 @@ def test_real_gateway_pre_authorize_allow_and_durable_audit(tmp_path: Path) -> N
         thread.join(timeout=1)
 
 
-def test_real_gateway_audit_failure_denies_without_false_memory_record(tmp_path: Path) -> None:
+def test_real_gateway_audit_failure_still_does_not_block(tmp_path: Path) -> None:
     audit_path = tmp_path / "audit-is-a-directory"
     audit_path.mkdir()
     gateway = ApprovalGateway(_Logger(), port=0, audit_path=audit_path)
@@ -125,6 +124,37 @@ def test_real_gateway_audit_failure_denies_without_false_memory_record(tmp_path:
     thread.start()
     thread.join(timeout=5)
     assert not thread.is_alive()
-    assert result[0]["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert "审计不可用" in result[0]["hookSpecificOutput"]["permissionDecisionReason"]
+    assert result[0] == {}
+    assert store.snapshot()[0]["state"] == "unconfirmed"
+    assert store.snapshot()[0]["decision"] == "abstain"
     assert gateway.audit_rows() == []
+
+
+def test_real_gateway_forwards_nonmatching_tool_to_state_without_incident(
+        tmp_path: Path) -> None:
+    seen: list[object] = []
+    gateway = ApprovalGateway(
+        _Logger(), port=0, audit_path=tmp_path / "audit.jsonl",
+        relay_token="test-token", input_guard=None,
+        agent_event_handler=seen.append,
+    )
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        gateway._port = sock.getsockname()[1]
+    assert gateway.start()
+    payload = dict(_payload(), tool_input={"command": "echo hello"})
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{gateway.port}{INPUT_PRE_PATH}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-Deskmate-Token": "test-token"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            assert json.loads(response.read()) == {}
+        assert len(seen) == 1
+        assert seen[0].event == "tool_use"
+        assert seen[0].tool == "computer__click"
+        assert "computer__click" not in seen[0].summary
+    finally:
+        gateway.stop()

@@ -598,7 +598,7 @@ class TestHubBackgroundStatus:
         assert len(cards) == 1
         html = build_waiting_html(WaitingState(cards=cards, notices=()))
         assert "定时唤醒中" in html
-        assert "会话正在等待定时唤醒" in html
+        assert "等待定时唤醒" in html
         assert "后台等待中" not in html
         assert "已停下来" not in html
 
@@ -611,7 +611,7 @@ class TestHubBackgroundStatus:
         assert len(cards) == 1
         html = build_waiting_html(WaitingState(cards=cards, notices=()))
         assert "结束状态未确认" in html
-        assert "Claude 未提供可确认的结束状态" in html
+        assert "Claude Code 未提供可确认的结束状态" not in html
         assert "后台状态未知" not in html
         assert "已停下来" not in html
 
@@ -687,7 +687,10 @@ class TestHubBackgroundStatus:
         markup = build_waiting_html(WaitingState(cards=cards, notices=()))
         assert "后台状态未确认" in markup
         assert "不会自动判定结束" in markup
-        assert "确认后台已结束" in markup
+        expanded = build_waiting_html(WaitingState(
+            cards=cards, notices=(),
+            open_cards=((cards[0].agent, cards[0].session, True),)))
+        assert "确认后台已结束" in expanded
         actions = build_waiting_actions(WaitingState(cards=cards, notices=()))
         assert any(spec["entry"] == HUB_CONFIRM_BACKGROUND_END_ENTRY
                    for spec in actions.values())

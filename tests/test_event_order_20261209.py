@@ -1,7 +1,11 @@
 """Event order buffer tests (2026-12-09)."""
 from __future__ import annotations
 
+import json
 import queue
+import socket
+import time
+import urllib.request
 from collections import OrderedDict, deque
 from types import SimpleNamespace
 from typing import Any
@@ -9,10 +13,20 @@ from unittest.mock import patch
 
 import plugin.plugins.agent_deskmate as module
 import pytest
-from plugin.plugins.agent_deskmate import AgentDeskmatePlugin
+from plugin.plugins.agent_deskmate import AgentDeskmatePlugin, observation_pipeline, observation_runtime
 from plugin.plugins.agent_deskmate.adapters import PollBatch
+from plugin.plugins.agent_deskmate.approval import ApprovalGateway
+from plugin.plugins.agent_deskmate.approval_http import (
+    INPUT_PRE_PATH,
+    SESSION_END_PATH,
+    STOP_PATH,
+)
 from plugin.plugins.agent_deskmate.broadcast import Broadcaster, NoticeMerger
-from plugin.plugins.agent_deskmate.events import EVENT_TOOL_USE, UnifiedEvent
+from plugin.plugins.agent_deskmate.events import (
+    EVENT_TOOL_USE,
+    EVENT_TURN_END,
+    UnifiedEvent,
+)
 from plugin.plugins.agent_deskmate.final_reply import FinalReplyManager
 from plugin.plugins.agent_deskmate.gated import GatedFailureLog
 from plugin.plugins.agent_deskmate.progress import Role, Signal
@@ -58,15 +72,11 @@ class _Host:
     _poll_source = AgentDeskmatePlugin._poll_source
     _poll_once = AgentDeskmatePlugin._poll_once
     _final_reply_capture_enabled = AgentDeskmatePlugin._final_reply_capture_enabled
-    _event_key = AgentDeskmatePlugin._event_key
-    _remember_event = AgentDeskmatePlugin._remember_event
-    _flush_event_outbox = AgentDeskmatePlugin._flush_event_outbox
     _job_sort_key = AgentDeskmatePlugin._job_sort_key
     _trim_pending_overflow = AgentDeskmatePlugin._trim_pending_overflow
     _feed_tracker = AgentDeskmatePlugin._feed_tracker
     _is_gate_caused = AgentDeskmatePlugin._is_gate_caused
-    _drain_session_ends = AgentDeskmatePlugin._drain_session_ends
-    _drain_stop_events = AgentDeskmatePlugin._drain_stop_events
+    _on_agent_observation_event = AgentDeskmatePlugin._on_agent_observation_event
     _sync_tracker_config = AgentDeskmatePlugin._sync_tracker_config
     _sync_merge_window = AgentDeskmatePlugin._sync_merge_window
     _approval_blocked_sessions = AgentDeskmatePlugin._approval_blocked_sessions
@@ -103,6 +113,7 @@ class _Host:
         self._approval = None
         self._session_end_queue: queue.SimpleQueue = queue.SimpleQueue()
         self._stop_queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._agent_event_queue: queue.SimpleQueue = queue.SimpleQueue()
         self._recent_notices: deque[str] = deque(maxlen=5)
         self._recent_notice_records: deque[Any] = deque(maxlen=20)
         self._review_queue: list[Any] = []
@@ -145,13 +156,13 @@ def _iso(at: float) -> str:
 
 
 # 1. Cross-source same-round global stable timestamp sort.
-def test_cross_source_global_timestamp_sort() -> None:
+def test_cross_source_global_timestamp_sort(monkeypatch: pytest.MonkeyPatch) -> None:
     source_a = _BatchSource([_event("e-older", 1_000.0)])
     source_b = _BatchSource([_event("e-newer", 2_000.0)])
     host = _Host(source_a, source_b)
 
     # Block flush so items stay in buffer for inspection.
-    host._flush_event_outbox = lambda *a, **kw: False  # type: ignore[method-assign]
+    monkeypatch.setattr(observation_pipeline, "flush_event_outbox", lambda *a, **kw: False)
 
     with patch("time.time", return_value=10_000.0):
         host._poll_once({})
@@ -211,6 +222,154 @@ def test_watermark_makes_older_stale_and_batch_commits() -> None:
     assert host._event_ledger["older"] == module.EVENT_STATE_DONE
 
 
+def test_stale_transcript_does_not_consume_fresh_hook_identity() -> None:
+    transcript = _event("shared-tool", 1_000.0)
+    host = _Host(_BatchSource([transcript]))
+    module._event_order_buffer(host).watermark = 2_000.0
+
+    with patch("time.time", return_value=3_000.0):
+        host._poll_once({})
+    assert host._tracker.state_of("claude-code", "sess-1") is None
+
+    hook = UnifiedEvent(
+        agent="claude-code", session="sess-1", event=EVENT_TOOL_USE,
+        tool="Bash", summary="工具被调用", ts=_iso(3_000.0),
+        tool_use_id="shared-tool",
+        event_id="claude-code:hook:sess-1:shared-tool:tool_use",
+        working_directory="D:/demo",
+    )
+    assert host._on_agent_observation_event(hook)
+    with patch("time.time", return_value=3_010.0):
+        host._poll_once({})
+
+    state = host._tracker.state_of("claude-code", "sess-1")
+    assert state is not None
+    assert state.light.value == "running"
+    assert state.workspace == "D:/demo"
+
+
+def test_hook_diagnostics_count_processing_without_event_content() -> None:
+    host = _Host()
+    hook = UnifiedEvent(
+        agent="claude-code", session="sess-1", event=EVENT_TOOL_USE,
+        tool="Bash", summary="private command", ts=_iso(1_000.0),
+        tool_use_id="hook-tool", event_id="claude-code:hook:sess-1:hook-tool:tool_use",
+        working_directory="D:/private",
+    )
+    assert host._on_agent_observation_event(hook)
+    with patch("time.time", return_value=3_000.0):
+        host._poll_once({})
+
+    assert host._hook_events_received == 1
+    assert host._hook_events_processed == 1
+    assert getattr(host, "_hook_events_stale", 0) == 0
+    assert getattr(host, "_hook_events_deduped", 0) == 0
+    assert getattr(host, "_hook_events_failed", 0) == 0
+    diagnostic = "\n".join(host.logger.lines)
+    assert "Hook 观测诊断" in diagnostic
+    assert "private command" not in diagnostic
+    assert "D:/private" not in diagnostic
+
+
+def test_real_hook_session_is_not_hidden_by_release_staging_cwd() -> None:
+    host = _Host()
+    hook = UnifiedEvent(
+        agent="claude-code", session="sess-1", event=EVENT_TOOL_USE,
+        tool="Bash", summary="工具被调用", ts=_iso(1_000.0),
+        tool_use_id="staging-hook-tool",
+        event_id="claude-code:hook:sess-1:staging-hook-tool:tool_use",
+        working_directory="D:/work/agent_deskmate_release_247",
+    )
+    assert host._on_agent_observation_event(hook)
+    with patch("time.time", return_value=1_010.0):
+        host._poll_once({})
+
+    state = host._tracker.state_of("claude-code", "sess-1")
+    assert state is not None
+    assert state.light.value == "running"
+    assert state.workspace == "D:/work/agent_deskmate_release_247"
+
+
+
+
+def test_staging_hook_lifecycle_reaches_stopped_end_to_end() -> None:
+    """Real Hook lifecycle in a release cwd must not get stuck running."""
+    host = _Host()
+    base = time.time()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+    gateway = ApprovalGateway(
+        host.logger,
+        port=port,
+        agent_event_handler=host._on_agent_observation_event,
+        stop_handler=lambda agent, session, status, tasks, crons: host._stop_queue.put(
+            (agent, session, status, tasks, crons, time.time())),
+        session_end_handler=lambda agent, session, reason: host._session_end_queue.put(
+            (agent, session, reason, time.time())),
+    )
+    assert gateway.start()
+
+    def post(path: str, payload: dict) -> None:
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            assert response.status == 200
+
+    try:
+        with patch("time.time", return_value=base):
+            post(INPUT_PRE_PATH, {
+                "hook_event_name": "PreToolUse",
+                "session_id": "sess-1",
+                "tool_use_id": "tool-1",
+                "tool_name": "Bash",
+                "cwd": r"D:\work\agent_deskmate_release_250",
+            })
+        with patch("time.time", return_value=base + 10):
+            host._poll_once({})
+        assert host._tracker.state_of("claude-code", "sess-1").light.value == "running"
+
+        assert host._on_agent_observation_event(UnifiedEvent(
+            agent="claude-code", session="sess-1", event=EVENT_TURN_END,
+            event_id="claude-code:hook:sess-1:turn-1:turn_end",
+            ts=_iso(base + 15),
+            working_directory=r"D:\work\agent_deskmate_release_250",
+        ))
+        with patch("time.time", return_value=base + 20):
+            host._poll_once({})
+
+        with patch("time.time", return_value=base + 30):
+            post(STOP_PATH, {
+                "hook_event_name": "Stop",
+                "session_id": "sess-1",
+                "cwd": r"D:\work\agent_deskmate_release_250",
+                "background_tasks": [],
+                "session_crons": [],
+            })
+        with patch("time.time", return_value=base + 40):
+            host._poll_once({})
+        assert host._tracker.state_of("claude-code", "sess-1").light.value == "waiting"
+
+        with patch("time.time", return_value=base + 50):
+            post(SESSION_END_PATH, {
+                "hook_event_name": "SessionEnd",
+                "session_id": "sess-1",
+                "reason": "prompt_input_exit",
+                "cwd": r"D:\work\agent_deskmate_release_250",
+            })
+        with patch("time.time", return_value=base + 60):
+            host._poll_once({})
+        state = host._tracker.state_of("claude-code", "sess-1")
+        assert state.light.value == "stopped"
+        assert state.close_cause == "user_exit"
+    finally:
+        gateway.stop()
+
+
 # 4. Stop/SessionEnd interleaved with poll events by event time.
 def test_hooks_and_poll_events_interleaved_by_time() -> None:
     host = _Host()
@@ -221,8 +380,8 @@ def test_hooks_and_poll_events_interleaved_by_time() -> None:
     host._stop_queue.put(("cc", "s1", "clear", 0, 0, 4_500.0))
     host._session_end_queue.put(("cc", "s1", "logout", 3_500.0))
 
-    host._drain_stop_events()
-    host._drain_session_ends()
+    observation_runtime.drain_stop_events(host, order, max_items=module.EVENT_ORDER_MAX)
+    observation_runtime.drain_session_ends(host, order, max_items=module.EVENT_ORDER_MAX)
 
     ready = order.ready(now, force=True)
     kinds = []
@@ -279,12 +438,12 @@ def test_pending_grace_held_session_blocks_tracker_tick() -> None:
 
 
 # 7. Uncommitted batch cached across polls; source not re-polled.
-def test_uncommitted_batch_cached_no_repeat_poll() -> None:
+def test_uncommitted_batch_cached_no_repeat_poll(monkeypatch: pytest.MonkeyPatch) -> None:
     source = _BatchSource([_event("e1", 5_000.0)])
     host = _Host(source)
 
     flush_calls = 0
-    real_flush = host._flush_event_outbox
+    real_flush = observation_pipeline.flush_event_outbox
 
     def blocking_flush(*args: Any, **kwargs: Any) -> bool:
         nonlocal flush_calls
@@ -294,7 +453,7 @@ def test_uncommitted_batch_cached_no_repeat_poll() -> None:
         flush_calls += 1
         return real_flush(*args, **kwargs)
 
-    host._flush_event_outbox = blocking_flush  # type: ignore[method-assign]
+    monkeypatch.setattr(observation_pipeline, "flush_event_outbox", blocking_flush)
 
     with patch("time.time", return_value=10_000.0):
         host._poll_once({})
@@ -387,21 +546,21 @@ def test_overflow_force_releases_in_timestamp_order() -> None:
     assert any("提前释放" in line for line in host.logger.lines)
 
 
-def test_partial_cached_batch_does_not_duplicate_resolved_items() -> None:
+def test_partial_cached_batch_does_not_duplicate_resolved_items(monkeypatch: pytest.MonkeyPatch) -> None:
     source = _BatchSource([_event("e1", 1_000.0), _event("e2", 2_000.0)])
     host = _Host(source)
-    real_flush = host._flush_event_outbox
+    real_flush = observation_pipeline.flush_event_outbox
     e2_attempts = 0
 
-    def flush(event_id: str, **kwargs: Any) -> bool:
+    def flush(_host: Any, event_id: str, **kwargs: Any) -> bool:
         nonlocal e2_attempts
         if event_id == "e2":
             e2_attempts += 1
             if e2_attempts == 1:
                 return False
-        return real_flush(event_id, **kwargs)
+        return real_flush(_host, event_id, **kwargs)
 
-    host._flush_event_outbox = flush  # type: ignore[method-assign]
+    monkeypatch.setattr(observation_pipeline, "flush_event_outbox", flush)
     with patch("time.time", return_value=3_000.0):
         host._poll_once({})
 
@@ -540,3 +699,19 @@ def test_resolved_event_stays_registered_until_batch_is_forgotten() -> None:
     assert order.has_event(batch, event)
     order.forget_batch(batch)
     assert not order.has_event(batch, event)
+
+
+def test_external_agent_event_enters_shared_order_and_tracker() -> None:
+    host = _Host()
+    event = UnifiedEvent(
+        agent="dsh", session="s1", event=EVENT_TOOL_USE, tool="bash",
+        ts=_iso(1_000.0), tool_use_id="call-1", event_id="agent-event:dsh:e1",
+        source_type="agent_event/dsh",
+    )
+    host._on_agent_observation_event(event)
+    with patch("time.time", return_value=2_000.0):
+        host._poll_once({})
+    state = host._tracker.state_of("dsh", "s1")
+    assert state is not None
+    assert state.open_actions["call-1"][0] == "bash"
+    assert host._event_ledger["agent-event:dsh:e1"] == module.EVENT_STATE_DONE

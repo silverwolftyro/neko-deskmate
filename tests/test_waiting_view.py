@@ -24,17 +24,23 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from plugin.plugins.agent_deskmate.tracker import RecentAction
 from plugin.plugins.agent_deskmate.waiting_view import (
     IDLE_AFTER_SECONDS,
     MAX_SESSIONS,
     TITLE,
     WAITING_CSS,
     WaitingState,
+    _card_action_id,
     _elapsed,
     _session_html,
     build_waiting_actions,
     build_waiting_html,
     build_waiting_summary,
+    format_tool_names,
+    normalize_hub_detail_options,
+    normalize_hub_intent_mode,
+    normalize_hub_tool_name_mode,
     session_cards,
 )
 
@@ -43,15 +49,24 @@ NOW = 1_000.0
 
 def _session(agent="claude-code", session="s1", light="running",
              age=10.0, kinds=None, workspace=r"D:\work\proj",
-             open_actions=None, rounds=1):
+             open_actions=None, rounds=1, session_title="",
+             intent_user_task="", intent_agent_lead="", recent_actions=None,
+             stage_task="", expected_task="", stage_kind=""):
     return SimpleNamespace(
         agent=agent, session=session, light=light,
         last_event_at=NOW - age,
         round_kinds=dict(kinds or {"Bash": 3}),
         workspace=workspace,
+        session_title=session_title,
+        intent_user_task=intent_user_task,
+        intent_agent_lead=intent_agent_lead,
+        stage_task=stage_task,
+        expected_task=expected_task,
+        stage_kind=stage_kind,
         # 这两个字段驱动人话活动与完成状态。
         # 默认给 rounds=1（真跑完过一轮），不然新测试会掉进"从没跑过"那一支。
         open_actions=dict(open_actions or {}),
+        recent_actions=list(recent_actions or []),
         rounds=rounds,
     )
 
@@ -72,9 +87,14 @@ def _approval(request_id="r1", agent="claude-code", session="s1",
     }
 
 
-def _cards(approvals=(), sessions=(), now=NOW):
-    return session_cards(approvals=list(approvals), sessions=list(sessions),
-                         now=now)
+def _cards(approvals=(), sessions=(), now=NOW, intent_mode="stage",
+           tool_name_mode="original", detail_options=None,
+           show_recent_behavior=False):
+    return session_cards(
+        approvals=list(approvals), sessions=list(sessions), now=now,
+        intent_mode=intent_mode, tool_name_mode=tool_name_mode,
+        detail_options=detail_options,
+        show_recent_behavior=show_recent_behavior)
 
 
 def _state(cards, notices=()):
@@ -112,6 +132,18 @@ def test_a_session_only_in_the_snapshot_still_shows() -> None:
     assert cards[0].session == "ghost"
     assert cards[0].status == "waiting"
     assert len(cards[0].approvals) == 1
+    assert cards[0].workspace == r"D:\work\proj"
+    markup = build_waiting_html(WaitingState(
+        cards=tuple(cards), notices=(),
+        open_cards=(("claude-code", "ghost", False),)))
+    assert 'class="dmh-name">Claude Code</span>' in markup
+    assert 'class="dmh-goal"' in markup and "proj" in markup
+    assert "会话 ghost" not in markup  # 折叠态不显示 session id
+    expanded = build_waiting_html(WaitingState(
+        cards=tuple(cards), notices=(),
+        open_cards=(("claude-code", "ghost", True),)))
+    assert "会话 ghost" in expanded
+    assert r"在目录 D:\work\proj" in expanded
 
 
 def test_idle_and_stale_sessions_drop_off() -> None:
@@ -172,6 +204,7 @@ def test_every_button_id_carries_its_own_request_id() -> None:
     assert set(actions) == {
         "once_r1", "deny_r1", "explain_r1",
         "once_r2", "deny_r2", "explain_r2",
+        _card_action_id(cards[0], "toggle"),
     }, sorted(actions)
 
 
@@ -187,7 +220,7 @@ def test_button_args_point_at_the_right_request_and_scope() -> None:
     # 「这是什么」指向 approval_explain，那是**只读**的（另发一条说明卡，
     # 不碰审批状态），所以它在这儿不算第二个写入方。
     assert {a["entry"] for a in actions.values()} == {
-        "approval_decide", "approval_explain"}
+        "approval_decide", "approval_explain", "hub_toggle_card"}
 
 
 def test_html_buttons_match_the_actions_dict() -> None:
@@ -248,11 +281,11 @@ def test_everything_dynamic_is_escaped() -> None:
 # ── 4. 状态与计时 ─────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("light,expected", [
-    ("running", "运行中"), ("waiting", "等你回话"), ("error", "出事了"),
+    ("running", "运行中"), ("waiting", "等你回话"), ("error", "卡住了"),
     # 跑完过又安静 → 「已停下来」，
-    # 只有从没跑过东西的会话才配「闲着」。所以这里显式传 rounds=0 才落到 idle；
+    # 只有从没跑过东西的会话才配「尚未开始」。所以这里显式传 rounds=0 才落到 idle；
     # rounds>0 的那条由 ``test_a_finished_round_is_labelled_done_not_idle`` 钉。
-    ("idle", "闲着"),
+    ("idle", "尚未开始"),
 ])
 def test_status_wording_comes_from_the_light(light, expected) -> None:
     cards = _cards(sessions=[_session(light=light, rounds=0)])
@@ -261,17 +294,28 @@ def test_status_wording_comes_from_the_light(light, expected) -> None:
 
 
 def test_scrollbar_and_badge_layout_cannot_feed_back_into_each_other() -> None:
-    """滚动条必须固定占位，徽标不许被挤换行，避免布局死循环。"""
-    assert "scrollbar-gutter: stable" in WAITING_CSS
+    """根层不预留滚动条空位；徽标不许被挤换行，避免布局死循环。"""
     assert "overflow-y: auto" in WAITING_CSS
     root_rule = re.search(r"html,\s*body\s*\{([^}]*)\}", WAITING_CSS)
     assert root_rule is not None
-    assert "overflow-y: auto" in root_rule.group(1)
-    assert "scrollbar-gutter: stable" in root_rule.group(1)
+    assert "margin: 0" in root_rule.group(1)
+    assert "padding: 0" in root_rule.group(1)
+    assert "scrollbar-gutter: auto" in root_rule.group(1)
+    assert "scrollbar-gutter: stable" not in root_rule.group(1)
     badge_rule = re.search(r"\.badge\s*\{([^}]*)\}", WAITING_CSS)
     assert badge_rule is not None
     assert "white-space: nowrap" in badge_rule.group(1)
     assert "flex-shrink: 0" in badge_rule.group(1)
+
+
+def test_capsule_title_has_long_string_layout_defense() -> None:
+    rule = re.search(r"\.capsule > \.who, \.session > \.who\s*\{([^}]*)\}", WAITING_CSS)
+    assert rule is not None
+    body = rule.group(1)
+    assert "min-width: 0" in body
+    assert "max-width: 100%" in body
+    assert "overflow-wrap: anywhere" in body
+    assert "word-break: break-word" in body
 
 
 def test_elapsed_wording() -> None:
@@ -463,7 +507,7 @@ def test_irreversible_warn_is_expanded_before_recoverable_critical() -> None:
     )
     assert cards[0].session == "b"
     html = build_waiting_html(_state(cards))
-    assert html.count('class="session expanded') == 1
+    assert html.count('class="session dmh expanded') == 1
     assert "风险提示：建议先别执行" in html
 
 
@@ -508,13 +552,20 @@ def test_folded_cards_do_not_register_hidden_actions() -> None:
     first = state.cards[0].approvals[0].request_id
     second = state.cards[1].approvals[0].request_id
     actions = build_waiting_actions(state)
-    assert all(first in action_id for action_id in actions)
-    assert all(second not in action_id for action_id in actions)
+    approval_actions = {
+        action_id for action_id in actions
+        if action_id.startswith(("once_", "deny_", "explain_"))
+    }
+    assert all(first in action_id for action_id in approval_actions)
+    assert all(second not in action_id for action_id in approval_actions)
+    assert _card_action_id(state.cards[0], "toggle") in actions
+    assert _card_action_id(state.cards[1], "toggle") in actions
 
 
 def test_summary_is_escaped_once() -> None:
-    card = replace(_cards(approvals=[_approval("r1")])[0], summary="A&B")
-    markup = _session_html(card, expanded=True)
+    card = replace(_cards(approvals=[_approval("r1")])[0],
+                   intent_user_task="A&B", detail_options=())
+    markup = _session_html(card, expanded=False)
     assert "A&amp;B" in markup
     assert "A&amp;amp;B" not in markup
 
@@ -525,7 +576,9 @@ def test_a_risky_request_keeps_once_allow_and_explain(risk: str) -> None:
     cards = _cards(approvals=[_approval("r1", risk=risk)],
                    sessions=[_session()])
     actions = build_waiting_actions(_state(cards))
-    assert set(actions) == {"once_r1", "deny_r1", "explain_r1"}, sorted(actions)
+    assert set(actions) == {
+        "once_r1", "deny_r1", "explain_r1", _card_action_id(cards[0], "toggle"),
+    }, sorted(actions)
     html_text = build_waiting_html(_state(cards))
     assert "始终允许" not in html_text
     assert "这件事里都允许" not in html_text
@@ -540,14 +593,14 @@ def test_a_low_risk_request_keeps_all_four(risk: str) -> None:
     cards = _cards(approvals=[_approval("r1", risk=risk)],
                    sessions=[_session()])
     assert set(build_waiting_actions(_state(cards))) == {
-        "once_r1", "deny_r1", "explain_r1"}
+        "once_r1", "deny_r1", "explain_r1", _card_action_id(cards[0], "toggle")}
 
 
 def test_an_overlong_low_risk_request_keeps_hub_allow() -> None:
     cards = _cards(approvals=[_approval("r1", risk="notice", command_length=81)],
                    sessions=[_session()])
     assert set(build_waiting_actions(_state(cards))) == {
-        "once_r1", "deny_r1", "explain_r1"}
+        "once_r1", "deny_r1", "explain_r1", _card_action_id(cards[0], "toggle")}
 
 
 def test_html_and_actions_agree_when_buttons_are_hidden() -> None:
@@ -573,7 +626,7 @@ def test_an_unknown_risk_still_keeps_once_allow() -> None:
     cards = _cards(approvals=[_approval("r1", risk=" brand-new ")],
                    sessions=[_session()])
     assert set(build_waiting_actions(_state(cards))) == {
-        "once_r1", "deny_r1", "explain_r1"}
+        "once_r1", "deny_r1", "explain_r1", _card_action_id(cards[0], "toggle")}
 
 
 # ── 8. H 条漏掉的那半：年龄冻结（2026-11-28）─────────────────────────
@@ -632,7 +685,9 @@ def test_a_running_session_shows_what_it_is_doing() -> None:
                                    "a2": ("Bash", NOW - 4)})
     card = _cards(sessions=[state])[0]
     assert card.doing == "正在执行命令"
-    assert "正在执行命令" in build_waiting_html(_state([card]))
+    markup = build_waiting_html(_state([card]))
+    assert "正在执行命令" not in markup
+    assert '<span class="dmh-act-text">执行命令 · Bash</span>' in markup
     assert "Bash" not in card.doing and "×2" not in card.doing
 
 
@@ -645,13 +700,14 @@ def test_parallel_tools_are_listed_as_human_activities() -> None:
     assert card.doing == "正在修改文件、执行命令、查阅文件"
 
 
-def test_running_without_open_actions_does_not_repeat_status() -> None:
-    """没有未闭环调用时只保留状态徽标，不编造活动也不重复“运行中”。"""
+def test_running_without_open_actions_uses_honest_fallback() -> None:
+    """没有未闭环调用时保留运行状态，不编造具体工具动作。"""
     card = _cards(sessions=[_session(open_actions={})])[0]
     assert card.doing == ""
     markup = build_waiting_html(_state([card]))
     assert "运行中" in markup
-    assert "正在处理当前任务" not in markup
+    assert "正在处理当前任务" in markup
+    assert "等待新活动" not in markup
     assert "最近动静" not in markup
 
 
@@ -660,12 +716,83 @@ def test_waiting_without_open_actions_does_not_claim_running_work() -> None:
     assert card.doing == ""
 
 
-def test_an_ordinary_card_shows_project_short_name_and_agent() -> None:
-    html = build_waiting_html(_state(_cards(
-        sessions=[_session(workspace=r"D:\work\neko", session="sess-1")])))
-    assert "neko · claude-code" in html
-    assert "sess-1" not in html
-    assert r"D:\work\neko" not in html
+def test_an_ordinary_card_keeps_identity_in_expanded_details() -> None:
+    cards = _cards(sessions=[
+        _session(workspace=r"D:\work\neko", session="sess-123456")])
+    collapsed = build_waiting_html(_state(cards))
+    assert 'class="dmh-name">Claude Code</span>' in collapsed
+    assert 'class="dmh-goal"' in collapsed and "neko" in collapsed
+    assert r"D:\work\neko" not in collapsed
+    assert "会话 sess-123" not in collapsed
+    expanded = build_waiting_html(WaitingState(
+        cards=tuple(cards), notices=(),
+        open_cards=(("claude-code", "sess-123456", True),)))
+    assert "会话 sess-123456" in expanded
+    assert r"在目录 D:\work\neko" in expanded
+
+
+def test_card_title_still_names_agent_without_session() -> None:
+    cards = _cards(sessions=[_session(workspace="", session="")])
+    markup = build_waiting_html(_state(cards))
+    assert 'class="dmh-name">Claude Code</span>' in markup
+    assert "会话 无 session" not in markup
+    assert "claude-code" not in markup
+
+
+def test_same_workspace_sessions_have_distinct_expanded_identity_lines() -> None:
+    cards = _cards(sessions=[
+        _session(session="12345678-aaaa", workspace=r"D:\work\neko"),
+        _session(session="87654321-bbbb", workspace=r"D:\work\neko"),
+    ])
+    markup = build_waiting_html(WaitingState(
+        cards=tuple(cards), notices=(),
+        open_cards=(("claude-code", "12345678-aaaa", True),
+                    ("claude-code", "87654321-bbbb", True))))
+    assert markup.count('class="dmh-name">Claude Code</span>') == 2
+    assert "会话 12345678" in markup
+    assert "会话 87654321" in markup
+    assert "在目录" in markup
+
+
+def test_official_session_title_replaces_opaque_session_header() -> None:
+    cards = _cards(sessions=[
+        _session(agent="dsh", session="session-abc123",
+                 session_title="DSH 评审任务卡片标题建议",
+                 workspace=r"D:\work\neko"),
+    ])
+    markup = build_waiting_html(_state(cards))
+    assert 'class="dmh-goal"' in markup and "DSH 评审任务卡片标题建议" in markup
+    assert "会话 session-" not in markup
+    assert r"D:\work\neko" not in markup
+    expanded = build_waiting_html(WaitingState(
+        cards=tuple(cards), notices=(),
+        open_cards=(("dsh", "session-abc123", True),)))
+    assert "会话 session-" in expanded
+    assert r"D:\work\neko" in expanded
+
+
+def test_session_title_without_agent_prefix_keeps_agent_attribution() -> None:
+    markup = build_waiting_html(_state(_cards(sessions=[
+        _session(agent="dsh", session="session-abc123",
+                 session_title="修复卡片标题", workspace=""),
+    ])))
+    assert 'class="dmh-goal"' in markup and "修复卡片标题" in markup
+
+
+def test_unknown_agent_uses_session_header_and_workspace_identity() -> None:
+    unknown = build_waiting_html(_state(_cards(sessions=[
+        _session(agent="new-agent", session="abc12345-xyz", workspace=""),
+    ])))
+    assert 'class="dmh-name">new-agent</span>' in unknown
+    assert "会话 abc12345" not in unknown
+    expanded = build_waiting_html(_state(_cards(
+        approvals=[_approval("r1", agent="new-agent", session="abc12345-xyz")],
+        sessions=[_session(agent="new-agent", session="abc12345-xyz",
+                           workspace="D:\\work\\neko\\")],
+    )))
+    assert "在目录 D:\\work\\neko\\" in expanded
+    assert "会话 abc12345" in expanded
+    assert 'class="dmh-name">new-agent</span>' in expanded
 
 
 def test_an_expanded_card_keeps_full_path_and_diagnostic_session() -> None:
@@ -674,7 +801,7 @@ def test_an_expanded_card_keeps_full_path_and_diagnostic_session() -> None:
                                      session="sess-1")])[0]
     html = build_waiting_html(_state([card]))
     assert r"在目录 D:\work\neko" in html
-    assert "neko · claude-code" in html
+    assert 'class="dmh-name">Claude Code</span>' in html
     assert "会话 sess-1" in html
 
 
@@ -703,6 +830,12 @@ def test_resume_is_only_offered_for_claude() -> None:
     assert card.resume == ""
 
 
+def test_transport_failure_card_has_no_fake_resume_command() -> None:
+    card = _cards(sessions=[_session(
+        agent="claude-desktop", session="__transport__:claude-desktop")])[0]
+    assert card.resume == ""
+
+
 def test_a_finished_round_is_labelled_done_not_idle() -> None:
     """真跑完过 → 「已停下来」；从没跑过 → 「闲着」。
 
@@ -712,13 +845,13 @@ def test_a_finished_round_is_labelled_done_not_idle() -> None:
     done = _cards(sessions=[_session(light="idle", rounds=3)])[0]
     assert done.status == "done"
     html = build_waiting_html(_state([done]))
-    assert "已停下来" in html
-    assert "badge complete" in html
-    assert "session collapsed manage-menu complete" in html
+    assert "办完了" in html
+    assert "dmh-chip done" in html
+    assert 'class="session dmh collapsed manage-menu done" data-tone="done"' in html
 
     never = _cards(sessions=[_session(light="idle", rounds=0)])[0]
     assert never.status == "idle"
-    assert "闲着" in build_waiting_html(_state([never]))
+    assert "尚未开始" in build_waiting_html(_state([never]))
 
 
 def test_a_done_card_remains_manageable_after_the_grace_window() -> None:
@@ -811,5 +944,178 @@ def test_folded_and_expanded_critical_risk_use_the_same_judgment() -> None:
     )[0]
     folded = _session_html(card, expanded=False)
     expanded = _session_html(card, expanded=True)
-    assert 'class="badge risk">建议拒绝' in folded
+    assert 'class="dmh-risk danger">建议拒绝' in folded
     assert "风险提示：建议先别执行" in expanded
+
+
+# ── 3. 会话目标、直接工具与近期意图（2026-12-14） ──────────────────────
+
+
+def test_user_goal_is_visible_without_leaking_stage_text():
+    card = _cards(sessions=[_session(
+        agent="codex", session="abc12345-xyz",
+        intent_user_task="修复 Hub 卡片标题回归",
+        stage_task="定位标题回退分支", stage_kind="locate",
+        workspace="",
+    )])[0]
+    folded = build_waiting_html(_state([card]))
+    assert 'class="dmh-name">Codex</span>' in folded
+    assert 'class="dmh-goal"' in folded and "修复 Hub 卡片标题回归" in folded
+    assert "阶段：正在定位标题回退分支" not in folded
+    expanded_markup = _session_html(card, expanded=True)
+    assert "用户目标：修复 Hub 卡片标题回归" in expanded_markup
+
+
+def test_running_card_keeps_identity_action_and_goal_separate():
+    card = _cards(sessions=[_session(
+        open_actions={"a1": ("Bash", NOW - 45), "a2": ("Read", NOW - 10)},
+        intent_user_task="修复 Hub 卡片标题回归",
+        stage_task="定位标题回退分支", stage_kind="locate",
+    )])[0]
+    assert card.current_tool == "Bash、Read"
+    assert card.continuous_seconds == 45
+    markup = build_waiting_html(_state([card]))
+    assert '<span class="dmh-act-text">执行命令、查阅文件</span>' in markup
+    assert "持续 45 秒" not in markup
+    assert "阶段：正在定位标题回退分支" not in markup
+    assert 'class="dmh-goal"' in markup and "修复 Hub 卡片标题回归" in markup
+    assert r"D:\work\proj" not in markup
+    assert "会话 s1" not in markup
+
+
+@pytest.mark.parametrize("mode", ["stage", "expected", "compare"])
+def test_legacy_stage_modes_do_not_leak_into_compact_card(mode: str):
+    card = _cards(sessions=[_session(
+        open_actions={"a": ("Read", NOW)},
+        stage_task="定位标题回退分支", stage_kind="locate",
+        expected_task="补回归测试")], intent_mode=mode)[0]
+    markup = build_waiting_html(_state([card]))
+    assert "阶段：" not in markup
+    assert "预期：" not in markup
+    assert "当前：" not in markup
+    assert '<span class="dmh-act-text">查阅文件</span>' in markup
+
+
+def test_legacy_intent_modes_migrate_to_stage_semantics():
+    assert normalize_hub_intent_mode("direction") == "stage"
+    assert normalize_hub_intent_mode("goal") == "stage"
+    assert normalize_hub_intent_mode("both") == "compare"
+    assert normalize_hub_intent_mode("unknown") == "stage"
+    assert normalize_hub_intent_mode(None) == "stage"
+
+
+def test_continuity_uses_oldest_open_action_and_minute_signature_bucket():
+    first = _cards(sessions=[_session(
+        open_actions={"a": ("Bash", NOW - 45)})], now=NOW)[0]
+    later = _cards(sessions=[_session(
+        open_actions={"a": ("Bash", NOW - 45)})], now=NOW + 10)[0]
+    next_minute = _cards(sessions=[_session(
+        open_actions={"a": ("Bash", NOW - 45)})], now=NOW + 60)[0]
+    assert first.continuous_seconds == 45
+    assert later.continuous_seconds == 55
+    assert first.activity_signature() == later.activity_signature()
+    assert first.activity_signature() != next_minute.activity_signature()
+
+
+@pytest.mark.parametrize("mode,expected", [
+    ("original", "Bash、Read、UnknownTool"),
+    ("zh", "终端、读取文件、UnknownTool"),
+    ("both", "Bash（终端）、Read（读取文件）、UnknownTool"),
+])
+def test_hub_tool_name_mode_is_display_only(mode: str, expected: str) -> None:
+    card = _cards(sessions=[_session(
+        open_actions={"a": ("Bash", NOW), "b": ("Read", NOW),
+                      "c": ("UnknownTool", NOW)})], tool_name_mode=mode)[0]
+    assert card.current_tool == expected
+    markup = build_waiting_html(_state([card]))
+    assert expected not in markup
+    assert "处理其他事务、执行命令、查阅文件" in markup
+
+
+def test_unknown_tool_name_mode_falls_back_to_original() -> None:
+    assert normalize_hub_tool_name_mode("unknown") == "original"
+    assert format_tool_names("Bash", "unknown") == "Bash"
+
+
+def test_compact_card_uses_actions_and_preserves_safety_facts():
+    assert normalize_hub_detail_options(None) == ("natural", "stage")
+    running = _cards(sessions=[_session(
+        open_actions={"a": ("Read", NOW)},
+        intent_agent_lead="先定位标题回退分支，再补回归测试。")])[0]
+    markup = build_waiting_html(_state([running]))
+    assert "阶段：" not in markup
+    assert "定位标题回退分支，再补回归测试" in markup
+    error = _cards(sessions=[_session(light="error")])[0]
+    assert "上次操作失败，尚未恢复" in build_waiting_html(_state([error]))
+
+
+def test_stage_options_do_not_change_compact_action_rendering():
+    session = _session(open_actions={"a": ("Read", NOW)},
+                       stage_task="定位标题回退分支", stage_kind="locate",
+                       expected_task="补回归测试")
+    for options in ((), ("concise", "stage")):
+        card = _cards(sessions=[session], detail_options=options)[0]
+        markup = build_waiting_html(_state([card]))
+        assert "阶段：" not in markup
+        assert "预期：" not in markup
+        assert '<span class="dmh-act-text">查阅文件</span>' in markup
+
+
+def test_hub_display_modes_and_stage_changes_participate_in_signature():
+    session = _session(open_actions={"a": ("Bash", NOW)})
+    original = _cards(sessions=[session], tool_name_mode="original")[0]
+    chinese = _cards(sessions=[session], tool_name_mode="zh")[0]
+    assert original.activity_signature() != chinese.activity_signature()
+    locate = _cards(sessions=[_session(stage_task="定位问题", stage_kind="locate")])[0]
+    modify = _cards(sessions=[_session(stage_task="修改问题", stage_kind="modify")])[0]
+    assert locate.activity_signature() != modify.activity_signature()
+
+
+def test_hub_display_modes_participate_in_signature() -> None:
+    session = _session(open_actions={"a": ("Bash", NOW)})
+    original = _cards(sessions=[session], tool_name_mode="original")[0]
+    chinese = _cards(sessions=[session], tool_name_mode="zh")[0]
+    assert original.activity_signature() != chinese.activity_signature()
+
+
+# ── 第二行近期行为与第三行回退（2026-12-14） ──────────────────────────────
+
+
+def test_recent_behavior_is_off_by_default() -> None:
+    session = _session(recent_actions=[
+        RecentAction("a", "Bash", NOW - 5, NOW - 4, True),
+    ])
+    card = _cards(sessions=[session])[0]
+    assert card.recent_behavior == ""
+    assert 'class="tool recent"' not in build_waiting_html(_state([card]))
+
+
+def test_recent_behavior_is_bounded_localized_and_content_free() -> None:
+    session = _session(recent_actions=[
+        RecentAction("a", "Read", NOW - 30, NOW - 29, True),
+        RecentAction("b", "Bash", NOW - 20, NOW - 19, False),
+        RecentAction("c", "Edit", NOW - 10, NOW - 9, True),
+        RecentAction("d", "Write", NOW - 5, NOW - 4, True),
+        RecentAction("open", "Grep", NOW - 2, 0, None),
+        RecentAction("old", "Glob", NOW - 122, NOW - 121, True),
+    ])
+    session.command = "secret-command-body"
+    session.tool_output = "secret-tool-output"
+    card = _cards(sessions=[session], tool_name_mode="zh",
+                  show_recent_behavior=True)[0]
+    assert card.recent_behavior == "近期：终端 ! → 编辑文件 ✓ → 写入文件 ✓"
+    markup = build_waiting_html(_state([card]))
+    assert card.recent_behavior not in markup
+    assert "secret-command-body" not in markup
+    assert "secret-tool-output" not in markup
+    assert "Read" not in card.recent_behavior
+    assert "Grep" not in card.recent_behavior
+
+
+def test_recent_behavior_participates_in_signature() -> None:
+    session = _session(recent_actions=[
+        RecentAction("a", "Bash", NOW - 5, NOW - 4, True),
+    ])
+    hidden = _cards(sessions=[session])[0]
+    shown = _cards(sessions=[session], show_recent_behavior=True)[0]
+    assert hidden.activity_signature() != shown.activity_signature()

@@ -35,6 +35,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .approval_contracts import HOOK_TIMEOUT_SECONDS as HOOK_TIMEOUT_SECONDS
+
 # Claude Code 的 PermissionRequest 事件名。
 EVENT_NAME = "PermissionRequest"
 SESSION_END_EVENT_NAME = "SessionEnd"
@@ -53,8 +55,8 @@ RELAY_SCRIPT_NAME = "hook_relay.py"
 INPUT_GUARD_SCRIPT_NAME = "input_guard_relay.py"
 INPUT_GUARD_POLICY_NAME = "input_guard.py"
 SECURITY_ALERT_SCRIPT_NAME = "security_alert.py"
-INPUT_GUARD_MATCHER = "^(Bash|PowerShell|Write|Edit|MultiEdit|NotebookEdit|mcp__.*)$"
-INPUT_GUARD_TIMEOUT_SECONDS = 300
+INPUT_GUARD_MATCHER = ".*"
+INPUT_GUARD_TIMEOUT_SECONDS = 10
 INPUT_GUARD_POST_TIMEOUT_SECONDS = 5
 RELAY_TOKEN_FILENAME = ".agent_deskmate-relay-token"
 # 老形状（5a 之前）的 http hook：直接挂回环地址 + onFailure:"block"。
@@ -99,7 +101,7 @@ HOOK_TYPE = "command"
 # 我们的到期是 570s（hook 600s 前留 30s），中继的转发超时也是 600s。
 # 万一 command hook 的默认值是 60s，570s 的审批窗口会先被砍断，
 # 症状是"卡片还没点，Claude Code 那边已经报超时了"——那种故障极难归因。
-HOOK_TIMEOUT_SECONDS = 600
+# 超时常量由 approval_contracts 统一提供（兼容再导出）。
 SESSION_END_TIMEOUT_SECONDS = 10
 STOP_TIMEOUT_SECONDS = 5
 
@@ -665,7 +667,8 @@ def input_guard_version_supported(version: tuple[int, int, int] | None) -> bool 
 
 def install_hook(plugin_dir: Any, port: int, *, settings: Any = None,
                  backup_dir: Any = None, data_dir: Any = None,
-                 extra_locations: list[Any] | None = None) -> dict[str, Any]:
+                 extra_locations: list[Any] | None = None,
+                 selected_events: set[str] | None = None) -> dict[str, Any]:
     """把中继 hook 装进 Claude Code 的 settings.json。
 
     幂等：已装过就**替换**（端口改了照样正确），不会追加出第二条。
@@ -681,6 +684,15 @@ def install_hook(plugin_dir: Any, port: int, *, settings: Any = None,
 
     自检不过就不写任何文件——返回值里 ``ok`` 为 False 并带原因。
     """
+    managed = {
+        EVENT_NAME, SESSION_END_EVENT_NAME, STOP_EVENT_NAME,
+        PRE_TOOL_EVENT_NAME, PRE_SKILL_EVENT_NAME, POST_TOOL_EVENT_NAME,
+        POST_TOOL_FAILURE_EVENT_NAME, USER_PROMPT_EVENT_NAME,
+    }
+    selected = managed if selected_events is None else set(selected_events)
+    if not selected <= managed:
+        return {"ok": False, "action": "install", "settings_file": str(settings or ""),
+                "reason": "unknown_hook_event"}
     path = Path(settings) if settings is not None else settings_path()
     target = installed_relay_path(data_dir if data_dir is not None
                                   else default_data_dir(path))
@@ -715,68 +727,87 @@ def install_hook(plugin_dir: Any, port: int, *, settings: Any = None,
                 "reason": "备份失败，拒绝修改 settings"}
     interpreter = resolve_relay_interpreter()
     command = relay_command_for(interpreter, str(target), int(port))
+    end_command = relay_command_for(
+        interpreter, str(target), int(port), marker=SESSION_END_MARKER)
+    stop_command = relay_command_for(
+        interpreter, str(target), int(port), marker=STOP_MARKER)
 
     hooks = data.get("hooks")
     if not isinstance(hooks, dict):
         hooks = {}
         data["hooks"] = hooks
-    entries, replaced = _strip_our_hooks(_entries_of(data))
-    entries.append({"matcher": "",
-                    "hooks": [{"type": HOOK_TYPE, "command": command,
-                               "timeout": HOOK_TIMEOUT_SECONDS}]})
-    hooks[EVENT_NAME] = entries
-    end_entries, end_replaced = _strip_our_hooks(
-        _entries_of(data, SESSION_END_EVENT_NAME))
-    end_command = relay_command_for(
-        interpreter, str(target), int(port), marker=SESSION_END_MARKER)
-    end_entries.append({"matcher": "", "hooks": [{
-        "type": HOOK_TYPE, "command": end_command,
-        "timeout": SESSION_END_TIMEOUT_SECONDS,
-    }]})
-    hooks[SESSION_END_EVENT_NAME] = end_entries
-    stop_entries, stop_replaced = _strip_our_hooks(
-        _entries_of(data, STOP_EVENT_NAME))
-    stop_command = relay_command_for(
-        interpreter, str(target), int(port), marker=STOP_MARKER)
-    stop_entries.append({"matcher": "", "hooks": [{
-        "type": HOOK_TYPE, "command": stop_command,
-        "timeout": STOP_TIMEOUT_SECONDS,
-    }]})
-    hooks[STOP_EVENT_NAME] = stop_entries
+    replaced_by_event: dict[str, int] = {}
+    for event in managed:
+        kept, count = _strip_our_hooks(_entries_of(data, event))
+        replaced_by_event[event] = count
+        if kept:
+            hooks[event] = kept
+        else:
+            hooks.pop(event, None)
+    replaced = sum(replaced_by_event.values())
+    entries: list[dict[str, Any]] = []
+    if EVENT_NAME in selected:
+        entries = _entries_of(data, EVENT_NAME)
+        entries.append({"matcher": "",
+                        "hooks": [{"type": HOOK_TYPE, "command": command,
+                                   "timeout": HOOK_TIMEOUT_SECONDS}]})
+        hooks[EVENT_NAME] = entries
+    if SESSION_END_EVENT_NAME in selected:
+        end_entries = _entries_of(data, SESSION_END_EVENT_NAME)
+        end_entries.append({"matcher": "", "hooks": [{
+            "type": HOOK_TYPE, "command": end_command,
+            "timeout": SESSION_END_TIMEOUT_SECONDS,
+        }]})
+        hooks[SESSION_END_EVENT_NAME] = end_entries
+    if STOP_EVENT_NAME in selected:
+        stop_entries = _entries_of(data, STOP_EVENT_NAME)
+        stop_entries.append({"matcher": "", "hooks": [{
+            "type": HOOK_TYPE, "command": stop_command,
+            "timeout": STOP_TIMEOUT_SECONDS,
+        }]})
+        hooks[STOP_EVENT_NAME] = stop_entries
 
     def guard_command(event: str) -> str:
         return input_guard_command(
             interpreter, str(guard_script), int(port), event)
 
-    pre_entries, _ = _strip_our_hooks(_entries_of(data, PRE_TOOL_EVENT_NAME))
-    pre_entries.append({"matcher": INPUT_GUARD_MATCHER, "hooks": [{
-        "type": HOOK_TYPE, "command": guard_command(PRE_TOOL_EVENT_NAME),
-        "timeout": INPUT_GUARD_TIMEOUT_SECONDS, "onFailure": "block",
-    }]})
-    hooks[PRE_TOOL_EVENT_NAME] = pre_entries
+    if PRE_TOOL_EVENT_NAME in selected:
+        pre_entries, _ = _strip_our_hooks(_entries_of(data, PRE_TOOL_EVENT_NAME))
+        pre_entries.append({"matcher": INPUT_GUARD_MATCHER, "hooks": [{
+            "type": HOOK_TYPE, "command": guard_command(PRE_TOOL_EVENT_NAME),
+            "timeout": INPUT_GUARD_TIMEOUT_SECONDS, "onFailure": "continue",
+        }]})
+        hooks[PRE_TOOL_EVENT_NAME] = pre_entries
 
-    skill_entries, _ = _strip_our_hooks(_entries_of(data, PRE_SKILL_EVENT_NAME))
-    skill_entries.append({"matcher": "Bash|PowerShell", "hooks": [{
-        "type": HOOK_TYPE, "command": guard_command(PRE_SKILL_EVENT_NAME),
-        "timeout": 10, "onFailure": "block",
-    }]})
-    hooks[PRE_SKILL_EVENT_NAME] = skill_entries
+    if PRE_SKILL_EVENT_NAME in selected:
+        skill_entries, _ = _strip_our_hooks(_entries_of(data, PRE_SKILL_EVENT_NAME))
+        skill_entries.append({"matcher": "Bash|PowerShell", "hooks": [{
+            "type": HOOK_TYPE, "command": guard_command(PRE_SKILL_EVENT_NAME),
+            "timeout": 10, "onFailure": "continue",
+        }]})
+        hooks[PRE_SKILL_EVENT_NAME] = skill_entries
 
-    for event in (POST_TOOL_EVENT_NAME, POST_TOOL_FAILURE_EVENT_NAME):
-        entries, _ = _strip_our_hooks(_entries_of(data, event))
-        entries.append({"matcher": INPUT_GUARD_MATCHER, "hooks": [{
-            "type": HOOK_TYPE, "command": guard_command(event),
+    if {POST_TOOL_EVENT_NAME, POST_TOOL_FAILURE_EVENT_NAME} & selected:
+        for event in (POST_TOOL_EVENT_NAME, POST_TOOL_FAILURE_EVENT_NAME):
+            if event not in selected:
+                continue
+            entries, _ = _strip_our_hooks(_entries_of(data, event))
+            entries.append({"matcher": INPUT_GUARD_MATCHER, "hooks": [{
+                "type": HOOK_TYPE, "command": guard_command(event),
+                "timeout": INPUT_GUARD_POST_TIMEOUT_SECONDS,
+            }]})
+            hooks[event] = entries
+
+    if USER_PROMPT_EVENT_NAME in selected:
+        prompt_entries, _ = _strip_our_hooks(_entries_of(data, USER_PROMPT_EVENT_NAME))
+        prompt_entries.append({"matcher": "", "hooks": [{
+            "type": HOOK_TYPE, "command": guard_command(USER_PROMPT_EVENT_NAME),
             "timeout": INPUT_GUARD_POST_TIMEOUT_SECONDS,
         }]})
-        hooks[event] = entries
+        hooks[USER_PROMPT_EVENT_NAME] = prompt_entries
 
-    prompt_entries, _ = _strip_our_hooks(_entries_of(data, USER_PROMPT_EVENT_NAME))
-    prompt_entries.append({"matcher": "", "hooks": [{
-        "type": HOOK_TYPE, "command": guard_command(USER_PROMPT_EVENT_NAME),
-        "timeout": INPUT_GUARD_POST_TIMEOUT_SECONDS,
-    }]})
-    hooks[USER_PROMPT_EVENT_NAME] = prompt_entries
-
+    if not hooks:
+        data.pop("hooks", None)
     try:
         _write_atomic(path, data, expected_bytes=original_bytes)
     except OSError as exc:
@@ -807,8 +838,8 @@ def install_hook(plugin_dir: Any, port: int, *, settings: Any = None,
         "relay_file": str(target),
         "entries_for_event": len(entries),
         "replaced_here": replaced,
-        "session_end_replaced": end_replaced,
-        "stop_replaced": stop_replaced,
+        "session_end_replaced": replaced_by_event.get(SESSION_END_EVENT_NAME, 0),
+        "stop_replaced": replaced_by_event.get(STOP_EVENT_NAME, 0),
         "cleaned_elsewhere": cleaned,
         "note": ("已写入。重启 Claude Code 后生效；插件没启动时中继会输出空对象，"
                  "Claude Code 回退原生权限弹窗，不会卡住你。"),
@@ -828,6 +859,31 @@ def _is_our_entry(entry: dict[str, Any]) -> bool:
     packed = json.dumps(entry, ensure_ascii=False)
     return (RELAY_MARKER in packed or SESSION_END_MARKER in packed
             or STOP_MARKER in packed)
+
+
+def installed_hook_events(*, settings: Any = None) -> list[str]:
+    """Return managed Claude hook events that currently contain our marker."""
+    path = Path(settings) if settings is not None else settings_path()
+    data, _raw, error = _read_settings_bytes(path)
+    if error or not isinstance(data.get("hooks"), dict):
+        return []
+    installed: list[str] = []
+    for event in (
+        EVENT_NAME, SESSION_END_EVENT_NAME, STOP_EVENT_NAME,
+        PRE_TOOL_EVENT_NAME, PRE_SKILL_EVENT_NAME, POST_TOOL_EVENT_NAME,
+        POST_TOOL_FAILURE_EVENT_NAME, USER_PROMPT_EVENT_NAME,
+    ):
+        for group in _entries_of(data, event):
+            for hook in group.get("hooks", []):
+                command = str(hook.get("command") or "")
+                if any(marker in command for marker in (
+                    RELAY_MARKER, SESSION_END_MARKER, STOP_MARKER, INPUT_GUARD_MARKER,
+                )):
+                    installed.append(event)
+                    break
+            if event in installed:
+                break
+    return installed
 
 
 def uninstall_hook(*, settings: Any = None,

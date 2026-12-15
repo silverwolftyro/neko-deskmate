@@ -77,6 +77,13 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from ..agent_intent import (
+    IntentCache,
+    codex_record_intent,
+    copy_intent_cache,
+    intent_from_cache,
+    update_intent_cache,
+)
 from ..events import (
     AGENT_CODEX,
     EVENT_TOOL_RESULT,
@@ -84,6 +91,8 @@ from ..events import (
     EVENT_TURN_END,
     UnifiedEvent,
 )
+from ..project_facts import facts_from_tool_use
+from ..project_facts import timestamp as fact_timestamp
 from .codex_history import (
     HistoryReadError,
     HistoryTemporarilyUnavailable,
@@ -91,10 +100,12 @@ from .codex_history import (
     history_db_path,
     probe,
     read_new_history_events,
+    read_new_history_intents,
     stale_note,
 )
 from .file_window import (
     FileWindow,
+    event_timestamp,
     iter_file_snapshots,
     parse_timestamp,
     prune_missing_file_state,
@@ -175,7 +186,8 @@ def _ts_of(record: dict[str, Any]) -> str:
 
 
 def read_new_rollout_events(path: Any, offset: int = 0,
-                            cwd_cache: Any = None) -> tuple[list[UnifiedEvent], int]:
+                            cwd_cache: Any = None, *,
+                            intent_cache: IntentCache | None = None) -> tuple[list[UnifiedEvent], int]:
     """从 ``offset`` 起读一个 rollout 文件，返回 (事件, 新 offset)。
 
     **按行读、按字节推进 offset**：rollout 是 append-only 的 jsonl，
@@ -203,6 +215,7 @@ def read_new_rollout_events(path: Any, offset: int = 0,
                 if found >= 0:
                     return events, start + found + 1
     line_start = offset
+    intents = intent_cache if intent_cache is not None else {}
     for raw in chunk[:newline].split(b"\n"):
         line = raw.strip()
         current_line_start = line_start
@@ -218,6 +231,11 @@ def read_new_rollout_events(path: Any, offset: int = 0,
         parsed = _events_of(record, cwd_cache)
         payload = record.get("payload")
         payload = payload if isinstance(payload, dict) else {}
+        session_id = _session_of(cwd_cache, payload)
+        user_task, assistant_text = codex_record_intent(record)
+        if session_id:
+            update_intent_cache(intents, AGENT_CODEX, session_id,
+                                user_task, assistant_text)
         for event_index, event in enumerate(parsed):
             identifier = event.tool_use_id or _text(payload.get("turn_id"))
             if identifier:
@@ -227,6 +245,17 @@ def read_new_rollout_events(path: Any, offset: int = 0,
             else:
                 event = event.model_copy(update={
                     "event_id": f"codex:{path}:{current_line_start}:{event_index}",
+                })
+            if event.event == "tool_use":
+                task, lead = intent_from_cache(intents, AGENT_CODEX, event.session)
+                event = event.model_copy(update={
+                    "intent_user_task": task,
+                    "intent_agent_lead": lead,
+                })
+            elif event.event == "turn_end":
+                task, _lead = intent_from_cache(intents, AGENT_CODEX, event.session)
+                event = event.model_copy(update={
+                    "intent_user_task": task,
                 })
             events.append(event)
     return events, offset + newline + 1
@@ -275,6 +304,16 @@ def _events_of_response_item(outer: str, inner: str, payload: dict[str, Any],
     if not call_id:
         return []
     name = _text(payload.get("name"))
+    facts = None
+    if name == "update_plan":
+        raw = payload.get("arguments")
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except (TypeError, ValueError):
+                raw = None
+        facts = facts_from_tool_use(
+            name, raw, observed_at=fact_timestamp(ts))
     return [UnifiedEvent(
         agent=AGENT_CODEX,
         session=_session_of(cwd_cache, payload),
@@ -285,6 +324,7 @@ def _events_of_response_item(outer: str, inner: str, payload: dict[str, Any],
         ts=ts,
         source_type=f"{outer}/{inner}",
         tool_use_id=call_id,
+        project_facts=facts,
     )]
 
 
@@ -413,6 +453,9 @@ class CwdCache:
     def last_session(self) -> str:
         return self._last_session
 
+    def workspace_of(self, session: str) -> str:
+        return self._by_session.get(session, "")
+
     def fill(self, events: list[UnifiedEvent]) -> list[UnifiedEvent]:
         """给没有 cwd 的事件补上。补不上就原样——不猜。"""
         out: list[UnifiedEvent] = []
@@ -458,6 +501,7 @@ class CodexAdapter:
             self._mtimes[key] = item.mtime_ns
             self._prefixes[key] = self._prefix(item.path, min(item.size, 256))
         self._cwd = CwdCache()
+        self._intents: IntentCache = {}
         self._file_window = FileWindow()
         self._logger = logger
         #: 见过的新格式文件数（``.jsonl.zst``）。只增不减，用来让
@@ -470,6 +514,7 @@ class CodexAdapter:
         #: 全局收单个整数会让新会话被永久过滤（codex_history 模块 docstring
         #: 「游标是 rowid」那节）。
         self._history_cursor: tuple[int, int] = (0, 0)
+        self._history_intent_cursor = 0
         self._history_cursor_pending = False
         #: 投影路径。None = 这台机器上没有（那 jsonl tail 是唯一的路）。
         self._history_db = history_db_path(self.sessions_dir.parent)
@@ -506,6 +551,7 @@ class CodexAdapter:
                     # jsonl 那条路早就做了「启动时已存在的文件从末尾开始」
                     # （本类的 `_seen_at_startup`），投影这条路补齐同一个口径。
                     self._history_cursor = current_cursor(self._history_db)
+                    self._history_intent_cursor = self._history_cursor[0]
 
     def available(self) -> bool:
         return self.sessions_dir.is_dir()
@@ -565,12 +611,15 @@ class CodexAdapter:
         if state["history_cursor_pending"]:
             try:
                 state["history_cursor"] = current_cursor(self._history_db)
+                state["history_intent_cursor"] = state["history_cursor"][0]
             except HistoryTemporarilyUnavailable:
                 return []
             state["history_cursor_pending"] = False
         try:
             events, new_items, new_turns = read_new_history_events(
                 self._history_db, *state["history_cursor"])
+            intent_rows, intent_cursor = read_new_history_intents(
+                self._history_db, state["history_intent_cursor"])
         except HistoryTemporarilyUnavailable as exc:
             if self._logger is not None:
                 self._logger.warning(
@@ -598,8 +647,51 @@ class CodexAdapter:
                     "Codex 历史投影读不了，已弃用改走 rollout tail（{}）：{}",
                     type(exc).__name__, exc)
             return []
+        intents = state["intents"]
+        by_session: dict[str, list[dict[str, Any]]] = {}
+        for row in intent_rows:
+            session = _text(row["thread_id"])
+            if session:
+                by_session.setdefault(session, []).append(dict(row))
+        filled: list[UnifiedEvent] = []
+        for event in sorted(events, key=event_timestamp):
+            seen: set[str] = set()
+            for row in by_session.get(event.session, []):
+                if event_timestamp(event) and row["created_at_ms"]:
+                    try:
+                        if int(row["created_at_ms"]) > event_timestamp(event) * 1000:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                marker = str(row["row_id"])
+                if marker in seen:
+                    continue
+                seen.add(marker)
+                update_intent_cache(
+                    intents, AGENT_CODEX, event.session,
+                    _text(row["text"]) if row["item_type"] == "userMessage" else "",
+                    _text(row["text"]) if row["item_type"] == "agentMessage" else "")
+            if event.event == "tool_use":
+                task, lead = intent_from_cache(intents, AGENT_CODEX, event.session)
+                event = event.model_copy(update={
+                    "intent_user_task": task, "intent_agent_lead": lead})
+            elif event.event == "turn_end":
+                task, _lead = intent_from_cache(intents, AGENT_CODEX, event.session)
+                event = event.model_copy(update={"intent_user_task": task})
+            filled.append(event)
+        # Message-only polls still advance the recent-direction cache for the
+        # next tool event. Event-time filtering above prevents future text from
+        # leaking backwards into an earlier tool call in the same batch.
+        for row in intent_rows:
+            session = _text(row["thread_id"])
+            if session:
+                update_intent_cache(
+                    intents, AGENT_CODEX, session,
+                    _text(row["text"]) if row["item_type"] == "userMessage" else "",
+                    _text(row["text"]) if row["item_type"] == "agentMessage" else "")
         state["history_cursor"] = (new_items, new_turns)
-        return events
+        state["history_intent_cursor"] = intent_cursor
+        return filled
 
     def poll(self, max_files: int = MAX_FILES) -> list[UnifiedEvent]:
         """兼容旧调用方：读取后立即提交水位。"""
@@ -640,8 +732,10 @@ class CodexAdapter:
             "mtimes": self._mtimes.copy(),
             "initialized": self._initialized.copy(),
             "cwd": self._cwd.copy(),
+            "intents": copy_intent_cache(self._intents),
             "file_window": self._file_window.copy(),
             "history_cursor": self._history_cursor,
+            "history_intent_cursor": self._history_intent_cursor,
             "history_cursor_pending": self._history_cursor_pending,
             "history_broken": self._history_broken,
             "history_note": self._history_note,
@@ -695,8 +789,10 @@ class CodexAdapter:
             self._mtimes = state["mtimes"]
             self._initialized = state["initialized"]
             self._cwd = state["cwd"]
+            self._intents = state["intents"]
             self._file_window = state["file_window"]
             self._history_cursor = state["history_cursor"]
+            self._history_intent_cursor = state["history_intent_cursor"]
             self._history_cursor_pending = state["history_cursor_pending"]
             self._history_broken = state["history_broken"]
             self._history_note = state["history_note"]
@@ -748,7 +844,7 @@ class CodexAdapter:
                         offset = 0
                         initialized.discard(key)
                 new_events, new_offset = read_new_rollout_events(
-                    path, offset, state["cwd"])
+                    path, offset, state["cwd"], intent_cache=state["intents"])
                 offsets[key] = new_offset
                 mtimes[key] = snapshot.mtime_ns
                 if new_offset:

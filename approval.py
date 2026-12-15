@@ -194,6 +194,7 @@ from .approval_cards import (  # noqa: F401
     tool_action_title,
     uncertainty_text,
 )
+from .approval_contracts import DEFAULT_RETENTION_SECONDS
 from .approval_http import (  # noqa: F401
     _AGENT_ID_RE,
     AGENT_FIELD,
@@ -580,7 +581,6 @@ DEFAULT_MAX_SEVERITY = _DEFAULT_MAX_SEVERITY
 
 
 # 到期后的记录保留多久，供 pending_list 事后查。
-DEFAULT_RETENTION_SECONDS = 3600.0
 # 审计记录的内存条数上限。超了就丢最旧的——内存不能无限涨。
 AUDIT_MEMORY_LIMIT = 500
 
@@ -635,11 +635,13 @@ class ApprovalGateway:
                  relay_token: str | None = None,
                  session_end_handler: Any = None,
                  stop_handler: Any = None,
+                 agent_event_handler: Any = None,
                  input_guard: Any = None,
                  security_alerts: Any = None) -> None:
         self._logger = logger
         self._session_end_handler = session_end_handler
         self._stop_handler = stop_handler
+        self._agent_event_handler = agent_event_handler
         self._input_guard = input_guard
         self._security_alerts = security_alerts
         self._alert_request_times: list[float] = []
@@ -691,6 +693,14 @@ class ApprovalGateway:
         self.stats_host_timeout = 0
         self.stats_terminal = 0
         self.stats_authorizations = 0
+
+    def record_agent_event(self, event: Any) -> str:
+        """Queue a validated external observation event; never an approval."""
+        if self._agent_event_handler is None:
+            return "unavailable"
+        # ``None`` keeps compatibility with simple test/embedded handlers;
+        # only an explicit ``False`` means the bounded queue rejected it.
+        return "accepted" if self._agent_event_handler(event) is not False else "queue_full"
 
     # ── 生命周期 ───────────────────────────────────────────────────────────
 
@@ -1784,6 +1794,27 @@ class ApprovalGateway:
             self._prune_locked()
             rows = [r.as_dict() for r in self._records.values()]
         rows.sort(key=lambda row: row["created_at"], reverse=True)
+        return rows
+
+    def advisor_pending_rows(self) -> list[dict[str, Any]]:
+        """Return minimal pending facts without pruning or exposing commands.
+
+        ``snapshot()`` calls ``_prune_locked()`` and serializes command-bearing
+        fields, so it is not suitable for the read-only project advisor.  This
+        projection mirrors the retention cutoff but never mutates ``_records``.
+        """
+        cutoff = time.time() - self._retention_seconds
+        with self._lock:
+            rows = [
+                {
+                    "agent": record.request.agent,
+                    "session_id": record.request.session_id,
+                    "risk": record.severity,
+                    "action_class": record.action_class,
+                }
+                for record in self._records.values()
+                if record.is_pending() and record.request.received_at >= cutoff
+            ]
         return rows
 
     def audit_rows(self) -> list[dict[str, Any]]:

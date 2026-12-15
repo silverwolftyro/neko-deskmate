@@ -18,8 +18,9 @@ def test_settings_panel_uses_compact_structure_and_one_key_field() -> None:
     assert "settings_set_notifications" in panel
     assert "PasswordInput" in panel
     assert "Accordion" in panel
-    assert panel.count("<Accordion") == 2
-    assert panel.count("open={false}") == 2
+    settings = panel.split("  const settingsTab = (", 1)[1].split("  const onAttentionAction =", 1)[0]
+    assert settings.count("<Accordion") == 2
+    assert settings.count("open={false}") == 2
     assert "去上面填 key" not in panel
     assert "去下面填 key" not in panel
     assert "panel.settings.elsewhere" not in panel
@@ -46,16 +47,18 @@ def test_new_settings_copy_exists_in_both_locales() -> None:
 # ── 任务卡 Hub 设置（stopped_retention）─────────────────────────────────────
 
 
-def test_claude_hook_status_card_shows_all_three_and_reconnect() -> None:
-    panel = (ROOT / "ui/panel.tsx").read_text(encoding="utf-8")
-    english = (ROOT / "ui/panel.en.tsx").read_text(encoding="utf-8")
-    assert "hook.session_end" in panel
-    assert "hook.stop" in panel
+def test_claude_hook_management_is_only_in_the_top_tab() -> None:
+    panel = (ROOT / "ui" / "panel.tsx").read_text(encoding="utf-8")
+    english = (ROOT / "ui" / "panel.en.tsx").read_text(encoding="utf-8")
+    assert "panel.settings.claude_hooks" not in panel
     assert "PermissionRequest" in panel
     assert "SessionEnd" in panel
     assert '"Stop"' in panel
-    assert "panel.hook.reconnect" in panel
-    assert "onInstallHook" in panel
+    assert 'hasAction("hook_manage_status")' in panel
+    assert 'setTab("hooks")' not in panel
+    assert "打开 Hook 管理" not in panel
+    assert '"hook_manage_save"' in panel
+    assert "panel.tab.hooks" in panel
     assert english.endswith(panel)
 
 
@@ -72,6 +75,8 @@ def test_claude_hook_status_i18n_exists_in_both_locales() -> None:
         "panel.hook.unknown",
         "panel.hook.reconnect",
         "panel.hook.connect_or_repair",
+        "panel.hook.uninstall",
+        "panel.hook.uninstall_title",
     )
     for locale in ("zh-CN.json", "en.json"):
         data = json.loads((ROOT / "i18n" / locale).read_text(encoding="utf-8"))
@@ -309,3 +314,92 @@ def test_final_reply_panel_state_exposes_independent_authorization() -> None:
     assert signed["final_reply"]["signed"] is True
     assert not any(item.get("action_scopes") == "final_reply_cloud"
                    for item in signed["attention"])
+
+
+def test_settings_set_hub_cards_saves_stage_mode() -> None:
+    from plugin.plugins.agent_deskmate import (
+        AgentDeskmatePlugin,
+        HubCardSettingsUpdate,
+    )
+
+    host = object.__new__(AgentDeskmatePlugin)
+    host.config = _Config()
+    host._last_config = {"progress": {}}
+
+    async def plugin_config():
+        return host._last_config
+
+    host._plugin_config = plugin_config
+    host.logger = _Logger()
+    result = asyncio.run(host.settings_set_hub_cards(HubCardSettingsUpdate(
+        hub_task_card_mode="tree",
+        hub_intent_mode="stage",
+        hub_tool_name_mode="both",
+        hub_detail_natural=True,
+        hub_detail_stage=False,
+        hub_detail_concise=True,
+    )))
+    assert "已保存" in str(result)
+    assert host.config.values == {
+        "agent_deskmate.progress.hub_task_card_mode": "tree",
+        "agent_deskmate.progress.hub_intent_mode": "stage",
+        "agent_deskmate.progress.hub_tool_name_mode": "both",
+        "agent_deskmate.progress.hub_detail_natural": True,
+        "agent_deskmate.progress.hub_detail_stage": False,
+        "agent_deskmate.progress.hub_detail_concise": True,
+    }
+    assert host._last_config["progress"]["hub_task_card_mode"] == "tree"
+    assert host._last_config["progress"]["hub_tool_name_mode"] == "both"
+    assert host._last_config["progress"]["hub_detail_natural"] is True
+    assert host._last_config["progress"]["hub_detail_stage"] is False
+    assert host._last_config["progress"]["hub_detail_concise"] is True
+
+
+def test_hub_card_mode_selector_replaces_obsolete_stage_controls() -> None:
+    root = __import__("pathlib").Path(__file__).resolve().parents[1]
+    for name in ("ui/panel.tsx", "ui/panel.en.tsx"):
+        panel = (root / name).read_text(encoding="utf-8")
+        assert "panel.settings.hub_task_card_mode" in panel
+        assert "hub_task_card_mode: hubTaskCardModeDraft" in panel
+        assert 'value: "minimal"' in panel and 'value: "tree"' in panel
+        assert "panel.settings.hub_intent_mode" not in panel
+        assert "hub_intent_mode: hubIntentModeDraft" not in panel
+        assert "hub_tool_name_mode: hubToolNameModeDraft" not in panel
+        assert "hub_detail_natural: hubDetailNaturalDraft" not in panel
+        assert "hub_recent_behavior: hubRecentBehaviorDraft" not in panel
+
+
+
+def test_recent_behavior_setting_is_default_off_and_persisted() -> None:
+    from plugin.plugins.agent_deskmate import (
+        AgentDeskmatePlugin,
+        HubCardSettingsUpdate,
+    )
+    from plugin.plugins.agent_deskmate.configuration import _hub_recent_behavior
+
+    assert _hub_recent_behavior({"progress": {}}) is False
+    assert _hub_recent_behavior({"progress": {"hub_recent_behavior": True}}) is True
+    host = object.__new__(AgentDeskmatePlugin)
+    host.config = _Config()
+    host._last_config = {"progress": {}}
+    host.logger = _Logger()
+    result = asyncio.run(host.settings_set_hub_cards(HubCardSettingsUpdate(
+        hub_recent_behavior=True,
+    )))
+    assert "已保存" in str(result)
+    assert host.config.values == {
+        "agent_deskmate.progress.hub_recent_behavior": True,
+    }
+    assert host._last_config["progress"]["hub_recent_behavior"] is True
+
+
+def test_recent_behavior_control_is_removed_but_config_remains_compatible() -> None:
+    panel = (ROOT / "ui/panel.tsx").read_text(encoding="utf-8")
+    english = (ROOT / "ui/panel.en.tsx").read_text(encoding="utf-8")
+    assert "hub_recent_behavior: hubRecentBehaviorDraft" not in panel
+    assert "panel.settings.hub_recent_behavior_help" not in panel
+    assert english.endswith(panel)
+    for locale in ("zh-CN.json", "en.json"):
+        data = json.loads((ROOT / "i18n" / locale).read_text(encoding="utf-8"))
+        assert data.get("panel.settings.hub_recent_behavior")
+        assert data.get("panel.settings.hub_recent_behavior_help")

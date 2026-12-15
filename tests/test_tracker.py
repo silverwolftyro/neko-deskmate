@@ -8,9 +8,11 @@
 from __future__ import annotations
 
 import json
+from collections import deque
 
 import pytest
 from plugin.plugins.agent_deskmate.progress import (
+    Light,
     Role,
     Signal,
     failure_is_loud,
@@ -119,7 +121,7 @@ def test_a_loud_failure_speaks_once_it_is_confirmed() -> None:
     notice = notices[0]
     assert notice.role is Role.OUTCOME
     assert notice.light.value == "error"
-    assert notice.headline == "proj 出事了"
+    assert notice.headline == "[some-agent] proj 出事了"
     assert "Bash" in notice.detail
     assert tracker.counts()["error"] == 1
 
@@ -333,7 +335,7 @@ def test_waiting_speaks_immediately_and_names_the_workspace() -> None:
     assert len(notices) == 1
     notice = notices[0]
     assert notice.light.value == "waiting"
-    assert notice.headline == "proj 有问题等你回答"
+    assert notice.headline == "[some-agent] proj 有问题等你回答"
     assert "回答" in notice.detail
     assert tracker.counts()["waiting"] == 1
 
@@ -663,7 +665,7 @@ def test_a_gate_caused_failure_does_not_erase_a_real_pending_failure() -> None:
     tracker.feed(_sig(Role.OUTCOME, at=T0 + 1, action_id="tu_2",
                       ok=False, self_inflicted=True))        # 闸门造成的
     notices = tracker.tick(T0 + 121)
-    assert [n.headline for n in notices] == ["proj 出事了"]
+    assert [n.headline for n in notices] == ["[some-agent] proj 出事了"]
 
 
 def test_a_gate_caused_failure_leaves_the_pending_failure_alone() -> None:
@@ -875,6 +877,18 @@ def test_state_of_returns_none_for_an_unknown_session() -> None:
     assert tracker.state_of("nope", "nope") is None
 
 
+def test_official_session_title_updates_display_metadata_without_activity() -> None:
+    tracker = ProgressTracker()
+    assert tracker.observe_session_title("dsh", "s1", "DSH 评审任务卡片标题建议")
+    state = tracker.state_of("dsh", "s1")
+    assert state is not None
+    assert state.session_title == "DSH 评审任务卡片标题建议"
+    assert state.last_event_at == 0
+    assert state.rounds == 0
+    assert not tracker.observe_session_title("dsh", "s1", "bad\ntitle")
+    assert not tracker.observe_session_title("dsh", "s1", "x" * 121)
+
+
 def test_a_workspace_seen_later_fills_in_the_name() -> None:
     """第一条信号可能没有 workspace，后面的补上——指名不能永远缺一角。"""
     tracker = ProgressTracker()
@@ -916,10 +930,10 @@ def test_boundary_speaks_when_the_product_opts_in() -> None:
     tracker.feed(_boundary(at=T0 + 3600))
     out = _settle(tracker, T0 + 3600)
     assert [n.role for n in out] == ["boundary"]
-    assert out[0].headline == "proj · some-agent 停下来了，等你继续"
+    assert out[0].headline == "[some-agent] proj 停下来了，等你继续"
     assert out[0].detail == "跑了 1 小时 0 分"
     assert out[0].lines() == (
-        "proj · some-agent 停下来了，等你继续", "跑了 1 小时 0 分")
+        "[some-agent] proj 停下来了，等你继续", "跑了 1 小时 0 分")
 
 
 def test_completion_detail_contains_only_elapsed_time() -> None:
@@ -1133,6 +1147,51 @@ def test_a_boundary_does_not_push_the_silence_clock() -> None:
     tracker.feed(_boundary(at=T0 + 10))
     # 最后一次真实活动是 T0；边界在 T0+10，但不该把它当成活动
     assert len(tracker.tick(T0 + 610)) == 1
+
+
+def test_transport_retries_share_one_agent_level_state() -> None:
+    from plugin.plugins.agent_deskmate.events import parse_gateway_row
+    from plugin.plugins.agent_deskmate.progress import signal_from_event
+
+    tracker = ProgressTracker()
+    for index, session in enumerate(("retry-a", "retry-b", "retry-c")):
+        event = parse_gateway_row({
+            "app_type": "claude-desktop", "session_id": session,
+            "status_code": 401, "input_tokens": 0, "output_tokens": 0,
+            "created_at": T0 + index,
+        })
+        signal = signal_from_event(event)
+        assert signal is not None
+        tracker.feed(signal)
+    states = tracker.sessions()
+    assert len(states) == 1
+    assert states[0].agent == "claude-desktop"
+    assert states[0].session.startswith("__transport__:")
+    assert states[0].fail_streak[("模型请求", "")] == 3
+
+
+def test_successful_request_clears_agent_level_transport_failure() -> None:
+    from plugin.plugins.agent_deskmate.events import parse_gateway_row
+    from plugin.plugins.agent_deskmate.progress import signal_from_event
+
+    tracker = ProgressTracker()
+    failed = parse_gateway_row({
+        "app_type": "claude-desktop", "session_id": "retry-a",
+        "status_code": 401, "input_tokens": 0, "output_tokens": 0,
+        "created_at": T0,
+    })
+    tracker.feed(signal_from_event(failed))
+    tracker.tick(T0 + 121)
+    transport = tracker.state_of("claude-desktop", "__transport__:claude-desktop")
+    assert transport is not None and transport.light.value == "error"
+
+    succeeded = parse_gateway_row({
+        "app_type": "claude-desktop", "session_id": "real-session",
+        "status_code": 200, "input_tokens": 10, "output_tokens": 20,
+        "created_at": T0 + 130,
+    })
+    tracker.feed(signal_from_event(succeeded))
+    assert tracker.state_of("claude-desktop", "__transport__:claude-desktop") is None
 
 
 def test_a_gateway_only_boundary_makes_no_round() -> None:
@@ -1384,3 +1443,234 @@ def test_medium_profile_waits_for_five_failures_before_loop_notice() -> None:
                                           kind="Bash")))
     assert len(notices) == 1
     assert notices[0].fingerprint.startswith("retry|")
+
+
+def test_intent_metadata_persists_without_advancing_activity() -> None:
+    tracker = ProgressTracker()
+    assert tracker.observe_intent("codex", "s1", "修复 Hub 标题", "先读渲染分支")
+    state = tracker.state_of("codex", "s1")
+    assert state is not None
+    assert state.intent_user_task == "修复 Hub 标题"
+    assert state.intent_agent_lead == "先读渲染分支"
+    assert state.last_event_at == 0
+    assert state.rounds == 0
+    assert not tracker.observe_intent("codex", "s1", "修复 Hub 标题", "先读渲染分支")
+    assert not tracker.observe_intent("codex", "s1", "bad\ngoal", "")
+
+
+def test_new_goal_clears_recent_direction_but_turn_end_keeps_goal() -> None:
+    tracker = ProgressTracker()
+    tracker.observe_intent("claude-code", "s1", "旧目标", "旧方向")
+    tracker.observe_intent("claude-code", "s1", "新目标", "")
+    state = tracker.state_of("claude-code", "s1")
+    assert state is not None
+    assert state.intent_user_task == "新目标"
+    assert state.intent_agent_lead == ""
+    tracker.observe_intent("claude-code", "s1", agent_lead="近期方向")
+    assert tracker.clear_intent_lead("claude-code", "s1")
+    assert state.intent_user_task == "新目标"
+    assert state.intent_agent_lead == ""
+
+
+def test_new_user_activity_recovers_a_confirmed_error_episode() -> None:
+    tracker = ProgressTracker()
+    tracker.feed(_action(at=T0, action_id="tu_1", kind="Bash"))
+    tracker.feed(_fail(at=T0 + 1, action_id="tu_1", kind="Bash"))
+    assert tracker.tick(T0 + 121)
+    state = tracker.state_of("some-agent", "s1")
+    assert state is not None and state.light.value == "error"
+
+    assert tracker.feed(_sig(Role.ACTIVITY, at=T0 + 122)) == []
+    assert state.light.value == "running"
+    assert state.pending_failures == {}
+    assert state.open_actions == {}
+    assert state.rounds == 0
+    assert state.last_activity_at == T0 + 122
+
+
+def test_boundary_alone_does_not_hide_an_unrecovered_error() -> None:
+    tracker = ProgressTracker()
+    tracker.feed(_action(at=T0, action_id="tu_1", kind="Bash"))
+    tracker.feed(_fail(at=T0 + 1, action_id="tu_1", kind="Bash"))
+    assert tracker.tick(T0 + 121)
+    tracker.feed(_boundary(at=T0 + 122))
+    state = tracker.state_of("some-agent", "s1")
+    assert state is not None and state.light.value == "error"
+
+
+def test_subagent_activity_does_not_recover_the_parent_error() -> None:
+    tracker = ProgressTracker()
+    tracker.feed(_action(at=T0, action_id="tu_1", kind="Bash"))
+    tracker.feed(_fail(at=T0 + 1, action_id="tu_1", kind="Bash"))
+    assert tracker.tick(T0 + 121)
+    tracker.feed(_sig(Role.ACTIVITY, at=T0 + 122, subagent_id="agent-1"))
+    state = tracker.state_of("some-agent", "s1")
+    assert state is not None and state.light.value == "error"
+    assert state.subagent_seen["agent-1"] == T0 + 122
+
+
+# ── Hub 第二行近期行为（2026-12-14） ──────────────────────────────────────
+
+
+def test_recent_actions_are_bounded_and_only_store_safe_fields() -> None:
+    tracker = ProgressTracker()
+    for step in range(8):
+        at = T0 + step
+        tracker.feed(_action(at=at, action_id=f"tu_{step}", kind="Bash"))
+        tracker.feed(_ok(at=at, action_id=f"tu_{step}", kind="Bash"))
+    state = tracker.state_of("some-agent", "s1")
+    assert state is not None
+    assert len(state.recent_actions) == 6
+    assert state.recent_actions[0].action_id == "tu_2"
+    assert state.recent_actions[-1].action_id == "tu_7"
+    assert state.recent_actions[-1].ok is True
+    assert set(vars(state.recent_actions[-1])) == {
+        "action_id", "kind", "started_at", "ended_at", "ok",
+    }
+
+
+def test_new_user_activity_clears_recent_actions() -> None:
+    tracker = ProgressTracker()
+    tracker.feed(_action(at=T0, action_id="tu_1", kind="Bash"))
+    tracker.feed(_ok(at=T0 + 1, action_id="tu_1", kind="Bash"))
+    state = tracker.state_of("some-agent", "s1")
+    assert state is not None and len(state.recent_actions) == 1
+    tracker.feed(_sig(Role.ACTIVITY, at=T0 + 2))
+    assert state.recent_actions == deque(maxlen=6)
+
+
+def test_subagent_actions_do_not_enter_parent_recent_behavior() -> None:
+    tracker = ProgressTracker()
+    tracker.feed(_action(at=T0, action_id="tu_sub", kind="Task",
+                         subagent_id="agent-1"))
+    state = tracker.state_of("some-agent", "s1")
+    assert state is not None
+    assert len(state.recent_actions) == 0
+
+
+def test_same_completion_round_is_not_reemitted_after_cooldown() -> None:
+    tracker = ProgressTracker(TrackerConfig(
+        extra_notify_roles=frozenset({"boundary"}),
+        completion_quiet_seconds=30,
+    ))
+    tracker.feed(_action(at=T0, action_id="tu_1", kind="Bash"))
+    tracker.feed(_boundary(at=T0 + 1))
+    assert len(tracker.tick(T0 + 31)) == 1
+    state = tracker.state_of("some-agent", "s1")
+    assert state is not None
+    # Simulate a stale/restored copy of the same completion boundary arriving
+    # after the old 120-second coalescing window.
+    state.last_round = (1, 1, (("Bash", 1),), T0 + 1)
+    state.completion_due_at = T0 + 200
+    state.light = Light.WAITING
+    state.waiting_kind = "input"
+    assert tracker.tick(T0 + 200) == []
+
+
+def test_self_inflicted_outcome_is_not_recent_agent_behavior() -> None:
+    tracker = ProgressTracker()
+    tracker.feed(_action(at=T0, action_id="tu_1", kind="Bash"))
+    tracker.feed(_fail(at=T0 + 1, action_id="tu_1", kind="Bash",
+                       self_inflicted=True))
+    state = tracker.state_of("some-agent", "s1")
+    assert state is not None
+    assert state.recent_actions[0].ended_at == 0
+    assert state.recent_actions[0].ok is None
+
+
+def test_new_user_task_recovers_a_stopped_session() -> None:
+    tracker = ProgressTracker()
+    tracker.stop("claude-code", "resumed-session", 100.0, reason="exit")
+    assert tracker.counts()["stopped"] == 1
+    notices = tracker.feed(Signal(
+        role=Role.ACTIVITY, agent="claude-code", session="resumed-session",
+        workspace=None, at=101.0,
+    ))
+    assert notices == []
+    state = tracker._sessions[("claude-code", "resumed-session")]
+    assert state.light is Light.RUNNING
+    assert state.last_event_at == 101.0
+    assert state.last_activity_at == 101.0
+
+
+# ── 第三行阶段任务（2026-12-15）──────────────────────────────────────
+
+
+def test_stage_tracks_lead_and_tool_changes_without_poll_rewrites():
+    tracker = ProgressTracker()
+    tracker.observe_intent("claude-code", "s1", "修复 Hub", "先定位标题回退分支，再补回归测试。")
+    state = tracker.state_of("claude-code", "s1")
+    assert state is not None
+    assert (state.stage_kind, state.stage_task, state.expected_task) == (
+        "locate", "先定位标题回退分支", "补回归测试")
+    assert not tracker.observe_intent("claude-code", "s1", "修复 Hub", "先定位标题回退分支，再补回归测试。")
+    tracker.feed(_action(at=T0 + 1, action_id="tu_1", kind="Read"))
+    assert state.stage_task == "先定位标题回退分支"
+    tracker.observe_intent("claude-code", "s1", agent_lead="修改标题清洗规则")
+    tracker.feed(_action(at=T0 + 2, action_id="tu_2", kind="Edit"))
+    assert state.stage_kind == "modify"
+    assert state.stage_task == "修改标题清洗规则"
+
+
+def test_tool_only_sequence_advances_locate_modify_verify():
+    from types import SimpleNamespace
+
+    from plugin.plugins.agent_deskmate.project_facts import facts_from_tool_use
+
+    tracker = ProgressTracker()
+    tracker.feed(_action(at=T0, action_id="tu_1", kind="Read"))
+    state = tracker.state_of("some-agent", "s1")
+    assert state is not None and state.stage_kind == "locate"
+    tracker.feed(_action(at=T0 + 1, action_id="tu_2", kind="Edit"))
+    assert state.stage_kind == "modify"
+    facts = facts_from_tool_use("Bash", {"command": "pytest -q"}, observed_at=T0 + 2)
+    tracker.observe_project_facts(SimpleNamespace(
+        agent="some-agent", session="s1", ts=T0 + 2, event="tool_use",
+        tool_use_id="tu_3", project_facts=facts, subagent_id=""))
+    tracker.feed(_action(at=T0 + 2, action_id="tu_3", kind="Bash"))
+    assert state.stage_kind == "verify"
+    assert state.stage_task == "运行回归与验证"
+
+
+def test_waiting_and_new_activity_override_or_reset_stage():
+    tracker = ProgressTracker()
+    tracker.feed(_action(at=T0, action_id="tu_1", kind="Read"))
+    tracker.feed(_sig(Role.WAITING, at=T0 + 1, waiting_kind="approval"))
+    state = tracker.state_of("some-agent", "s1")
+    assert state is not None
+    assert state.stage_kind == "wait"
+    assert state.stage_task == "等待审批后继续"
+    tracker.feed(_sig(Role.ACTIVITY, at=T0 + 2))
+    assert (state.stage_task, state.expected_task, state.stage_kind) == ("", "", "")
+
+
+def test_subagent_tool_activity_does_not_advance_parent_stage():
+    tracker = ProgressTracker()
+    tracker.feed(_action(at=T0, action_id="tu_parent", kind="Read"))
+    state = tracker.state_of("some-agent", "s1")
+    assert state is not None and state.stage_kind == "locate"
+    tracker.feed(_action(at=T0 + 1, action_id="tu_sub", kind="Edit", subagent_id="sub-1"))
+    assert state.stage_kind == "locate"
+
+
+def test_optional_stage_policy_is_injected_without_changing_default_path():
+    from plugin.plugins.agent_deskmate.stage_policy import StageContext, StageTask
+
+    class FakePolicy:
+        def derive(self, context: StageContext):
+            assert context.stage_kind == "locate"
+            return StageTask(text="定位面板加载错误", kind="locate", source="fake")
+
+    tracker = ProgressTracker(stage_policy=FakePolicy())
+    tracker.feed(_action(at=T0, action_id="tu_1", kind="Read"))
+    state = tracker.state_of("some-agent", "s1")
+    assert state is not None and state.stage_task == "定位面板加载错误"
+
+
+def test_finished_round_uses_finish_stage():
+    tracker = ProgressTracker()
+    tracker.feed(_action(at=T0, action_id="tu_1", kind="Edit"))
+    tracker.feed(_boundary(at=T0 + 1))
+    tracker.tick(T0 + 601)
+    state = tracker.state_of("some-agent", "s1")
+    assert state is not None and state.stage_kind == "finish"

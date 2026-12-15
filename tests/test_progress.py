@@ -218,6 +218,7 @@ def test_only_the_actionable_roles_speak_by_default() -> None:
     assert notify_enabled(Role.OUTCOME) is True
     assert notify_enabled(Role.ACTION) is False
     assert notify_enabled(Role.BOUNDARY) is False
+    assert notify_enabled(Role.ACTIVITY) is False
 
 
 def test_every_role_must_declare_its_switch() -> None:
@@ -448,7 +449,7 @@ def _docstring_nodes(tree: ast.AST) -> set[int]:
 
 
 def test_the_roles_and_lights_are_the_documented_sets() -> None:
-    assert [r.value for r in Role] == ["action", "outcome", "boundary", "waiting"]
+    assert [r.value for r in Role] == ["activity", "action", "outcome", "boundary", "waiting"]
     assert [light.value for light in Light] == [
         "idle", "running", "waiting", "error", "stopped"]
 

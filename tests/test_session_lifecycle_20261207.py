@@ -268,7 +268,8 @@ def test_plan_waiting_card_renders_resume_without_approval_buttons() -> None:
     cards = session_cards(approvals=[], sessions=[state], now=now)
     assert cards[0].status == "waiting"
     html = build_waiting_html(WaitingState(cards=cards, notices=()))
-    assert "计划待审阅" in html
+    assert "等你回话" in html
+    assert "等待计划审阅" in html
     assert "claude --resume s1" in html
     actions = build_waiting_actions(WaitingState(cards=cards, notices=()))
     assert actions and all(spec["entry"] in {"hub_toggle_card", "hub_dismiss_card"}

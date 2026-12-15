@@ -56,6 +56,19 @@ async def revoke_input(host: Any, incident_id: str, _ctx: dict, deps: GuardActio
     return deps.ok({"message": "已撤销后续授权；停止状态以可信层确认为准"})
 
 
+async def ack_input(host: Any, incident_id: str, _ctx: dict, deps: GuardActionDeps):
+    if (not isinstance(_ctx, dict) or not host._waiting_view_id
+            or _ctx.get("view_id") != host._waiting_view_id):
+        return deps.err(deps.sdk_error("收起警示必须来自当前任务卡视图"))
+    if getattr(host, "_input_guard", None) is None:
+        return deps.err(deps.sdk_error("输入防护尚未启动"))
+    result = host._input_guard.acknowledge(incident_id)
+    if result != "acknowledged":
+        return deps.err(deps.sdk_error("这条警示当前不能收起"))
+    await host._sync_waiting_view(deps.time.time(), lanlan=deps.lanlan_of(_ctx))
+    return deps.ok({"message": "已收起警示；记录保留，停止状态仍未确认"})
+
+
 async def ack_security_alert(host: Any, alert_id: str, version: int, _ctx: dict, deps: GuardActionDeps):
     if (not isinstance(_ctx, dict) or not host._waiting_view_id
             or _ctx.get("view_id") != host._waiting_view_id):

@@ -68,6 +68,7 @@ from plugin.plugins.agent_deskmate.approval import (
     PLAN_OPTION_MANUAL,
     PLAN_REVIEW_TOOL,
     SESSION_END_PATH,
+    STOP_PATH,
     TIER_EXTREME,
     TIER_UNKNOWN,
     WARNING_BANNER,
@@ -1523,6 +1524,38 @@ def test_session_end_route_calls_handler_without_creating_pending(port: int) -> 
         assert status == 200 and body == {"ok": True}
         assert seen == [("claude-code", "s1", "prompt_input_exit")]
         assert gateway.undecided_count() == 0
+    finally:
+        gateway.stop()
+
+
+def test_session_end_route_accepts_real_staging_cwd(port: int) -> None:
+    seen = []
+    gateway = _gateway(port, session_end_handler=lambda *args: seen.append(args))
+    try:
+        status, body = _post(port, {
+            "session_id": "s1",
+            "reason": "prompt_input_exit",
+            "cwd": r"D:\work\agent_deskmate_release_249",
+        }, path=SESSION_END_PATH)
+        assert status == 200 and body == {"ok": True}
+        assert seen == [("claude-code", "s1", "prompt_input_exit")]
+    finally:
+        gateway.stop()
+
+
+def test_stop_route_accepts_real_staging_cwd(port: int) -> None:
+    seen = []
+    gateway = _gateway(port, stop_handler=lambda *args: seen.append(args))
+    try:
+        status, body = _post(port, {
+            "session_id": "s1",
+            "hook_event_name": "Stop",
+            "cwd": r"D:\work\agent_deskmate_release_249",
+            "background_tasks": [],
+            "session_crons": [],
+        }, path=STOP_PATH)
+        assert status == 200 and body == {"ok": True}
+        assert seen == [("claude-code", "s1", "clear", 0, 0)]
     finally:
         gateway.stop()
 

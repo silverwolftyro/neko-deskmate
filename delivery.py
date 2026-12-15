@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from .agent_identity import with_agent_prefix
 from .broadcast import (
     NOTICE_PRIORITY,
     _light_key,
@@ -149,12 +150,19 @@ def _deliver_notice(plugin: Any, notice: Notice, *, voice_on: bool,
         # 完成摘要正文只留在 tracker 与本次投递链路，不进入 Hub 的最近
         # 播报记忆；附加解读的 headline 是固定标题，仍按原逻辑保留。
         if getattr(notice, "kind", "") != "completion_summary":
-            plugin._recent_notices.append(notice.headline)
+            display_headline = getattr(notice, "display_headline", None)
+            if callable(display_headline):
+                headline = display_headline()
+            else:
+                agent = str(getattr(notice, "agent", "") or "")
+                headline = (with_agent_prefix(agent, notice.headline)
+                            if agent else notice.headline)
+            plugin._recent_notices.append(headline)
             records = getattr(plugin, "_recent_notice_records", None)
             if records is not None:
                 key = (str(getattr(notice, "agent", "") or ""),
                        str(getattr(notice, "session", "") or ""))
-                records.append((key, notice.headline))
+                records.append((key, headline))
         return "sent"
     return "dropped"
 

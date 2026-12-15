@@ -22,7 +22,13 @@ from .input_control_guard import (
 from .model_advice import ModelAdvisor
 from .progress import ROLE_BOUNDARY
 from .tracker import DEFAULT_CONFIG, TrackerConfig
-from .waiting_view import normalize_stopped_retention
+from .waiting_view import (
+    DEFAULT_HUB_DETAIL_OPTIONS,
+    normalize_hub_card_mode,
+    normalize_hub_intent_mode,
+    normalize_hub_tool_name_mode,
+    normalize_stopped_retention,
+)
 
 
 class ExplainContextUpdate(BaseModel):
@@ -70,6 +76,16 @@ class HubCardSettingsUpdate(BaseModel):
         default=None, strict=True, ge=1, le=3600)
     input_guard_emergency_backend: str | None = Field(
         default=None, strict=True, max_length=16)
+    hub_intent_mode: str | None = Field(
+        default=None, strict=True, pattern=r"^(stage|expected|compare|both|goal|direction)$")
+    hub_tool_name_mode: str | None = Field(
+        default=None, strict=True, pattern=r"^(original|zh|both)$")
+    hub_detail_natural: bool | None = Field(default=None, strict=True)
+    hub_detail_stage: bool | None = Field(default=None, strict=True)
+    hub_detail_concise: bool | None = Field(default=None, strict=True)
+    hub_recent_behavior: bool | None = Field(default=None, strict=True)
+    hub_task_card_mode: str | None = Field(
+        default=None, strict=True, pattern=r"^(minimal|tree)$")
 
 
 class StatusReply(BaseModel):
@@ -81,6 +97,10 @@ class StatusReply(BaseModel):
     stage: str = Field(description="当前所处的 M0-lite 阶段")
     uptime_sec: float | None = Field(default=None, description="运行秒数；未启动为 null")
     adapters: dict[str, str] = Field(default_factory=dict, description="各观测适配器的就绪状态")
+    external_events: dict[str, int] = Field(
+        default_factory=dict,
+        description="外部 Agent 事件入口：queued / capacity / received / dropped / last_received_at",
+    )
     approval: dict[str, int] = Field(
         default_factory=dict,
         description="审批中继状态：running / pending / allow / deny / ai / expired",
@@ -204,6 +224,36 @@ def _background_silence_seconds(config: dict[str, Any]) -> float:
     """后台状态静默上限；0 表示只在 Hub 展示，不标记超时。"""
     return normalize_background_silence(
         _tracker_section(config).get("background_silence_seconds"))
+
+
+def _hub_intent_mode(config: dict[str, Any]) -> str:
+    """Read the user's preferred Hub intent layer without changing collection."""
+    return normalize_hub_intent_mode(
+        _tracker_section(config).get("hub_intent_mode"))
+
+
+def _hub_tool_name_mode(config: dict[str, Any]) -> str:
+    return normalize_hub_tool_name_mode(
+        _tracker_section(config).get("hub_tool_name_mode"))
+
+
+def _hub_recent_behavior(config: dict[str, Any]) -> bool:
+    """第二行近期行为默认关闭，避免额外展示开销与信息噪声。"""
+    return _to_bool(_tracker_section(config).get("hub_recent_behavior"), False)
+
+
+def _hub_card_mode(config: dict[str, Any]) -> str:
+    return normalize_hub_card_mode(
+        _tracker_section(config).get("hub_task_card_mode"))
+
+
+def _hub_detail_options(config: dict[str, Any]) -> tuple[str, ...]:
+    section = _tracker_section(config)
+    defaults = {"natural": True, "stage": True, "concise": False}
+    return tuple(
+        name for name in DEFAULT_HUB_DETAIL_OPTIONS + ("concise",)
+        if _to_bool(section.get(f"hub_detail_{name}"), defaults[name])
+    )
 
 
 def _input_guard_settings(config: dict[str, Any]) -> tuple[bool, float, float]:

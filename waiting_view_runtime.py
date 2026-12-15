@@ -33,6 +33,11 @@ class WaitingViewDeps:
     waiting_css: str
     build_waiting_actions: Callable[[Any], Any]
     card_submission_error: type[BaseException]
+    hub_intent_mode: Callable[[dict[str, Any]], str] = lambda _config: "stage"
+    hub_tool_name_mode: Callable[[dict[str, Any]], str] = lambda _config: "original"
+    hub_detail_options: Callable[[dict[str, Any]], tuple[str, ...]] = lambda _config: ("natural", "stage")
+    hub_recent_behavior: Callable[[dict[str, Any]], bool] = lambda _config: False
+    hub_card_mode: Callable[[dict[str, Any]], str] = lambda _config: "minimal"
 
 
 async def sync_waiting_view(host: Any, now: float, lanlan: str | None = None, *, deps: WaitingViewDeps) -> None:
@@ -103,7 +108,12 @@ async def sync_waiting_view(host: Any, now: float, lanlan: str | None = None, *,
         approvals=approvals, sessions=tracker_sessions, now=now,
         max_sessions=None, stopped_retention=retention,
         background_silence_seconds=deps.background_silence_seconds(
-            getattr(host, "_last_config", {}) or {}))
+            getattr(host, "_last_config", {}) or {}),
+        intent_mode=deps.hub_intent_mode(getattr(host, "_last_config", {}) or {}),
+        tool_name_mode=deps.hub_tool_name_mode(getattr(host, "_last_config", {}) or {}),
+        detail_options=deps.hub_detail_options(getattr(host, "_last_config", {}) or {}),
+        show_recent_behavior=deps.hub_recent_behavior(getattr(host, "_last_config", {}) or {}),
+        card_mode=deps.hub_card_mode(getattr(host, "_last_config", {}) or {}))
     cards_by_key = {(card.agent, card.session): card for card in all_cards}
     card_open = getattr(host, "_hub_card_open", None)
     if card_open is None:
@@ -113,6 +123,15 @@ async def sync_waiting_view(host: Any, now: float, lanlan: str | None = None, *,
             card_open.pop(key, None)
     while len(card_open) > 256:
         card_open.pop(next(iter(card_open)))
+    sub_open = getattr(host, "_hub_subs_open", None)
+    if sub_open is None:
+        sub_open = host._hub_subs_open = {}
+    for key in list(sub_open):
+        card = cards_by_key.get(key)
+        if card is None or card.card_mode != "tree" or not card.subagents:
+            sub_open.pop(key, None)
+    while len(sub_open) > 256:
+        sub_open.pop(next(iter(sub_open)))
     for key, dismissal in list(dismissals.items()):
         card = cards_by_key.get(key)
         if (dismissal.mode == "close" and card is not None
@@ -183,6 +202,12 @@ async def sync_waiting_view(host: Any, now: float, lanlan: str | None = None, *,
             for (agent, session), opened in sorted(card_open.items())
             if (agent, session) in cards_by_key
         ),
+        open_subs=tuple(
+            (agent, session, opened)
+            for (agent, session), opened in sorted(sub_open.items())
+            if (agent, session) in cards_by_key
+        ),
+        refreshed_at=float(getattr(host, "_waiting_refreshed_at", 0.0) or 0.0),
     )
     signature = state.signature()
     if signature == host._waiting_signature:
@@ -259,6 +284,7 @@ async def sync_waiting_view(host: Any, now: float, lanlan: str | None = None, *,
         # 有待决审批却没有 HUD，而用户完全看不出是哪一环没成功。
         host._waiting_signature = signature
         host._waiting_failed_at = 0.0
+        host._waiting_refreshed_at = now
     except deps.card_submission_error as exc:
         # 面板发不出去≠审批不存在：卡片照旧弹、照旧能点。
         # 这一栏是附赠，不能因为它发不出去就搅了主线。

@@ -1,4 +1,4 @@
-"""A2607 抽取契约：唯一实现、旧路径兼容、叶子依赖不倒灌。"""
+"""A2607 抽取契约：唯一实现、旧路径移除、叶子依赖不倒灌。"""
 
 from __future__ import annotations
 
@@ -25,8 +25,6 @@ from plugin.plugins.agent_deskmate import (
     broadcast_review_settings,
     broadcast_speak_settings,
     card_advice,
-    codex_hook_install,
-    codex_hook_status_runtime,
     commands,
     completion_store,
     configuration,
@@ -35,8 +33,7 @@ from plugin.plugins.agent_deskmate import (
     explain_context_settings,
     explanation_card_runtime,
     guard_actions,
-    hook_install_runtime,
-    hook_uninstall_runtime,
+    hook_lifecycle,
     hub_actions,
     hub_card_settings,
     mine_roots_settings,
@@ -1141,8 +1138,8 @@ def test_entry_point_install_codex_hook_is_only_a_thin_delegate() -> None:
     assert returned.value.value.func.id == "install_codex_hook"
 
 
-def test_codex_hook_install_deps_keep_runtime_patch_seams() -> None:
-    fields = set(codex_hook_install.CodexHookInstallDeps.__dataclass_fields__)
+def test_hook_lifecycle_deps_keep_runtime_patch_seams() -> None:
+    fields = set(hook_lifecycle.CodexHookInstallDeps.__dataclass_fields__)
     assert {
         "err", "ok", "sdk_error", "installed_codex_relay_path",
         "codex_relay_script_name", "cc_relay_script_name", "sync_relay",
@@ -1151,8 +1148,8 @@ def test_codex_hook_install_deps_keep_runtime_patch_seams() -> None:
     } <= fields
 
 
-def test_codex_hook_install_does_not_import_the_entry_point() -> None:
-    tree = ast.parse(Path(codex_hook_install.__file__).read_text(encoding="utf-8"))
+def test_hook_lifecycle_does_not_import_the_entry_point() -> None:
+    tree = ast.parse(Path(hook_lifecycle.__file__).read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}
@@ -1209,20 +1206,12 @@ def test_entry_point_install_claude_hook_is_only_a_thin_delegate() -> None:
 
 
 def test_hook_install_deps_keep_runtime_patch_seams() -> None:
-    fields = set(hook_install_runtime.HookInstallDeps.__dataclass_fields__)
+    fields = set(hook_lifecycle.HookInstallDeps.__dataclass_fields__)
     assert {
         "input_guard_version_supported", "claude_code_version", "asyncio",
         "install_hook", "settings_path", "err", "ok", "sdk_error",
     } <= fields
 
-
-def test_hook_install_runtime_does_not_import_the_entry_point() -> None:
-    tree = ast.parse(Path(hook_install_runtime.__file__).read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}
-        elif isinstance(node, ast.Import):
-            assert all(alias.name != "plugin.plugins.agent_deskmate" for alias in node.names)
 
 def test_entry_point_completion_store_methods_are_thin_delegates() -> None:
     import plugin.plugins.agent_deskmate as entry_point
@@ -1625,20 +1614,12 @@ def test_entry_point_hook_uninstall_methods_are_thin_delegates() -> None:
 
 
 def test_hook_uninstall_deps_keep_runtime_patch_seams() -> None:
-    fields = set(hook_uninstall_runtime.HookUninstallDeps.__dataclass_fields__)
+    fields = set(hook_lifecycle.HookUninstallDeps.__dataclass_fields__)
     assert {
         "uninstall_hook", "settings_path", "uninstall_config", "codex_hooks_path",
         "asyncio", "err", "ok", "sdk_error",
     } <= fields
 
-
-def test_hook_uninstall_runtime_does_not_import_the_entry_point() -> None:
-    tree = ast.parse(Path(hook_uninstall_runtime.__file__).read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}
-        elif isinstance(node, ast.Import):
-            assert all(alias.name != "plugin.plugins.agent_deskmate" for alias in node.names)
 
 def test_entry_point_codex_hook_status_is_only_a_thin_delegate() -> None:
     import plugin.plugins.agent_deskmate as entry_point
@@ -1658,20 +1639,12 @@ def test_entry_point_codex_hook_status_is_only_a_thin_delegate() -> None:
 
 
 def test_codex_hook_status_deps_keep_runtime_patch_seams() -> None:
-    fields = set(codex_hook_status_runtime.CodexHookStatusDeps.__dataclass_fields__)
+    fields = set(hook_lifecycle.CodexHookStatusDeps.__dataclass_fields__)
     assert {
         "codex_hook_status_of", "codex_hooks_path", "asyncio", "err", "ok",
         "sdk_error",
     } <= fields
 
-
-def test_codex_hook_status_runtime_does_not_import_the_entry_point() -> None:
-    tree = ast.parse(Path(codex_hook_status_runtime.__file__).read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            assert node.module not in {"__init__", "plugin.plugins.agent_deskmate"}
-        elif isinstance(node, ast.Import):
-            assert all(alias.name != "plugin.plugins.agent_deskmate" for alias in node.names)
 
 def test_entry_point_panel_hook_health_is_only_a_thin_delegate() -> None:
     import plugin.plugins.agent_deskmate as entry_point

@@ -82,12 +82,13 @@ def test_events_registered() -> None:
     assert set(registered) == {
         "startup", "shutdown", "config_change", "status", "dump_events", "scan_now",
         "watch", "approval", "approval_decide", "approval_explain",
-        "approval_authorize", "hook_install", "hook_uninstall",
+        "approval_authorize", "hook_install", "hook_uninstall", "hook_manage_status", "hook_manage_save",
         # Codex 的审批 hook（2026-11-30）。**与 CC 那对分开**：写的文件不同
         # （`~/.codex/hooks.json` vs `~/.claude/settings.json`）、判据不同、
         # 而且 Codex 多一道授信——合成一个入口就是两套判据共用一个名字。
         # `codex_hook_status` 是只读体检，面板是消费者。
         "codex_hook_install", "codex_hook_status", "codex_hook_uninstall",
+        "dsh_observer_install", "dsh_observer_uninstall", "dsh_observer_status",
         "model_test",
         "onboarding_test_card",
         "pending_list", "audit_list",
@@ -98,9 +99,9 @@ def test_events_registered() -> None:
         "settings_set_voice",
         "settings_set_notifications", "settings_set_model_connection",
         "settings_set_hub_cards",
-        "hub_toggle_card", "hub_dismiss_card", "hub_confirm_background_end",
+        "hub_toggle_card", "hub_toggle_subagents", "hub_dismiss_card", "hub_confirm_background_end",
         "hub_restore_card", "hub_restore_cards",
-            "input_guard_decide", "input_guard_revoke",
+            "input_guard_decide", "input_guard_revoke", "input_guard_ack",
         "security_alert_ack",
         "view_probe", "view_probe_decide", "view_probe_close",
     }, sorted(registered)
@@ -146,7 +147,7 @@ def test_manifest_declares_all_plugin_entries_for_host_fallback() -> None:
     declared = {entry["id"] for entry in _manifest().get("entries", [])}
     assert runtime <= declared, sorted(runtime - declared)
     assert {
-        "hub_toggle_card", "hub_dismiss_card", "hub_restore_card",
+        "hub_toggle_card", "hub_toggle_subagents", "hub_dismiss_card", "hub_restore_card",
         "hub_restore_cards", "hub_confirm_background_end",
     } <= declared
 
@@ -156,11 +157,11 @@ def test_settings_actions_are_exposed_to_hosted_ui() -> None:
     cls = module.AgentDeskmatePlugin
     for entry in ("model_test", "settings_set_model_connection",
                   "settings_set_notifications", "settings_set_hub_cards",
-                  "hub_toggle_card", "hub_dismiss_card", "hub_confirm_background_end",
+                  "hub_toggle_card", "hub_toggle_subagents", "hub_dismiss_card", "hub_confirm_background_end",
                   "hub_restore_card", "hub_restore_cards",
-            "input_guard_decide", "input_guard_revoke",
+            "input_guard_decide", "input_guard_revoke", "input_guard_ack",
         "security_alert_ack",
-                  "hook_install"):
+                  "hook_install", "hook_uninstall"):
         meta = getattr(getattr(cls, entry), "__neko_ui_action__", None)
         assert meta and meta.get("id") == entry, f"{entry} 未注册为 UI action"
 

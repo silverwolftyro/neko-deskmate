@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from .agent_identity import agent_display
+
 
 @dataclass(frozen=True, slots=True)
 class ApprovalCardDeps:
@@ -107,15 +109,16 @@ async def settle_approval_card(host: Any, pending: Any, deps: ApprovalCardDeps) 
     request = pending.request
     if not pending.card_id:
         return
+    who = agent_display(request.agent)
     if pending.decided_by == deps.decided_by_terminal:
         note = "已在 Agent 终端处理，这张插件审批卡已同步结束。"
     elif pending.decided_by == deps.decided_by_user:
         if request.tool_name == deps.plan_review_tool:
-            note = ("已批准计划，Claude Code 已退出计划模式。"
+            note = (f"已批准计划，{who} 已退出计划模式。"
                     if pending.decision == deps.approve_allow
                     else "已拒绝，继续留在计划模式修改计划。")
         else:
-            note = ("已允许，Claude Code 继续执行。"
+            note = (f"已允许，{who} 继续执行。"
                     if pending.decision == deps.approve_allow
                     else "已拒绝，这次调用被中止。")
     elif pending.decided_by == deps.decided_by_ai:

@@ -39,21 +39,23 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
-# ── 四个角色 ──────────────────────────────────────────────────────────────
+# ── 五个角色 ──────────────────────────────────────────────────────────────
 # 与"背后是哪家 Agent"无关。缺角是降级，不是故障：没有 waiting 角色
 # 事件源时不会变 🟡，但 🟢/🔴 照报；已有 waiting / waiting_input 事件源
 # 的会话可进入等待态（任务书 §1.3 原则）。
 
+ROLE_ACTIVITY = "activity"  # 用户发起新任务，旧失败 episode 已结束
 ROLE_ACTION = "action"      # 它动手了吗
 ROLE_OUTCOME = "outcome"    # 结果如何（靠 action_id 与 action 配对）
 ROLE_BOUNDARY = "boundary"  # 这一轮交接了吗
 ROLE_WAITING = "waiting"    # 在等人吗（+ 一句话原因）
-ROLES = (ROLE_ACTION, ROLE_OUTCOME, ROLE_BOUNDARY, ROLE_WAITING)
+ROLES = (ROLE_ACTIVITY, ROLE_ACTION, ROLE_OUTCOME, ROLE_BOUNDARY, ROLE_WAITING)
 
 
 class Role(str, Enum):
-    """信号的四种角色。`str` 混基是为了能直接和字符串比大小写敏感地相等。"""
+    """信号的五种角色。`str` 混基是为了能直接和字符串比大小写敏感地相等。"""
 
+    ACTIVITY = ROLE_ACTIVITY
     ACTION = ROLE_ACTION
     OUTCOME = ROLE_OUTCOME
     BOUNDARY = ROLE_BOUNDARY
@@ -177,7 +179,7 @@ class Signal:
             _require_text("subagent_id", self.subagent_id, KIND_MAX,
                           allow_empty=False)
             if self.role not in (Role.ACTION, Role.OUTCOME,
-                                 Role.WAITING, Role.BOUNDARY):
+                                 Role.ACTIVITY, Role.WAITING, Role.BOUNDARY):
                 raise ValueError(
                     f"subagent_id 在 {self.role.value} 上没有意义")
 
@@ -253,6 +255,10 @@ class NotifyDefault:
 
 
 NOTIFY_DEFAULTS: tuple[NotifyDefault, ...] = (
+    NotifyDefault(
+        Role.ACTIVITY, False,
+        "用户发起新任务只恢复状态，不需要再滴答式通知一次",
+    ),
     NotifyDefault(
         Role.WAITING, True,
         "插件存在的理由：Agent 完全卡死，只有我们知道它在等人点",
@@ -368,6 +374,17 @@ def signal_from_event(event: Any, *, self_inflicted: bool = False) -> Signal | N
         return None
 
     tool = getattr(event, "tool", None) or ""
+    if role is Role.ACTIVITY:
+        return Signal(
+            role=role,
+            agent=_text(getattr(event, "agent", "")),
+            session=_text(getattr(event, "session", "")),
+            workspace=_optional(getattr(event, "working_directory", None)),
+            at=at,
+            subagent_id=_clip(getattr(event, "subagent_id", "")),
+            source_type=_text(getattr(event, "source_type", "")),
+        )
+
     if role is Role.ACTION:
         action_id = getattr(event, "tool_use_id", None)
         if not action_id:
@@ -444,6 +461,7 @@ def signal_from_event(event: Any, *, self_inflicted: bool = False) -> Signal | N
 
 
 _ROLE_FOR_EVENT = {
+    "turn_start": Role.ACTIVITY,
     "tool_use": Role.ACTION,
     "turn_end": Role.BOUNDARY,
     "waiting_input": Role.WAITING,

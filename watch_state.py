@@ -8,6 +8,7 @@ input-control, or security-alert services.
 from __future__ import annotations
 
 import queue
+import threading
 from collections import OrderedDict, deque
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -17,6 +18,8 @@ from .adapters import PollBatch
 from .event_order import EventOrderBuffer
 from .rules import RuleHit
 from .tracker import TrackerConfig
+
+AGENT_EVENT_QUEUE_MAX = 4096
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +94,23 @@ def reset_watch_state(host: Any, deps: WatchStateDeps) -> None:
     host._session_end_queue: queue.SimpleQueue = deps.queue_module.SimpleQueue()
     # Stop 来自 HTTP handler 线程；同样只在 poll 线程排空，避免跨线程改状态机。
     host._stop_queue: queue.SimpleQueue = deps.queue_module.SimpleQueue()
+    # External harness sidecars post validated observation events here. Bound
+    # the queue so a broken sidecar cannot grow plugin memory without limit.
+    host._agent_event_queue: queue.Queue = deps.queue_module.Queue(
+        maxsize=AGENT_EVENT_QUEUE_MAX)
+    host._agent_event_lock = threading.Lock()
+    host._agent_event_received = 0
+    host._agent_event_dropped = 0
+    host._agent_event_last_drop_log = 0.0
+    host._agent_event_last_received_at = 0.0
+    # Content-free Hook intake diagnostics. These counters never contain event
+    # payloads, paths, session IDs, commands, or tool output.
+    host._hook_events_received = 0
+    host._hook_events_processed = 0
+    host._hook_events_stale = 0
+    host._hook_events_deduped = 0
+    host._hook_events_failed = 0
+    host._hook_events_last_log = 0.0
     # Uncommitted source batches stay cached while the global reorder buffer
     # holds any of their events; polling them again would only duplicate work.
     host._pending_source_batches: dict[str, PollBatch] = {}

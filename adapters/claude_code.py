@@ -18,12 +18,20 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from ..agent_intent import (
+    IntentCache,
+    claude_record_intent,
+    copy_intent_cache,
+    intent_from_cache,
+    update_intent_cache,
+)
 from ..events import (
     EVENT_TURN_END,
     FINAL_REPLY_TEXT_MAX,
     UnifiedEvent,
     parse_transcript_line_with_text,
 )
+from ..observation_policy import should_observe_workspace
 from .file_window import (
     FileWindow,
     event_timestamp,
@@ -44,7 +52,8 @@ def iter_transcript_files(projects_dir: Any) -> list[Path]:
 def read_new_transcript_events(
         path: Any, offset: int = 0, *, include_final_text: bool = False,
         final_replies: dict[str, str] | None = None,
-        logger: Any = None) -> tuple[list[UnifiedEvent], int]:
+        logger: Any = None, intent_cache: IntentCache | None = None,
+) -> tuple[list[UnifiedEvent], int]:
     """从 ``offset`` 字节处读一个新片段，返回 ``(事件, 新 offset)``。
 
     文件被截断或轮转（``size < offset``）时从头读，避免卡死在旧位置。
@@ -83,8 +92,18 @@ def read_new_transcript_events(
     consumed = offset + newline + 1
     events: list[UnifiedEvent] = []
     previous_assistant_text = ""
+    intents = intent_cache if intent_cache is not None else {}
     line_start = offset
     for raw in chunk[:newline].split(b"\n"):
+        try:
+            record = json.loads(raw.decode("utf-8", errors="replace"))
+        except (json.JSONDecodeError, ValueError):
+            record = None
+        record = record if isinstance(record, dict) else {}
+        session_id = str(record.get("sessionId") or "")
+        user_task, _agent_lead = claude_record_intent(record)
+        if user_task and session_id:
+            update_intent_cache(intents, "claude-code", session_id, user_task)
         parsed, final_texts = parse_transcript_line_with_text(
             raw.decode("utf-8", errors="replace"), with_event_ids=True,
             include_final_text=include_final_text)
@@ -108,12 +127,22 @@ def read_new_transcript_events(
                 fallback_text = _previous_visible_assistant_text(
                     file_path, line_start, session)
         for event_index, event in enumerate(parsed):
+            updates = {}
             if not event.event_id:
-                event = event.model_copy(update={
-                    "event_id": (
-                        f"claude-code:{file_path}:{line_start}:{event_index}"
-                    ),
-                })
+                updates["event_id"] = (
+                    f"claude-code:{file_path}:{line_start}:{event_index}"
+                )
+            if event.event == "tool_use":
+                _task, lead = claude_record_intent(record, event.tool_use_id or "")
+                task, _previous_lead = intent_from_cache(
+                    intents, "claude-code", event.session)
+                updates["intent_user_task"] = task
+                updates["intent_agent_lead"] = lead
+            elif event.event == "turn_end":
+                task, _lead = intent_from_cache(intents, "claude-code", event.session)
+                updates["intent_user_task"] = task
+            if updates:
+                event = event.model_copy(update=updates)
             final_text = final_texts.get(event_index) or (
                 fallback_text if event_index == turn_end_index else "")
             if final_text and final_replies is not None:
@@ -368,6 +397,7 @@ class ClaudeCodeAdapter:
         # B8：跨轮次记住每个会话的 cwd。放在适配器里而不是全局——
         # 它是"这一批观测源"的状态，跟 offset 一样重启即失效。
         self._cwd = CwdCache()
+        self._intents: IntentCache = {}
         self._file_window = FileWindow()
         # B4：构造时目录里已经有的文件。基线必须在这里记，不能等窗口
         # 第一次选中；否则构造后到首次选中之间追加的事件会被当成历史跳过。
@@ -414,6 +444,7 @@ class ClaudeCodeAdapter:
         mtimes = self._mtimes.copy()
         initialized = self._initialized.copy()
         cwd = self._cwd.copy()
+        intents = copy_intent_cache(self._intents)
         window = self._file_window.copy()
         snapshots = iter_file_snapshots(self.projects_dir, "*.jsonl")
         prune_missing_file_state(
@@ -446,7 +477,8 @@ class ClaudeCodeAdapter:
                         initialized.discard(key)
                 new_events, new_offset = read_new_transcript_events(
                     path, offset, include_final_text=self.capture_final_text,
-                    final_replies=final_replies, logger=self._logger)
+                    final_replies=final_replies, logger=self._logger,
+                    intent_cache=intents)
                 offsets[key] = new_offset
                 mtimes[key] = snapshot.mtime_ns
                 if new_offset:
@@ -476,6 +508,14 @@ class ClaudeCodeAdapter:
         # 补 cwd 放在返回之前，但只改暂存副本；commit 前最终缓存不变。
         # 跨文件按事件时间排序，mtime 只用于发现文件，不代表事件先后。
         filled = cwd.fill(sort_events_chronologically(events))
+        ignored = {
+            event.event_id for event in filled
+            if not should_observe_workspace(event.working_directory, event_id=event.event_id)
+        }
+        if ignored:
+            for event_id in ignored:
+                final_replies.pop(event_id, None)
+            filled = [event for event in filled if event.event_id not in ignored]
         committed = False
 
         def commit() -> None:
@@ -487,6 +527,7 @@ class ClaudeCodeAdapter:
             self._mtimes = mtimes
             self._initialized = initialized
             self._cwd = cwd
+            self._intents = intents
             self._file_window = window
             committed = True
 

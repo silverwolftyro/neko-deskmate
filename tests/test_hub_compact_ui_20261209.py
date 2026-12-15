@@ -28,9 +28,9 @@ def test_recent_events_are_a_closed_native_disclosure() -> None:
 
 def test_stopped_cards_have_a_distinct_dashed_visual_state() -> None:
     markup = build_waiting_html(WaitingState(cards=(_card("stopped"),), notices=()))
-    assert 'class="session collapsed manage-menu stopped"' in markup
-    assert '<span class="badge stopped">已关闭</span>' in markup
-    assert ".session.stopped" in WAITING_CSS
+    assert 'class="session dmh collapsed manage-menu muted" data-tone="muted" data-status="stopped"' in markup
+    assert '<span class="dmh-chip muted">已停止</span>' in markup
+    assert '.session.dmh[data-status="stopped"]' in WAITING_CSS
     assert "border-style: dashed" in WAITING_CSS
 
 

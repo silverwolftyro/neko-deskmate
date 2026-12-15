@@ -24,7 +24,7 @@ from plugin.plugins.agent_deskmate.adapters.gateway import (
     current_watermark,
     read_new_gateway_events,
 )
-from plugin.plugins.agent_deskmate.events import EVENT_TOOL_USE
+from plugin.plugins.agent_deskmate.events import EVENT_TOOL_USE, EVENT_TURN_START
 
 TOOL_LINE = json.dumps({
     "type": "assistant",
@@ -264,3 +264,36 @@ def test_oversized_transcript_line_is_skipped_without_sticking(
         events.extend(got)
         offset = new_offset
     assert len(events) == 1
+
+
+def test_claude_intent_survives_incremental_polls_and_stays_memory_only(
+        tmp_path: Path) -> None:
+    target = tmp_path / "intent.jsonl"
+    user = {
+        "type": "user", "sessionId": "sess-1",
+        "message": {"content": "修复 Hub 标题"},
+    }
+    target.write_text(json.dumps(user, ensure_ascii=False) + "\n", encoding="utf-8")
+    cache = {}
+    events, offset = read_new_transcript_events(target, 0, intent_cache=cache)
+    assert len(events) == 1
+    assert events[0].event == EVENT_TURN_START
+    assert "修复 Hub 标题" not in repr(events[0])
+    tool = {
+        "type": "assistant", "sessionId": "sess-1",
+        "message": {"content": [
+            {"type": "text", "text": "先定位标题回退分支。"},
+            {"type": "tool_use", "id": "t1", "name": "Read", "input": {}},
+        ]},
+    }
+    with target.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(tool, ensure_ascii=False) + "\n")
+    events, offset = read_new_transcript_events(
+        target, offset, intent_cache=cache)
+    assert len(events) == 1
+    assert events[0].event == EVENT_TOOL_USE
+    assert events[0].intent_user_task == "修复 Hub 标题"
+    assert events[0].intent_agent_lead == "先定位标题回退分支。"
+    assert "intent_user_task" not in events[0].model_dump()
+    assert "修复 Hub 标题" not in repr(events[0])
+    assert "intent_agent_lead" not in events[0].model_dump()

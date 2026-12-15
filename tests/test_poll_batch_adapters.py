@@ -388,11 +388,16 @@ def test_codex_history_ids_and_cursor_commit(
         "plugin.plugins.agent_deskmate.adapters.codex.read_new_history_events",
         lambda *_args: ([_event("thread_items:10:tool_use")], 10, 0),
     )
+    monkeypatch.setattr(
+        "plugin.plugins.agent_deskmate.adapters.codex.read_new_history_intents",
+        lambda *_args: ([], 10),
+    )
     batch = adapter.poll_batch()
     assert batch
     assert adapter._history_cursor == (0, 0)
     batch.commit()
     assert adapter._history_cursor == (10, 0)
+    assert adapter._history_intent_cursor == 10
 
 
 def test_gateway_batch_commits_watermark_and_uses_rowid(tmp_path: Path) -> None:

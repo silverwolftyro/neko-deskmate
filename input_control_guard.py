@@ -1,4 +1,9 @@
-"""A2619 strict, single-use input-control authorization state machine."""
+"""A2619 persistent input-control alerts without automatic blocking.
+
+Matched calls are recorded as unresolved warnings.  The plugin never denies or
+stops a tool call automatically; the warning stays until the user acknowledges
+it.  Legacy authorization methods remain for compatibility with old incidents.
+"""
 
 from __future__ import annotations
 
@@ -12,9 +17,7 @@ from typing import Any, Callable, Protocol
 
 from .input_guard import (
     InputControlMatch,
-    allow_once_response,
     canonical_tool_input_digest,
-    deny_stop_response,
     detect_input_control,
     prompt_mentions_input_control,
 )
@@ -77,17 +80,48 @@ class InputControlGuard:
 
     def _restore_index(self) -> None:
         for incident in self.store.snapshot():
+            incident_id = str(incident.get("incident_id") or "")
             state = str(incident.get("state") or "")
             if state not in _UNRESOLVED:
+                continue
+            rule = str(incident.get("rule") or "")
+            created_at = float(incident.get("created_at") or 0.0)
+            # 0.6.249 removed browser CDP and narrowed UI Automation to actual
+            # Invoke/SetValue calls. Retire unresolved incidents created before
+            # that release without deleting audit; new real UI alerts survive.
+            if rule == "cdp_input" or (
+                rule == "ui_automation" and created_at <= 1797206400.0
+            ):
+                now = self._now()
+                fields = dict(incident)
+                fields.pop("incident_id", None)
+                fields.update({
+                    "state": "acknowledged",
+                    "decision": "abstain",
+                    "cancel_result": "unconfirmed",
+                    "acknowledged_at": now,
+                    "updated_at": now,
+                })
+                self.store.update(incident_id, **fields)
                 continue
             if state != "pending":
                 incident["state"] = "unconfirmed"
                 incident["cancel_result"] = "unconfirmed"
                 incident["updated_at"] = self._now()
-                self.store.update(str(incident.get("incident_id") or ""), **incident)
+                fields = dict(incident)
+                fields.pop("incident_id", None)
+                self.store.update(incident_id, **fields)
+            else:
+                incident["state"] = "unconfirmed"
+                incident["decision"] = "abstain"
+                incident["cancel_result"] = "unconfirmed"
+                incident["updated_at"] = self._now()
+                fields = dict(incident)
+                fields.pop("incident_id", None)
+                self.store.update(incident_id, **fields)
             key = self._tool_key(incident)
             if key[2]:
-                self._by_tool[key] = str(incident.get("incident_id") or "")
+                self._by_tool[key] = incident_id
 
     @staticmethod
     def _tool_key(row: dict[str, Any]) -> tuple[str, str, str]:
@@ -109,7 +143,7 @@ class InputControlGuard:
             self._audit_callback(**fields)
             return True
         except Exception:
-            # Authorization callers deny when this returns False.
+            # Authorization callers abstain when this returns False.
             self._notices.append("同桌猫：输入防护审计写入失败，请检查审计服务。")
             return False
 
@@ -184,82 +218,57 @@ class InputControlGuard:
         }
 
     def pre_tool(self, payload: Any) -> dict[str, Any]:
+        """Record a persistent alert without blocking the tool call."""
+
         if not isinstance(payload, dict):
-            return deny_stop_response("输入防护请求格式无效")
+            return {}
         if not self.enabled:
-            # The relay only forwards detector hits.  Returning allow here
-            # would suppress Claude's native permission prompt, so abstain.
             return {}
         match = detect_input_control(
             str(payload.get("tool_name") or ""), payload.get("tool_input"))
         if match is None:
-            return allow_once_response()
+            return {}
         session = str(payload.get("session_id") or "")
         tool_use_id = str(payload.get("tool_use_id") or "")
         if not session or not tool_use_id:
-            return deny_stop_response("输入防护缺少会话或工具调用标识，已拒绝")
+            return {}
 
         with self._lock:
             key = (str(payload.get("agent") or "claude-code"), session, tool_use_id)
-            existing_id = self._by_tool.get(key)
-            if existing_id is not None:
-                return deny_stop_response("重复的键鼠操作请求已拒绝")
-            pending = sum(
-                1 for row in self.store.snapshot()
-                if row.get("state") == "pending"
+            if key in self._by_tool:
+                return {}
+            unresolved = sum(
+                1 for row in self.snapshot(unresolved_only=True)
             )
-            if pending >= MAX_INPUT_GUARD_PENDING:
-                return deny_stop_response("输入防护待决请求过多，已拒绝")
+            if unresolved >= MAX_INPUT_GUARD_PENDING:
+                return {}
             incident = self._new_incident(payload, match)
+            incident["state"] = "unconfirmed"
+            incident["decision"] = "abstain"
+            incident["cancel_result"] = "unconfirmed"
             self.store.upsert(incident)
             self._by_tool[key] = incident["incident_id"]
-            waiter = _Waiter()
-            self._waiters[incident["incident_id"]] = waiter
-        audit_ok = self._audit(
+        self._audit(
             kind="input_control",
             request_id=incident["incident_id"],
             session_id=session,
             agent=incident["agent"],
             tool_summary=match.summary,
-            decision=None,
+            decision="abstain",
             decided_by="system",
-            reason="等待用户单次授权",
+            reason="检测到键鼠相关调用；插件只告警，不阻断",
             rule=match.rule,
             severity=match.severity,
             action_class="irreversible",
         )
-        if not audit_ok:
-            with self._lock:
-                waiter.decision = "deny"
-                waiter.reason = "输入防护审计不可用，已拒绝并停止本轮"
-                waiter.event.set()
-                self._transition(incident["incident_id"], "revoked",
-                                 decision="deny", cancel_result="not_started")
-        else:
-            self._notices.append("同桌猫：检测到键鼠接管操作，已拦截并等待你当场授权。")
-
-        deadline = time.monotonic() + self.timeout_seconds
-        while not waiter.event.wait(timeout=0.1):
-            if time.monotonic() >= deadline:
-                with self._lock:
-                    if not waiter.decision:
-                        waiter.decision = "deny"
-                        waiter.reason = "等待授权超时，已拒绝并停止本轮"
-                        self._transition(incident["incident_id"], "expired", decision="deny")
-                break
-        with self._lock:
-            self._waiters.pop(incident["incident_id"], None)
-            decision = waiter.decision or "deny"
-            reason = waiter.reason or "未获授权"
-        if decision == "allow":
-            return allow_once_response()
-        return deny_stop_response(reason)
+        self._notices.append("N.E.K.O 同桌猫输入防护告警：检测到键鼠相关调用；插件只告警，不自动阻断。")
+        return {}
 
     def pre_skill(self, payload: Any) -> dict[str, Any]:
-        """PreSkillShellCommand cannot be approved; deny on first match."""
+        """PreSkillShellCommand cannot be approved; abstain instead of blocking."""
 
         if not isinstance(payload, dict):
-            return deny_stop_response("输入防护请求格式无效")
+            return {}
         if not self.enabled:
             return {}
         match = detect_input_control(
@@ -267,9 +276,9 @@ class InputControlGuard:
         if match is None:
             return {}
         incident = self._new_incident(payload, match)
-        incident["state"] = "revoked"
-        incident["decision"] = "deny"
-        incident["cancel_result"] = "not_started"
+        incident["state"] = "unconfirmed"
+        incident["decision"] = "abstain"
+        incident["cancel_result"] = "unconfirmed"
         self.store.upsert(incident)
         self._audit(
             kind="input_control",
@@ -277,15 +286,15 @@ class InputControlGuard:
             session_id=incident["session_id"],
             agent=incident["agent"],
             tool_summary=match.summary,
-            decision="deny",
+            decision="abstain",
             decided_by="system",
-            reason="技能注入的键鼠命令不允许审批，已阻止",
+            reason="技能命令无法当场授权，本次不检查",
             rule=match.rule,
             severity=match.severity,
             action_class="irreversible",
         )
-        self._notices.append("同桌猫：检测到技能加载时的键鼠命令，已阻止且未执行。")
-        return deny_stop_response("技能加载时的键鼠命令已被输入防护阻止")
+        self._notices.append("同桌猫：技能命令涉及键鼠控制；插件只告警，不自动阻断。")
+        return {}
 
     def post_tool(self, payload: Any) -> None:
         if not isinstance(payload, dict):
@@ -301,7 +310,7 @@ class InputControlGuard:
                 return
             incident = self.store.get(incident_id)
             if incident is None or incident.get("state") not in {
-                "active", "revoked", "unconfirmed",
+                "active", "revoked",
             }:
                 return
             self._transition(
@@ -334,10 +343,11 @@ class InputControlGuard:
             if float(incident.get("expires_at") or 0) <= self._now():
                 waiter = self._waiters.get(incident_id)
                 if waiter is not None:
-                    waiter.decision = "deny"
-                    waiter.reason = "等待授权超时，已拒绝并停止本轮"
+                    waiter.decision = "abstain"
+                    waiter.reason = "等待授权超时，本次不检查；已交还原生权限流程。"
                     waiter.event.set()
-                self._transition(incident_id, "expired", decision="deny")
+                self._transition(incident_id, "expired", decision="abstain",
+                                 cancel_result="not_started")
                 result = "expired"
             elif expected_digest and expected_digest != incident.get("input_digest"):
                 return "unknown"
@@ -360,16 +370,16 @@ class InputControlGuard:
                     )
                     result = "resolved"
                 else:
-                    waiter.decision = "deny"
-                    waiter.reason = "输入防护审计不可用，已拒绝并停止本轮"
-                    self._transition(incident_id, "revoked", decision="deny",
+                    waiter.decision = "abstain"
+                    waiter.reason = "输入防护审计不可用，本次不检查；已交还原生权限流程。"
+                    self._transition(incident_id, "expired", decision="abstain",
                                      cancel_result="not_started")
                     result = "audit-failed"
                 waiter.event.set()
         if result == "resolved":
             self._notices.append("同桌猫：用户已允许这一次键鼠操作。")
         elif result == "expired":
-            self._notices.append("同桌猫：键鼠操作授权已超时，未执行。")
+            self._notices.append("同桌猫：键鼠操作授权已超时，本次不检查，交还原生权限流程。")
         return result
 
     def deny(self, incident_id: str) -> str:
@@ -428,6 +438,38 @@ class InputControlGuard:
         self._notices.append("同桌猫：键鼠授权已撤销；未收到可信停止确认时不会宣称已停止。")
         return "resolved"
 
+    def acknowledge(self, incident_id: str, *, reason: str = "用户已知晓并收起警示") -> str:
+        """Hide a resolved warning without claiming the operation stopped."""
+
+        with self._lock:
+            incident = self.store.get(incident_id)
+            if incident is None:
+                return "unknown"
+            state = str(incident.get("state") or "")
+            if state not in {"revoked", "unconfirmed"}:
+                return "not-acknowledgeable"
+            self._transition(
+                incident_id,
+                "acknowledged",
+                acknowledged_at=self._now(),
+                decision=str(incident.get("decision") or "deny"),
+            )
+        self._audit(
+            kind="input_control",
+            request_id=incident_id,
+            session_id=str(incident.get("session_id") or ""),
+            agent=str(incident.get("agent") or "claude-code"),
+            tool_summary=str(incident.get("summary") or ""),
+            decision="acknowledge",
+            decided_by="user",
+            reason=reason,
+            rule=str(incident.get("rule") or ""),
+            severity="critical",
+            action_class="irreversible",
+        )
+        self._notices.append("同桌猫：警示已收起；审计记录保留，停止状态仍以可信层确认为准。")
+        return "acknowledged"
+
     def revoke_all(self, *, reason: str = "F11 紧急收权") -> int:
         count = 0
         for incident in self.snapshot(unresolved_only=True):
@@ -454,10 +496,11 @@ class InputControlGuard:
                     incident_id = str(incident.get("incident_id") or "")
                     waiter = self._waiters.get(incident_id)
                     if waiter is not None:
-                        waiter.decision = "deny"
-                        waiter.reason = "会话已结束，未执行的键鼠请求已拒绝"
+                        waiter.decision = "abstain"
+                        waiter.reason = "会话已结束，本次不检查"
                         waiter.event.set()
-                    self._transition(incident_id, "revoked", decision="deny", cancel_result="not_started")
+                    self._transition(incident_id, "unconfirmed", decision="abstain",
+                                     cancel_result="unconfirmed")
 
     def note_prompt(self, payload: Any) -> None:
         if not isinstance(payload, dict):
@@ -482,10 +525,11 @@ class InputControlGuard:
                 if state == "pending" and float(incident.get("expires_at") or 0) <= now:
                     waiter = self._waiters.get(incident_id)
                     if waiter is not None:
-                        waiter.decision = "deny"
-                        waiter.reason = "等待授权超时，已拒绝并停止本轮"
+                        waiter.decision = "abstain"
+                        waiter.reason = "授权等待已结束，本次不检查"
                         waiter.event.set()
-                    self._transition(incident_id, "expired", decision="deny")
+                    self._transition(incident_id, "unconfirmed", decision="abstain",
+                                     cancel_result="unconfirmed")
                 elif state == "active" and float(incident.get("active_expires_at") or 0) <= now:
                     result = self._cancel(incident)
                     self._transition(

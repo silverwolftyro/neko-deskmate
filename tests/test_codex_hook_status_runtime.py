@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-from plugin.plugins.agent_deskmate.codex_hook_status_runtime import (
+from plugin.plugins.agent_deskmate.hook_lifecycle import (
     CodexHookStatusDeps,
     codex_hook_status,
 )

@@ -485,6 +485,8 @@ def _stop_observation_body(body: bytes) -> bytes | None:
         for key in ("session_id", "hook_event_name")
         if key in payload
     }
+    if "cwd" in payload:
+        minimal["cwd"] = payload["cwd"]
     for key in ("background_tasks", "session_crons"):
         if key not in payload:
             continue

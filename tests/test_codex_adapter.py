@@ -366,3 +366,29 @@ def test_oversized_rollout_line_is_skipped_without_sticking(
         events.extend(got)
         offset = new_offset
     assert [event.tool_use_id for event in events] == ["call_ok"]
+
+
+def test_rollout_intent_survives_incremental_polls_and_stays_memory_only(
+        tmp_path: Path) -> None:
+    path = tmp_path / "rollout-intent.jsonl"
+    _write_rollout(path, [
+        _session_meta(),
+        _rec("response_item", {"type": "message", "role": "user",
+                               "content": [{"type": "input_text", "text": "修复标题"}]}),
+        _rec("response_item", {"type": "message", "role": "assistant",
+                               "content": [{"type": "output_text", "text": "先读渲染代码"}]}),
+    ])
+    cache = {}
+    cwd = CwdCache()
+    events, offset = read_new_rollout_events(path, 0, cwd, intent_cache=cache)
+    assert events == []
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(_function_call("intent-call")) + "\n")
+    events, _offset = read_new_rollout_events(
+        path, offset, cwd, intent_cache=cache)
+    use = next(event for event in events if event.event == EVENT_TOOL_USE)
+    assert use.intent_user_task == "修复标题"
+    assert use.intent_agent_lead == "先读渲染代码"
+    assert "intent_user_task" not in use.model_dump()
+    assert "修复标题" not in repr(use)
+    assert "intent_agent_lead" not in use.model_dump()

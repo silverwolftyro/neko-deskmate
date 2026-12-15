@@ -154,7 +154,7 @@ def test_attention_and_recent_are_separate_lists() -> None:
     )
     # 2026-11-25 真机截图：roots 提示在「需要你注意」和「最近发生」各出现一次。
     # 修法是两份独立列表——attention 不掺进 recent。
-    assert state["recent"][0]["text"].startswith("你允许了")
+    assert state["recent"][0]["text"].startswith("[未知 Agent] 你允许了")
     assert all("没声明你自己的目录" not in r["text"] for r in state["recent"])
     assert state["attention"][0]["title"] == "没声明你自己的目录"
 
@@ -215,7 +215,7 @@ def test_the_subject_names_who_decided(decided_by: str, expected: str) -> None:
         "tool_name": "Bash", "tool_summary": "rm -rf build/",
         "session_id": "s1",
     }])
-    assert state["recent"][0]["text"].startswith(expected)
+    assert state["recent"][0]["text"].startswith(f"[未知 Agent] {expected}")
 
 
 def test_an_auto_allowed_row_does_not_look_like_a_user_success() -> None:
@@ -264,7 +264,7 @@ def test_a_pending_row_says_it_is_still_waiting() -> None:
         "created_at": NOW, "decision": None, "decided_by": None,
         "tool_name": "Bash", "tool_summary": "ls", "session_id": "s1",
     }])
-    assert state["recent"][0]["text"].startswith("还在等你决定")
+    assert state["recent"][0]["text"].startswith("[未知 Agent] 还在等你决定")
 
 
 def test_no_raw_internal_word_leaks_into_the_log() -> None:
@@ -623,3 +623,94 @@ def test_no_review_log_leaves_recent_untouched() -> None:
     state = _base(approvals=[_approval(NOW)])
     assert len(state["recent"]) == 1
     assert "审批甲" in state["recent"][0]["text"]
+
+
+def test_recent_approval_log_prefixes_known_agent() -> None:
+    state = _base(approvals=[{
+        "created_at": NOW, "decision": "allow", "decided_by": "user",
+        "agent": "codex", "tool_name": "Bash", "tool_summary": "ls",
+        "session_id": "s1",
+    }])
+    assert state["recent"][0]["text"].startswith("[Codex] 你允许了")
+
+
+def test_recent_suppressed_log_prefixes_agent_when_present() -> None:
+    state = _base(review_log=[{
+        "ts": NOW, "kind": "suppressed", "agent": "codex",
+        "text": "没播 · 删除文件", "severity": "notice",
+    }])
+    assert state["recent"][0]["text"] == "[Codex] 没播 · 删除文件"
+
+
+def test_external_event_health_is_count_only_and_defaults_safe() -> None:
+    state = _base(external_events={
+        "queued": 2, "capacity": 4096, "received": 10, "dropped": 1,
+        "last_received_at": 1_800_000_000, "secret": "CANARY",
+    })
+    assert state["external_events"] == {
+        "queued": 2, "capacity": 4096, "received": 10, "dropped": 1,
+        "last_received_at": 1_800_000_000,
+    }
+    assert "CANARY" not in str(state["external_events"])
+    assert _base()["external_events"]["received"] == 0
+
+
+@pytest.mark.parametrize("filename", ["panel.tsx", "panel.en.tsx"])
+def test_panel_shows_external_event_health_without_event_content(filename: str) -> None:
+    panel = Path(__file__).parents[1] / "ui" / filename
+    text = panel.read_text(encoding="utf-8")
+    assert "panel.external_events.title" in text
+    assert "panel.external_events.counts" in text
+    assert "panel.external_events.drop_hint" in text
+
+
+# ── DSH one-click setup ─────────────────────────────────────────────────
+
+
+def test_dsh_observer_projection_is_allowlisted_and_token_safe() -> None:
+    token = "SECRET_TOKEN_CANARY"
+    state = _base(dsh_observer={
+        "state": "ready",
+        "detected": True,
+        "profile": "desktop",
+        "profile_inferred": True,
+        "version": "0.3.0-rc.1",
+        "installed": True,
+        "configured": True,
+        "restart_required": False,
+        "reason": "ok",
+        "message": "ready",
+        "token": token,
+        "root": "C:/private/dsh",
+        "cli": "C:/private/dsh/dsh.cmd",
+        "raw_config": token,
+    })
+    row = state["dsh_observer"]
+    assert set(row) == {
+        "state", "detected", "profile", "profile_inferred", "version",
+        "installed", "configured", "restart_required", "reason", "message",
+    }
+    assert row["configured"] is True
+    assert token not in repr(state)
+    assert "C:/private/dsh" not in repr(state)
+
+
+def test_dsh_observer_unknown_does_not_claim_to_be_installed() -> None:
+    row = _base()["dsh_observer"]
+    assert row["state"] == "unknown"
+    assert row["detected"] is False
+    assert row["installed"] is False
+    assert row["configured"] is False
+
+
+@pytest.mark.parametrize("filename", ["panel.tsx", "panel.en.tsx"])
+def test_dsh_install_requires_confirmation_and_user_initiation(filename: str) -> None:
+    panel = Path(__file__).parents[1] / "ui" / filename
+    text = panel.read_text(encoding="utf-8")
+    assert 'props.api.call(\n        "dsh_observer_install"' in text
+    assert 'props.api.call(\n        "dsh_observer_uninstall"' in text
+    assert 'props.api.call(\n        "hook_manage_save"' in text
+    assert "{ confirm: true, user_initiated: true }" in text
+    assert "{ userInitiated: true, timeoutMs: 200_000 }" in text
+    assert 'panel.dsh.confirm_title' in text
+    assert "dshObserver.configured" in text

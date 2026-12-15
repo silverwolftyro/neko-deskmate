@@ -115,7 +115,7 @@ class EventOrderBuffer:
     def pending_sessions(self) -> set[tuple[str, str]]:
         sessions: set[tuple[str, str]] = set()
         for item in self._items.values():
-            if item.kind == "event":
+            if item.kind in {"event", "agent_event"}:
                 event = item.payload[0]
                 sessions.add((str(event.agent), str(event.session)))
             else:

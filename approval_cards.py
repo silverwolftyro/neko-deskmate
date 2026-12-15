@@ -12,7 +12,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .adapters.codex import AGENT_CODEX
+from .agent_identity import AGENT_DISPLAY_NAMES as AGENT_DISPLAY_NAMES
+from .agent_identity import agent_display
+from .approval_contracts import DEFAULT_TIMEOUT_SECONDS
 from .command_cards import (
     MAX_CARD_ACTIONS,
     all_action_phrases,
@@ -108,9 +110,6 @@ AUTHORIZATION_FOOTER = (
     "关闭 / 不自动决定。确认记录会写进审批审计（含时间、范围、授权版本）。"
 )
 
-# 默认到期时间。必须**明显小于** hooks.json 里的 hook timeout（600s），
-# 否则我们还没到期宿主就先断了。留 30 秒余量。
-DEFAULT_TIMEOUT_SECONDS = 570.0
 ADVICE_TEXT = {
     # 全部是**陈述句**：只说现在是什么状态，不指挥用户去配什么。
     # 规格 §16.1「覆盖 §12.1」三条硬要求：
@@ -378,18 +377,6 @@ def uncertainty_text(reasons: tuple[str, ...] | list[str]) -> str:
 # **认不出来的原样显示 id**：那个 id 确实在跑，印出来是事实；
 # 编一个好看的名字才是猜。而猜错主语比印一串 id 危险得多
 # （用户按"这是 Claude Code"去判断要不要放行）。
-AGENT_DISPLAY_NAMES = {
-    AGENT_CLAUDE_CODE: "Claude Code",
-    AGENT_CODEX: "Codex",
-}
-
-
-def agent_display(agent: str) -> str:
-    """agent id → 卡片上显示的名字。空值给「未知 Agent」而不是空串。"""
-    text = str(agent or "").strip()
-    return AGENT_DISPLAY_NAMES.get(text) or text or "未知 Agent"
-
-
 _TOOL_ACTION_TITLES = {
     "Edit": "想修改文件",
     "Write": "想写入文件",
@@ -1654,6 +1641,7 @@ def plan_review_explanation(*, plan: str, agent: str,
     return {
         "title": "这是什么",
         "plan_review": "yes",
+        "agent": who,
         "what": f"{who} 想结束计划模式，按这份计划开始执行。",
         "verdict": "这是计划确认，不是一条命令。",
         "plan_title": title,
@@ -1673,6 +1661,7 @@ def plan_review_explanation(*, plan: str, agent: str,
 
 def build_plan_explain_html(explanation: dict[str, str]) -> str:
     """计划审核说明卡；不出现“它想运行 / 完整命令 / 未识别指令”。"""
+    who = _escape(str(explanation.get("agent") or "Agent"))
     parts = [
         '<p class="verdict"><strong>这是计划确认，不是命令执行</strong></p>',
         f"<p>{_escape(explanation.get('what') or '')}</p>",
@@ -1692,7 +1681,7 @@ def build_plan_explain_html(explanation: dict[str, str]) -> str:
         '<p><strong>批准并自动接受编辑：</strong>退出计划模式，文件编辑不再逐次确认；'
         ' shell 命令仍按各自权限处理。</p>'
         '<p><strong>批准并手动确认编辑：</strong>退出计划模式，但文件编辑仍逐次确认。</p>'
-        '<p><strong>拒绝并继续规划：</strong>不退出计划模式，Claude Code 继续修改计划。</p>'
+        f'<p><strong>拒绝并继续规划：</strong>不退出计划模式，{who} 继续修改计划。</p>'
         '</div>'
     )
     does = str(explanation.get("does") or "").strip()

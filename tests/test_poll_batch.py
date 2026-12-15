@@ -8,7 +8,7 @@ from typing import Any
 
 import plugin.plugins.agent_deskmate as module
 import pytest
-from plugin.plugins.agent_deskmate import AgentDeskmatePlugin, _PushJob
+from plugin.plugins.agent_deskmate import AgentDeskmatePlugin, _PushJob, observation_pipeline, observation_runtime
 from plugin.plugins.agent_deskmate.adapters import PollBatch
 from plugin.plugins.agent_deskmate.broadcast import Broadcaster, NoticeMerger
 from plugin.plugins.agent_deskmate.events import EVENT_TOOL_USE, UnifiedEvent
@@ -51,9 +51,6 @@ class _Host:
     _poll_source = AgentDeskmatePlugin._poll_source
     _poll_once = AgentDeskmatePlugin._poll_once
     _final_reply_capture_enabled = AgentDeskmatePlugin._final_reply_capture_enabled
-    _event_key = AgentDeskmatePlugin._event_key
-    _remember_event = AgentDeskmatePlugin._remember_event
-    _flush_event_outbox = AgentDeskmatePlugin._flush_event_outbox
     _job_sort_key = AgentDeskmatePlugin._job_sort_key
     _trim_pending_overflow = AgentDeskmatePlugin._trim_pending_overflow
     _feed_tracker = AgentDeskmatePlugin._feed_tracker
@@ -85,7 +82,9 @@ class _Host:
         self._gated = GatedFailureLog()
         self._gate_released: dict[str, float] = {}
         self._approval = None
+        self._stop_queue: queue.SimpleQueue = queue.SimpleQueue()
         self._session_end_queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._agent_event_queue: queue.SimpleQueue = queue.SimpleQueue()
         self._recent_notices: deque[str] = deque(maxlen=5)
         self._recent_notice_records: deque[Any] = deque(maxlen=20)
         self._review_queue: list[Any] = []
@@ -104,12 +103,6 @@ class _Host:
         return None
 
     def _restore_pending_completions(self, _config: dict[str, Any]) -> None:
-        return None
-
-    def _drain_session_ends(self) -> None:
-        return None
-
-    def _drain_stop_events(self) -> None:
         return None
 
     def _record_gate_stopped(self) -> None:
@@ -243,9 +236,9 @@ def test_overflow_trim_preserves_event_jobs() -> None:
 def test_dedup_ledger_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(module, "EVENT_DEDUP_MAX", 2)
     host = _Host()
-    host._remember_event("a", module.EVENT_STATE_DONE)
-    host._remember_event("b", module.EVENT_STATE_DONE)
-    host._remember_event("c", module.EVENT_STATE_DONE)
+    observation_runtime.remember_event(host, "a", module.EVENT_STATE_DONE, max_items=module.EVENT_DEDUP_MAX)
+    observation_runtime.remember_event(host, "b", module.EVENT_STATE_DONE, max_items=module.EVENT_DEDUP_MAX)
+    observation_runtime.remember_event(host, "c", module.EVENT_STATE_DONE, max_items=module.EVENT_DEDUP_MAX)
     assert list(host._event_ledger) == ["b", "c"]
 
 
@@ -364,7 +357,7 @@ def test_each_event_stage_is_isolated_and_does_not_refeed(
     else:
         def fail(*_args, **_kwargs):
             raise RuntimeError("private event body")
-        monkeypatch.setattr(host, "_flush_event_outbox", fail)
+        monkeypatch.setattr(observation_pipeline, "flush_event_outbox", fail)
 
     host._poll_once({})
     host._poll_once({})

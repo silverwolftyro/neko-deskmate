@@ -1108,3 +1108,33 @@ def test_claude_code_version_is_cached_between_panel_refreshes(monkeypatch) -> N
     assert hooksetup.claude_code_version() == (2, 1, 337)
     assert hooksetup.claude_code_version() == (2, 1, 337)
     assert len(calls) == 1
+
+
+def test_install_hook_selected_events_only_and_inventory(tmp_path: Path) -> None:
+    from plugin.plugins.agent_deskmate.hooksetup import (
+        EVENT_NAME,
+        POST_TOOL_EVENT_NAME,
+        SESSION_END_EVENT_NAME,
+        installed_hook_events,
+    )
+
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"hooks": {"SessionEnd": [{"hooks": [{
+        "type": "command", "command": "echo foreign",
+    }]}]}}), encoding="utf-8")
+    result = install_hook(
+        PLUGIN_DIR, 48921, settings=settings, backup_dir=tmp_path / "backups",
+        data_dir=tmp_path / "data", selected_events={EVENT_NAME, POST_TOOL_EVENT_NAME},
+    )
+    assert result["ok"] is True
+    assert set(installed_hook_events(settings=settings)) == {EVENT_NAME, POST_TOOL_EVENT_NAME}
+    data = json.loads(settings.read_text(encoding="utf-8"))
+    assert any(hook.get("command") == "echo foreign"
+               for group in data["hooks"]["SessionEnd"] for hook in group["hooks"])
+
+    result = install_hook(
+        PLUGIN_DIR, 48921, settings=settings, backup_dir=tmp_path / "backups",
+        data_dir=tmp_path / "data", selected_events={SESSION_END_EVENT_NAME},
+    )
+    assert result["ok"] is True
+    assert installed_hook_events(settings=settings) == [SESSION_END_EVENT_NAME]

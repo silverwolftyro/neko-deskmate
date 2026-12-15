@@ -34,6 +34,13 @@ async def set_hub_cards(host: Any, params: Any, deps: HubCardSettingsDeps):
         "input_guard_timeout_seconds": params.input_guard_timeout_seconds,
         "input_guard_active_lease_seconds": params.input_guard_active_lease_seconds,
         "input_guard_emergency_backend": params.input_guard_emergency_backend,
+        "hub_intent_mode": params.hub_intent_mode,
+        "hub_tool_name_mode": params.hub_tool_name_mode,
+        "hub_detail_natural": params.hub_detail_natural,
+        "hub_detail_stage": params.hub_detail_stage,
+        "hub_detail_concise": params.hub_detail_concise,
+        "hub_recent_behavior": params.hub_recent_behavior,
+        "hub_task_card_mode": params.hub_task_card_mode,
     }
     try:
         for name, value in updates.items():

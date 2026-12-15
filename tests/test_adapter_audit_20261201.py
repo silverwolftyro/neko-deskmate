@@ -71,6 +71,7 @@ def test_codex_stale_projection_falls_back_after_rollout_growth(
     adapter._history_db = tmp_path / "fake.db"  # noqa: SLF001
     adapter._history_db.write_bytes(b"fake")  # noqa: SLF001
     monkeypatch.setattr(codex, "read_new_history_events", lambda *_a: ([], 0, 0))
+    monkeypatch.setattr(codex, "read_new_history_intents", lambda *_a: ([], 0))
     rollout = sessions / "rollout-new.jsonl"
     rollout.write_text(json.dumps({
         "type": "event_msg", "timestamp": "2026-12-01T00:00:00Z",
@@ -102,6 +103,7 @@ def test_codex_transient_lock_is_retried_without_permanent_break(
         return [event], 1, 0
 
     monkeypatch.setattr(codex, "read_new_history_events", read)
+    monkeypatch.setattr(codex, "read_new_history_intents", lambda *_a: ([], 1))
     assert adapter.poll() == []
     assert adapter._history_broken is False  # noqa: SLF001
     assert adapter.poll()
@@ -196,6 +198,8 @@ def test_projection_to_rollout_fallback_does_not_replay_projected_event(
     )
     monkeypatch.setattr(codex, "read_new_history_events",
                         lambda *_args: ([projected], 1, 0))
+    monkeypatch.setattr(codex, "read_new_history_intents",
+                        lambda *_args: ([], 1))
     assert [event.tool_use_id for event in adapter.poll()] == ["call-1"]
 
     with rollout.open("a", encoding="utf-8") as handle:

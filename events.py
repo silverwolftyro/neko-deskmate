@@ -28,8 +28,12 @@ from typing import Any, Iterable
 
 from pydantic import BaseModel, Field, model_validator
 
+from .project_facts import ProjectFacts, facts_from_tool_use
+from .project_facts import timestamp as fact_timestamp
+
 # 统一事件类型。waiting / waiting_input 用于把 Agent 自己的交互引导回会话。
 EVENT_TOOL_USE = "tool_use"
+EVENT_TURN_START = "turn_start"
 EVENT_TURN_END = "turn_end"
 EVENT_ERROR = "error"
 # C 批新增：工具的结果。**今天之前它完全不解析**，而实测它是最大的未用信号源
@@ -38,8 +42,9 @@ EVENT_ERROR = "error"
 EVENT_TOOL_RESULT = "tool_result"
 EVENT_WAITING = "waiting"
 EVENT_WAITING_INPUT = "waiting_input"
-EVENT_TYPES = (EVENT_TOOL_USE, EVENT_TURN_END, EVENT_ERROR, EVENT_TOOL_RESULT,
-               EVENT_WAITING, EVENT_WAITING_INPUT)
+EVENT_SESSION_TITLE = "session_title"
+EVENT_TYPES = (EVENT_TOOL_USE, EVENT_TURN_START, EVENT_TURN_END, EVENT_ERROR, EVENT_TOOL_RESULT,
+               EVENT_WAITING, EVENT_WAITING_INPUT, EVENT_SESSION_TITLE)
 
 # summary 里工具输入摘要的最大长度。命令可能含敏感信息，一律截断。
 #
@@ -59,6 +64,20 @@ AGENT_CLAUDE_CODE = "claude-code"
 # 与网关账本的 app_type = "codex" 对齐：不对齐的话 ProgressTracker 的
 # (agent, session) 桶会把同一个会话劈成两半。
 AGENT_CODEX = "codex"
+AGENT_DSH = "dsh"
+
+# Failed gateway requests that consumed no tokens are transport/auth failures,
+# not reliable user sessions. Group them per Agent instead of creating one card
+# per retry session_id.
+TRANSPORT_SESSION_PREFIX = "__transport__:"
+
+
+def transport_session(agent: str) -> str:
+    return f"{TRANSPORT_SESSION_PREFIX}{agent}"
+
+
+def is_transport_session(session: object) -> bool:
+    return str(session or "").startswith(TRANSPORT_SESSION_PREFIX)
 
 # 网关账本 ``proxy_request_logs.app_type`` → 规范 agent id。
 #
@@ -264,6 +283,14 @@ class UnifiedEvent(AttributionFields):
     # parent_uuid / tool_use_id —— 与 tool_result 配对，确认动作真的执行了
     parent_uuid: str | None = Field(default=None, description="转录记录的 parentUuid")
     tool_use_id: str | None = Field(default=None, description="tool_use 块的 id")
+    # 阶段2只携带计数、固定枚举、时间与退出码；不进入序列化出口。
+    # DSH 官方 session/title 投影的展示元数据；只在内存中进入 Hub，
+    # 不进入 Signal、模型、日志或序列化出口。
+    session_title: str = Field(default="", exclude=True, repr=False, description="官方会话标题；仅内存展示")
+    # 解析时有界提取的用户目标与 agent 开场说明；只在内存中进入 Hub。
+    intent_user_task: str = Field(default="", exclude=True, repr=False, description="当前用户目标；仅内存展示")
+    intent_agent_lead: str = Field(default="", exclude=True, repr=False, description="当前意图说明；仅内存展示")
+    project_facts: ProjectFacts | None = Field(default=None, exclude=True)
 
 
 # ── 时间 ───────────────────────────────────────────────────────────────────
@@ -458,7 +485,12 @@ def parse_transcript_line(line: str, *, with_event_ids: bool = False) -> list[Un
     # 其中 is_error 缺失 1735（47%）、false 1828、true 161。
     # **缺失必须当成功**——当成失败的话误报翻 12 倍。
     if record_type == "user":
-        return with_ids(_parse_tool_results(message, common))
+        events = _parse_tool_results(message, common)
+        if _has_user_prompt(message):
+            events.insert(0, UnifiedEvent(
+                event=EVENT_TURN_START, tool=None,
+                summary="用户发起新任务", **common))
+        return with_ids(events)
 
     if record_type != "assistant":
         return []
@@ -471,14 +503,20 @@ def parse_transcript_line(line: str, *, with_event_ids: bool = False) -> list[Un
                 continue
             name = str(block.get("name") or "")
             interaction = name in {"ExitPlanMode", "AskUserQuestion"}
+            tool_input = block.get("input")
+            summary = ("等待用户回到 Agent 交互" if interaction
+                       else _tool_summary(name, tool_input))
+            if name in {"TodoWrite", "TaskCreate", "TaskUpdate", "TaskList"}:
+                summary = "更新任务清单"
             events.append(UnifiedEvent(
                 event=EVENT_WAITING if interaction else EVENT_TOOL_USE,
                 tool=name or None,
-                summary=("等待用户回到 Agent 交互" if interaction
-                         else _tool_summary(name, block.get("input"))),
+                summary=summary,
                 # 完整命令单独放一份：summary 截断后规则会漏判长命令里的 rm
-                command=_full_command(name, block.get("input")),
+                command=_full_command(name, tool_input),
                 tool_use_id=_clean(block.get("id")),
+                project_facts=facts_from_tool_use(
+                    name, tool_input, observed_at=fact_timestamp(ts)),
                 **common,
             ))
 
@@ -536,6 +574,22 @@ def parse_transcript_line_with_text(
 
 
 # ── 网关元数据解析 ─────────────────────────────────────────────────────────
+
+def _has_user_prompt(message: dict[str, Any]) -> bool:
+    """Detect a real user turn without retaining or returning its text."""
+    content = message.get("content")
+    if isinstance(content, str):
+        return bool(content.strip())
+    if not isinstance(content, list):
+        return False
+    return any(
+        isinstance(block, dict)
+        and block.get("type") == "text"
+        and isinstance(block.get("text"), str)
+        and bool(block["text"].strip())
+        for block in content
+    )
+
 
 def _parse_tool_results(message: dict[str, Any],
                         common: dict[str, Any]) -> list[UnifiedEvent]:
@@ -619,9 +673,12 @@ def parse_gateway_row(row: dict[str, Any]) -> UnifiedEvent | None:
     if error_message:
         bits.append(f"错误 {_clip(error_message, 60)}")
 
+    session = str(row.get("session_id") or "")
+    if is_error and tokens_in == 0 and tokens_out == 0:
+        session = transport_session(agent)
     return UnifiedEvent(
         agent=agent,
-        session=str(row.get("session_id") or ""),
+        session=session,
         event=event,
         tool=None,
         summary="；".join(bits),

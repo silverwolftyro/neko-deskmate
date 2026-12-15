@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import queue
 from collections import OrderedDict, deque
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,7 +45,8 @@ def _watch_deps() -> watch_state.WatchStateDeps:
         final_reply_manager=lambda _logger: SimpleNamespace(),
         notice_merger=lambda: _Merger(),
         gated_failure_log=lambda: SimpleNamespace(),
-        queue_module=SimpleNamespace(SimpleQueue=lambda: SimpleNamespace()),
+        queue_module=SimpleNamespace(
+            Queue=queue.Queue, SimpleQueue=lambda: SimpleNamespace()),
         ordered_dict_factory=OrderedDict,
         deque_factory=deque,
         notice_merge_seconds=20.0,

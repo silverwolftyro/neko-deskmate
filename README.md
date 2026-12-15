@@ -22,7 +22,13 @@
 
 1. Claude Code 在同桌猫面板点击「连接 Claude Code」；Codex 点击「装配并授信」。
 2. 连接时会自检中继脚本；自检失败时不会写入配置。
-3. Claude Code 只修改用户级 `~/.claude/settings.json`（审批、SessionEnd 关闭提醒与 Stop 后台任务状态）；Codex 写 `~/.codex/hooks.json` 与对应授信记录。两者写入前都会备份，并只替换同桌猫自己的 hook。
+3. Claude Code 只修改用户级 `~/.claude/settings.json`（审批、SessionEnd 关闭提醒、Stop 后台任务状态与输入防护告警）；Codex 写 `~/.codex/hooks.json` 与对应授信记录。两者写入前都会备份，并只替换同桌猫自己的 hook。
+
+> **输入防护 Hook 只转发，判断权在插件。** Hook 不做命令或提示词语义预筛，只校验 / 提取事件并在线转发，任何结果都静默返回空对象。插件本体先做安全语义预筛：命中后显示持续红色告警，直到用户手动点「已知晓」；未命中的工具事件仍进入 Hub 状态归集，不因安全预筛而丢失。插件未运行、服务不可达、超时或格式异常都不会拒绝、爆红或返回 `allow_once`。安装 / 卸载 hook 只接受面板中带明确确认的用户操作，模型或后台入口不能自行装配。
+
+> **Hook 统一管理。** 面板只保留一个「装载 / 卸载 Hook」入口；进入后按事件列出 Claude Code 与 Codex 的安装状态。勾选未安装、取消已安装，点击保存时统一应用，只修改同桌猫自己的条目并先备份。
+
+> **退出后不干预。** Claude Code / Codex 的审批、SessionEnd、Stop 与输入防护 Hook 在插件不可达时静默返回空对象；SessionEnd 后的同一会话收到新用户任务会恢复运行卡片。面板卸载只移除同桌猫自己的配置，并清理已知 relay 运行文件；审计、告警与备份数据保留。DSH observer 在 N.E.K.O 缺席时静默丢弃事件，不写限频警告、不补播旧状态，并可在面板中通过官方 CLI 卸载。
 
 > **升级后必须重新装配 hook。** Claude Code 与 Codex 的 hook 命令都参与各自配置识别；Codex 还会把命令内容计入授信哈希，因此重新装配后要再次授信，并重启对应 Agent。只升级插件而保留旧 hook，不能保证新兜底与安全边界生效。Claude Code 面板现在会把旧 runner 形状标为“hook 命令形态过期”，不再误报健康。
 
@@ -42,12 +48,12 @@ Codex 侧同理：只有进入 Codex `PermissionRequest` hook 的请求才会来
 1. 在同桌猫面板查看插件状态与审批连接状态。
 2. 在 Claude Code 触发一次普通权限请求。
 3. 预期：N.E.K.O 弹出同桌猫审批卡；拒绝或允许后，Agent 能继续。
-4. 插件未启动或中继异常时，会回退到 Agent 原生权限流程，不会静默放行。
+4. 插件未启动或中继异常时，会回退到 Agent 原生权限流程；输入防护不会继续拒绝或爆红。
 5. Codex 的拒绝回填会在中继边界裁掉 Claude 专属字段，避免合法拒绝被 Codex 判为 hook 失败后重复弹原生审批。
 
 ## 卸载
 
-1. Codex 在同桌猫面板点击「卸载 Codex 审批 hook」。Claude Code 在插件管理器中打开「同桌猫」详情，进入「入口点」，找到「断开 Claude Code」并点击「触发」（需插件正在运行）。Codex 卸载会同时清理对应授信记录，其他 hook 与配置不动。
+1. Codex 在同桌猫面板点击「卸载 Codex 审批 hook」。Claude Code 在同桌猫面板「设置 → Claude Code Hook 连接」点击「卸载 hook」（需插件正在运行）；也可在插件管理器入口点触发「断开 Claude Code」。两者都只移除同桌猫自己的 hook，写入前先备份，其他 hook 与配置不动。
 2. 再在插件管理器中卸载同桌猫。
 3. 确认 Claude Code 与 Codex 都已恢复原生权限流程，并重启对应 Agent。
 

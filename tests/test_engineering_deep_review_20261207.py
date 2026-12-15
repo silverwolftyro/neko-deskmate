@@ -151,10 +151,18 @@ def test_panel_agent_scan_runs_off_the_event_loop() -> None:
 
     host._plugin_config = config
     host._panel_agent_snapshot = scan
+    dsh_threads: list[int] = []
+
+    def dsh_status() -> dict[str, Any]:
+        dsh_threads.append(threading.get_ident())
+        return {"state": "unavailable", "detected": False}
+
+    host._dsh_observer_status = dsh_status
 
     asyncio.run(host.panel_context())
 
     assert scan_threads and scan_threads[0] != loop_thread
+    assert dsh_threads and dsh_threads[0] != loop_thread
 
 
 def test_incomplete_model_response_degrades_instead_of_escaping(monkeypatch) -> None:

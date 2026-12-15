@@ -28,6 +28,7 @@ from .model_advice import (
 )
 from .progress import Light, Role
 from .redact import redact
+from .session_policy import BLOCKING_WAITING_KINDS
 from .tracker import (
     BACKGROUND_ACTIVE,
     BACKGROUND_CLEAR,
@@ -366,7 +367,7 @@ class FinalReplyManager:
     def _state_invalid_reason(state: Any, key: tuple[str, str], at: float) -> str:
         if state.stopped_at is not None or state.light in (Light.ERROR, Light.STOPPED):
             return "stopped_or_error"
-        if state.waiting_kind in {"plan_review", "question", "approval"}:
+        if state.waiting_kind in BLOCKING_WAITING_KINDS:
             return "interaction_wait"
         if state.background_status in {
             BACKGROUND_ACTIVE, BACKGROUND_SCHEDULED, BACKGROUND_UNKNOWN,
@@ -494,7 +495,7 @@ class FinalReplyManager:
                 agent=candidate.agent,
                 session=candidate.session,
                 who=candidate.agent,
-                headline="Agent 回复解读（模型摘要，可能出错）",
+                headline="回复解读（模型摘要，可能出错）",
                 detail=summary,
                 at=now,
                 fingerprint=f"final_reply|{candidate.agent}|{candidate.session}|{candidate.event_id}",

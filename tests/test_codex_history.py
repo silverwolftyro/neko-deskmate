@@ -45,6 +45,7 @@ from plugin.plugins.agent_deskmate.adapters.codex_history import (
     probe,
     projection_state,
     read_new_history_events,
+    read_new_history_intents,
     stale_note,
 )
 from plugin.plugins.agent_deskmate.events import (
@@ -694,7 +695,9 @@ def test_temporary_history_failure_keeps_cursor_pending(monkeypatch, tmp_path: P
         "history_broken": False,
         "history_note": "",
         "history_cursor": (0, 0),
+        "history_intent_cursor": 0,
         "history_cursor_pending": True,
+        "intents": {},
     }
 
     def unavailable(_path):
@@ -710,9 +713,14 @@ def test_temporary_history_failure_keeps_cursor_pending(monkeypatch, tmp_path: P
         codex_module, "read_new_history_events",
         lambda _path, _items, _turns: ([], 3, 4),
     )
+    monkeypatch.setattr(
+        codex_module, "read_new_history_intents",
+        lambda _path, _items: ([], 3),
+    )
     assert adapter._poll_history(state) == []
     assert state["history_cursor_pending"] is False
     assert state["history_cursor"] == (3, 4)
+    assert state["history_intent_cursor"] == 3
 
 
 def test_projection_state_and_stale_note_do_not_create_wal_or_shm(
@@ -1160,3 +1168,72 @@ def test_a_broken_projection_stops_being_retried(tmp_path: Path) -> None:
     adapter.poll()
     adapter.poll()
     assert len(log.warnings) == before, "废掉的投影每轮还在刷 warning"
+
+
+def test_history_intent_reader_takes_only_bounded_user_and_agent_text(
+        tmp_path: Path) -> None:
+    path = _db(tmp_path)
+    long_text = "安" * 600
+    _feed(path, [
+        _item_row(10, {"text": long_text, "command": POISON},
+                  item_type="userMessage"),
+        _item_row(11, {"text": "先检查投影游标。", "output": POISON},
+                  item_type="agentMessage"),
+        _item_row(12, {"text": POISON}, item_type="reasoning"),
+        _item_row(13, {"text": POISON, "command": POISON},
+                  item_type="commandExecution"),
+    ])
+    rows, cursor = read_new_history_intents(path, 0)
+    assert cursor == 2
+    assert [row["item_type"] for row in rows] == ["userMessage", "agentMessage"]
+    assert rows[0]["text"] == "安" * 119 + "…"
+    assert rows[1]["text"] == "先检查投影游标。"
+    assert POISON not in repr(rows)
+
+
+def test_history_intent_cache_survives_message_only_poll(tmp_path: Path) -> None:
+    codex_home = tmp_path / ".codex"
+    sessions = codex_home / "sessions"
+    sessions.mkdir(parents=True)
+    db = _db(codex_home)
+    adapter = CodexAdapter(sessions)
+    _feed(db, [
+        _item_row(10, {"text": "修复 Codex 标题"}, item_type="userMessage"),
+        _item_row(11, {"text": "先核对投影中的安全字段。"}, item_type="agentMessage"),
+    ])
+    assert adapter.poll() == []
+    _feed(db, [_item_row(20, _item(20), call_id="intent-history-call")])
+    events = adapter.poll()
+    use = next(event for event in events if event.event == EVENT_TOOL_USE)
+    assert use.intent_user_task == "修复 Codex 标题"
+    assert use.intent_agent_lead == "先核对投影中的安全字段。"
+    assert "intent_user_task" not in use.model_dump()
+    assert "修复 Codex 标题" not in repr(use)
+
+
+def test_history_intent_cursor_does_not_jump_to_outcome_cursor(
+        tmp_path: Path, monkeypatch) -> None:
+    db = tmp_path / "thread_history_1.sqlite"
+    db.write_bytes(b"fake")
+    adapter = object.__new__(CodexAdapter)
+    adapter._history_db = db
+    adapter._logger = None
+    state = {
+        "history_broken": False,
+        "history_note": "",
+        "history_cursor": (0, 0),
+        "history_intent_cursor": 0,
+        "history_cursor_pending": False,
+        "intents": {},
+    }
+    monkeypatch.setattr(
+        codex_module, "read_new_history_events",
+        lambda *_args: ([], 1000, 0),
+    )
+    monkeypatch.setattr(
+        codex_module, "read_new_history_intents",
+        lambda *_args: ([], 500),
+    )
+    assert adapter._poll_history(state) == []
+    assert state["history_cursor"] == (1000, 0)
+    assert state["history_intent_cursor"] == 500

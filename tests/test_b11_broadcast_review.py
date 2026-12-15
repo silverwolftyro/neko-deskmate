@@ -706,6 +706,7 @@ def test_suppressed_hits_leave_a_trace() -> None:
     assert len(host._review_log) == 1
     entry = host._review_log[0]
     assert entry["kind"] == "suppressed"
+    assert entry["agent"] == batch[1].agent
     # 文本要能让人认出是哪一条——光有计数等于没有
     assert entry["text"].startswith("没播")
     assert "build" in entry["text"]

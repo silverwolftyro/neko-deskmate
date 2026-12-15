@@ -446,7 +446,7 @@ def classify_input_guard_hook(
     return HookHealth(
         state=OK, tone="success",
         title="输入防护已连接",
-        detail="PreToolUse 与技能命令阻断已装配；急停能力仍取决于宿主政策开关。",
+        detail="PreToolUse 与技能命令仅告警，不自动阻断；急停能力仍取决于宿主政策开关。",
         action=None, log_method="info",
         log_message="A2619 输入防护 hook 已连接（{}）".format(target),
         log_args=(target,),

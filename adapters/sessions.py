@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
+from ..observation_policy import is_release_staging_name
 from ._sqlite import connect_readonly, sqlite_uri
 
 #: 多嫩算「最近有活动」。取 300 秒与插件既有的「未回包 = 300s」阈值对齐——
@@ -142,6 +143,10 @@ def glance_transcript_sessions(
         # 短显示下看起来像同一个会话重复出现。
         # 实测本机：4 个子 agent 文件 vs 30 个真会话文件。
         if "subagents" in path.parts:
+            continue
+        # Claude encodes cwd into the project directory name. Release staging
+        # is plugin-internal scratch space, not a user project or live session.
+        if is_release_staging_name(path.parent.name):
             continue
         try:
             if not path.is_file():

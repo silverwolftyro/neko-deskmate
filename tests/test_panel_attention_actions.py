@@ -13,7 +13,7 @@ def test_panel_renders_attention_actions_and_never_signs_directly() -> None:
     assert 'props.api.call(\n        "approval_authorize",\n        { scopes, confirm: false },' in panel
     assert "attentionActionButton(a)" in panel
     assert 'item.action === "approval_authorize"' in panel
-    assert "confirm: true" not in panel
+    assert "{ scopes, confirm: true }" not in panel
     assert english.endswith(panel)
 
 

@@ -26,6 +26,12 @@ class HubActionDeps:
     hub_snooze_seconds: float
     time: Any
     lanlan_of: Callable[[Any], str | None]
+    hub_intent_mode: Callable[[dict[str, Any]], str] = lambda _config: "stage"
+    hub_tool_name_mode: Callable[[dict[str, Any]], str] = lambda _config: "original"
+    hub_detail_options: Callable[[dict[str, Any]], tuple[str, ...]] = lambda _config: ("natural", "stage")
+    hub_recent_behavior: Callable[[dict[str, Any]], bool] = lambda _config: False
+    hub_card_mode: Callable[[dict[str, Any]], str] = lambda _config: "minimal"
+    refresh_observations: Callable[[], Any] | None = None
 
 
 async def toggle_card(host: Any, agent: str, session: str, expanded: bool, _ctx: dict, deps: HubActionDeps):
@@ -42,11 +48,52 @@ async def toggle_card(host: Any, agent: str, session: str, expanded: bool, _ctx:
     if len(card_open) >= 256 and key not in card_open:
         card_open.pop(next(iter(card_open)))
     card_open[key] = not expanded
+    if deps.refresh_observations is not None:
+        await deps.refresh_observations()
     host.logger.info(
         "Hub 卡片切换：agent={} session={} 请求 expanded={} 原状态={} 新状态={}",
         agent, session, expanded, previous, card_open[key])
     await host._sync_waiting_view(deps.time.time(), lanlan=deps.lanlan_of(_ctx))
     return deps.ok({"message": "已展开任务卡" if not expanded else "已收起任务卡"})
+
+
+async def toggle_subagents(host: Any, agent: str, session: str, expanded: bool,
+                           _ctx: dict, deps: HubActionDeps):
+    """Toggle only the Hub subtree; never changes parent stage or completion."""
+    if not isinstance(expanded, bool):
+        return deps.err(deps.sdk_error("子代理展开状态无效"))
+    if (not isinstance(agent, str) or not isinstance(session, str)
+            or not agent or not session or len(agent) > 256 or len(session) > 256):
+        return deps.err(deps.sdk_error("任务卡会话标识无效"))
+    config = getattr(host, "_last_config", {}) or {}
+    if deps.hub_card_mode(config) != "tree":
+        return deps.err(deps.sdk_error("当前任务卡处于极简模式"))
+    cards = deps.session_cards(
+        approvals=host._approval.snapshot() if host._approval else [],
+        sessions=list(host._tracker.sessions()) if host._tracker else [],
+        now=deps.time.time(), max_sessions=None,
+        stopped_retention=deps.hub_card_retention(config),
+        background_silence_seconds=deps.background_silence_seconds(config),
+        intent_mode=deps.hub_intent_mode(config),
+        tool_name_mode=deps.hub_tool_name_mode(config),
+        detail_options=deps.hub_detail_options(config),
+        show_recent_behavior=deps.hub_recent_behavior(config),
+        card_mode="tree")
+    card = next((item for item in cards
+                 if item.agent == agent and item.session == session), None)
+    if card is None or not card.subagents:
+        return deps.ok({"message": "当前没有可展开的子代理"})
+    state = getattr(host, "_hub_subs_open", None)
+    if state is None:
+        state = host._hub_subs_open = {}
+    key = (agent, session)
+    if len(state) >= 256 and key not in state:
+        state.pop(next(iter(state)))
+    state[key] = not expanded
+    if deps.refresh_observations is not None:
+        await deps.refresh_observations()
+    await host._sync_waiting_view(deps.time.time(), lanlan=deps.lanlan_of(_ctx))
+    return deps.ok({"message": "已展开子代理" if not expanded else "已收起子代理"})
 
 
 async def dismiss_card(host: Any, agent: str, session: str, mode: str, _ctx: dict, deps: HubActionDeps):
@@ -66,7 +113,12 @@ async def dismiss_card(host: Any, agent: str, session: str, mode: str, _ctx: dic
         stopped_retention=deps.hub_card_retention(
             getattr(host, "_last_config", {}) or {}),
         background_silence_seconds=deps.background_silence_seconds(
-            getattr(host, "_last_config", {}) or {}))
+            getattr(host, "_last_config", {}) or {}),
+        intent_mode=deps.hub_intent_mode(getattr(host, "_last_config", {}) or {}),
+        tool_name_mode=deps.hub_tool_name_mode(getattr(host, "_last_config", {}) or {}),
+        detail_options=deps.hub_detail_options(getattr(host, "_last_config", {}) or {}),
+        show_recent_behavior=deps.hub_recent_behavior(getattr(host, "_last_config", {}) or {}),
+        card_mode=deps.hub_card_mode(getattr(host, "_last_config", {}) or {}))
     card = next((item for item in cards
                  if item.agent == agent and item.session == session), None)
     if card is None:
@@ -104,7 +156,12 @@ async def confirm_background_end(host: Any, agent: str, session: str, _ctx: dict
         approvals=host._approval.snapshot() if host._approval else [],
         sessions=list(host._tracker.sessions()), now=now, max_sessions=None,
         stopped_retention=deps.hub_card_retention(config),
-        background_silence_seconds=deps.background_silence_seconds(config))
+        background_silence_seconds=deps.background_silence_seconds(config),
+        intent_mode=deps.hub_intent_mode(config),
+        tool_name_mode=deps.hub_tool_name_mode(config),
+        detail_options=deps.hub_detail_options(config),
+        show_recent_behavior=deps.hub_recent_behavior(config),
+        card_mode=deps.hub_card_mode(config))
     card = next((item for item in cards
                  if item.agent == agent and item.session == session), None)
     if card is None or not card.manageable or not card.background_stale:

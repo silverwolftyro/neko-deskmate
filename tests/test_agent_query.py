@@ -235,6 +235,14 @@ def test_an_error_session_says_so() -> None:
     assert "出事了" in text
 
 
+def test_transport_failure_does_not_expose_synthetic_session_id() -> None:
+    text = _run(sessions=[_session(
+        agent="claude-desktop", session="__transport__:claude-desktop",
+        light="error")])
+    assert "claude-desktop" in text
+    assert "__transport__" not in text
+
+
 def test_the_light_enum_is_accepted_as_well_as_a_string() -> None:
     """真 tracker 给的是 ``Light`` 枚举，测试里给裸串——两种都要认。"""
     from plugin.plugins.agent_deskmate.progress import Light

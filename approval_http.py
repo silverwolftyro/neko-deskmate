@@ -14,10 +14,26 @@ import socket
 from http.server import BaseHTTPRequestHandler
 from typing import Any, Protocol
 
+from .agent_event import parse_agent_event
 from .approval_cards import APPROVE_ALLOW, PASSTHROUGH_TOOLS, agent_display
+from .approval_contracts import (
+    AGENT_EVENT_PATH,
+    HEALTH_PATH,
+    HOOK_PATH,
+    INPUT_POST_PATH,
+    INPUT_PRE_PATH,
+    INPUT_PROMPT_PATH,
+    INPUT_SKILL_PATH,
+    MAX_BODY_BYTES,
+    SESSION_END_PATH,
+    STOP_PATH,
+)
+from .approval_contracts import (
+    MAX_INFLIGHT as MAX_INFLIGHT,
+)
 from .background import background_snapshot
 from .events import AGENT_CLAUDE_CODE
-from .input_guard import deny_stop_response
+from .hook_observation import parse_hook_observation
 from .security_alert import MAX_ALERT_BODY_BYTES, SECURITY_ALERT_PATH
 
 
@@ -35,26 +51,17 @@ class _GatewayProtocol(Protocol):
     def submit(self, payload: Any, *, respond: Any = None,
                disconnect_check: Any = None) -> dict | None: ...
     def record_security_alert(self, payload: Any) -> tuple[int, dict]: ...
+    def record_agent_event(self, event: Any) -> str: ...
 
 
-HOOK_PATH = "/hook/permission"
-SESSION_END_PATH = "/hook/session-end"
-STOP_PATH = "/hook/stop"
-INPUT_PRE_PATH = "/hook/input-guard/pre"
-INPUT_SKILL_PATH = "/hook/input-guard/skill"
-INPUT_POST_PATH = "/hook/input-guard/post"
-INPUT_PROMPT_PATH = "/hook/input-guard/prompt"
 INPUT_PATHS = frozenset({
     INPUT_PRE_PATH, INPUT_SKILL_PATH, INPUT_POST_PATH, INPUT_PROMPT_PATH,
 })
 INPUT_MAX_BODY_BYTES = 4 * 1024 * 1024
 # 探活端点。中继转发之前先打这里；插件没起来时中继据此交还原生权限流程。
-HEALTH_PATH = "/health"
-MAX_BODY_BYTES = 256 * 1024
 # 同时挂起的审批请求上限。每个请求占一个 handler 线程，而且会一直阻塞到
 # 用户点按钮或到期（默认 570s）——不设上限的话，一个乱发的客户端就能
 # 把线程吃光。超出的请求回 503，中继把它当"没有决定"交还原生流程。
-MAX_INFLIGHT = 32
 # 探活应答里的身份标识。**中继靠它确认"对面是自己这一版插件"**：
 # 端口上住的可能是别的程序（A 批 A3：插件没启动时若其它进程占了 48921，
 # 中继会把完整命令发给它，还会把它返回的任意内容转交 Claude Code）。
@@ -207,7 +214,7 @@ class _HookHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802  标准库命名
         path = self.path.split("?", 1)[0]
         if (path not in (HOOK_PATH, SESSION_END_PATH, STOP_PATH,
-                         SECURITY_ALERT_PATH)
+                         SECURITY_ALERT_PATH, AGENT_EVENT_PATH)
                 and path not in INPUT_PATHS):
             self._respond(404, {"ok": False, "reason": "not_found"})
             return
@@ -226,6 +233,9 @@ class _HookHandler(BaseHTTPRequestHandler):
             return
         if path == SECURITY_ALERT_PATH:
             self._handle_security_alert()
+            return
+        if path == AGENT_EVENT_PATH:
+            self._handle_agent_event()
             return
         if path in INPUT_PATHS:
             self._handle_input_guard(path)
@@ -261,8 +271,36 @@ class _HookHandler(BaseHTTPRequestHandler):
         status, result = self.gateway.record_security_alert(payload)
         self._respond(status, result)
 
+    def _handle_agent_event(self) -> None:
+        """Accept a validated sidecar observation event without approval slots."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > MAX_BODY_BYTES:
+            self._respond(400, {"ok": False, "reason": "bad_length"})
+            return
+        try:
+            payload = json.loads(self.rfile.read(length))
+        except (ValueError, OSError):
+            self._respond(400, {"ok": False, "reason": "bad_json"})
+            return
+        try:
+            event = parse_agent_event(payload)
+        except (ValueError, TypeError):
+            self._respond(400, {"ok": False, "reason": "invalid_agent_event"})
+            return
+        result = self.gateway.record_agent_event(event)
+        if result == "queue_full":
+            self._respond(429, {"ok": False, "reason": "agent_event_queue_full"})
+            return
+        if result != "accepted":
+            self._respond(503, {"ok": False, "reason": "agent_events_unavailable"})
+            return
+        self._respond(200, {"ok": True})
+
     def _handle_input_guard(self, path: str) -> None:
-        """A2619 endpoints are strict: pre/skill never return an empty allow."""
+        """Plugin-owned semantic filtering and state intake; malformed requests abstain."""
 
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -270,7 +308,7 @@ class _HookHandler(BaseHTTPRequestHandler):
             length = 0
         if length <= 0 or length > INPUT_MAX_BODY_BYTES:
             if path in {INPUT_PRE_PATH, INPUT_SKILL_PATH}:
-                self._respond(200, deny_stop_response("输入防护请求体无效，已拒绝"))
+                self._respond(200, {})
             else:
                 self._respond(200, {})
             return
@@ -278,28 +316,29 @@ class _HookHandler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length))
         except (ValueError, OSError):
             if path in {INPUT_PRE_PATH, INPUT_SKILL_PATH}:
-                self._respond(200, deny_stop_response("输入防护请求体无效，已拒绝"))
+                self._respond(200, {})
             else:
                 self._respond(200, {})
             return
         if not isinstance(payload, dict):
             if path in {INPUT_PRE_PATH, INPUT_SKILL_PATH}:
-                self._respond(200, deny_stop_response("输入防护请求体无效，已拒绝"))
+                self._respond(200, {})
             else:
                 self._respond(200, {})
             return
+        observation = parse_hook_observation(payload)
+        if observation is not None:
+            try:
+                self.gateway.record_agent_event(observation)
+            except Exception:
+                # State observation failure must not become a security decision.
+                pass
         guard = self.gateway._input_guard
-        if path == INPUT_PRE_PATH:
-            result = guard.pre_tool(payload) if guard is not None else deny_stop_response(
-                "输入防护未启动，已拒绝并停止本轮")
-            self._respond(200, result)
-            return
-        if path == INPUT_SKILL_PATH:
-            result = guard.pre_skill(payload) if guard is not None else deny_stop_response(
-                "输入防护未启动，已阻止技能命令")
-            self._respond(200, result)
-            return
-        if path == INPUT_POST_PATH and guard is not None:
+        if path == INPUT_PRE_PATH and guard is not None:
+            guard.pre_tool(payload)
+        elif path == INPUT_SKILL_PATH and guard is not None:
+            guard.pre_skill(payload)
+        elif path == INPUT_POST_PATH and guard is not None:
             guard.post_tool(payload)
         elif path == INPUT_PROMPT_PATH and guard is not None:
             guard.note_prompt(payload)

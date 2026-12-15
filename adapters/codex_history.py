@@ -100,8 +100,10 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from ..agent_intent import clean_intent_text
 from ..events import (
     AGENT_CODEX,
+    EVENT_ERROR,
     EVENT_TOOL_RESULT,
     EVENT_TOOL_USE,
     EVENT_TURN_END,
@@ -300,6 +302,57 @@ def read_new_history_events(db_path: Any, items_cursor: int = 0,
         connection.close()
 
 
+def read_new_history_intents(db_path: Any, items_cursor: int = 0,
+                             max_rows: int = MAX_ROWS
+                             ) -> tuple[list[dict[str, Any]], int]:
+    """Read only bounded user/agent display text from new projection items.
+
+    Tool output, reasoning, diffs, commands and the raw ``item_json`` column are
+    never selected. The dedicated cursor prevents message-only polls from being
+    starved by the outcome-event cursor.
+    """
+    path = Path(db_path)
+    if not path.is_file():
+        return [], items_cursor
+    try:
+        connection = _connect(path)
+    except sqlite3.Error as exc:
+        raise HistoryReadError(
+            f"打不开（{type(exc).__name__}）：{exc}") from exc
+    try:
+        connection.row_factory = sqlite3.Row
+        new_cursor = items_cursor
+        try:
+            rows = connection.execute(
+                "SELECT rowid AS row_id, thread_id, created_at_ms, item_type, "
+                # Exact content key and a hard SQL bound; never select item_json.
+                "substr(json_extract(item_json, '$.text'), 1, 512) AS text "
+                "FROM thread_items "
+                "WHERE item_type IN ('userMessage', 'agentMessage') "
+                "AND json_valid(item_json) AND rowid > ? "
+                "ORDER BY rowid LIMIT ?",
+                (items_cursor, max_rows),
+            )
+            out: list[dict[str, Any]] = []
+            for row in rows:
+                new_cursor = max(new_cursor, int(row["row_id"]))
+                text = clean_intent_text(_text(row["text"]))
+                if text:
+                    out.append({
+                        "row_id": int(row["row_id"]),
+                        "thread_id": _text(row["thread_id"]),
+                        "created_at_ms": _int_or_none(row["created_at_ms"]) or 0,
+                        "item_type": _text(row["item_type"]),
+                        "text": text,
+                    })
+            return out, new_cursor
+        except sqlite3.Error as exc:
+            raise HistoryReadError(
+                f"读不了（{type(exc).__name__}）：{exc}") from exc
+    finally:
+        connection.close()
+
+
 def current_cursor(db_path: Any) -> tuple[int, int]:
     """现在的游标该落在哪——**构造适配器时用，跳过已有历史**。
 
@@ -412,11 +465,16 @@ def _turn_event(row: sqlite3.Row) -> UnifiedEvent | None:
     what = {"completed": "结束", "failed": "失败", "interrupted": "中止",
             "inProgress": "进行中"}.get(status, status or "状态未知")
     ts = _iso_from_ms(row["completed_at"]) or _iso_from_ms(row["started_at"])
+    if status == "inProgress":
+        return None
+    failed = status == "failed"
     return UnifiedEvent(
-        agent=AGENT_CODEX, session=session, event=EVENT_TURN_END,
+        agent=AGENT_CODEX, session=session,
+        event=EVENT_ERROR if failed else EVENT_TURN_END,
         tool=None, summary=f"一轮{what}",
         ts=ts, source_type="history/thread_turns",
-        event_id=_history_event_id(row, EVENT_TURN_END),
+        is_error=True if failed else None,
+        event_id=_history_event_id(row, EVENT_ERROR if failed else EVENT_TURN_END),
     )
 
 

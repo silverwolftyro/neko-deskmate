@@ -47,6 +47,7 @@ import os
 import re
 from pathlib import Path
 
+from .events import is_transport_session
 from .panel_state import _DECIDED_BY_OUTCOME, _DECIDED_BY_SUBJECT
 from .redact import redact
 
@@ -311,7 +312,8 @@ def summarize(*, sessions: list, approvals: list, notices: list,
                                           key=lambda kv: (-kv[1], kv[0]))[:3])
             # 短会话 id：**两个 claude-code 分会话不带它就读不出谁是谁**。
             # 披露级别和 AgentHUD 卡片一样（那儿也显示 8 位），不是新泄。
-            short = str(getattr(state, "session", "") or "")[:8]
+            raw_session = str(getattr(state, "session", "") or "")
+            short = "" if is_transport_session(raw_session) else raw_session[:8]
             who = f"{agent} · {short}" if short else agent
             # **项目名**（2026-11-28）。用户在问"我在弄哪个项目"，
             # 没有这个名字这个工具就退化成"有几个会话在跑"——而那正是它

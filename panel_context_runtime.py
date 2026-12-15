@@ -24,9 +24,14 @@ class PanelContextDeps:
     to_bool: Callable[[Any, bool], bool]
     final_reply_mode: Callable[[Any], Any]
     background_silence_seconds: Callable[[dict[str, Any]], float]
+    hub_intent_mode: Callable[[dict[str, Any]], str]
+    hub_tool_name_mode: Callable[[dict[str, Any]], str]
+    hub_detail_options: Callable[[dict[str, Any]], tuple[str, ...]]
+    hub_recent_behavior: Callable[[dict[str, Any]], bool]
     input_guard_settings: Callable[[dict[str, Any]], tuple[bool, float, float]]
     explain_context_enabled: Callable[[dict[str, Any]], bool]
     time: Any
+    hub_card_mode: Callable[[dict[str, Any]], str] = lambda _config: "minimal"
 
 
 async def load_panel_context(host: Any, deps: PanelContextDeps) -> dict[str, object]:
@@ -120,6 +125,13 @@ async def load_panel_context(host: Any, deps: PanelContextDeps) -> dict[str, obj
             "closed_session_clear_seconds": card_retention["session_clear"],
             "closed_unknown_seconds": card_retention["unknown"],
             "background_silence_seconds": deps.background_silence_seconds(config),
+            "hub_intent_mode": deps.hub_intent_mode(config),
+            "hub_tool_name_mode": deps.hub_tool_name_mode(config),
+            "hub_detail_natural": "natural" in deps.hub_detail_options(config),
+            "hub_detail_stage": "stage" in deps.hub_detail_options(config),
+            "hub_detail_concise": "concise" in deps.hub_detail_options(config),
+            "hub_recent_behavior": deps.hub_recent_behavior(config),
+            "hub_task_card_mode": deps.hub_card_mode(config),
             "input_guard_enabled": deps.to_bool(
                 progress_cfg.get("input_guard_enabled"), True),
             "input_guard_timeout_seconds": int(deps.input_guard_settings(config)[1]),
@@ -148,6 +160,8 @@ async def load_panel_context(host: Any, deps: PanelContextDeps) -> dict[str, obj
         now=deps.time.time(),
         agents=agents,
         agent_sessions=agent_sessions,
+        external_events=host._external_event_status(),
+        dsh_observer=await deps.asyncio.to_thread(host._dsh_observer_status),
         input_guard=(
             host._input_guard.snapshot(unresolved_only=True)
             if getattr(host, "_input_guard", None) is not None else []

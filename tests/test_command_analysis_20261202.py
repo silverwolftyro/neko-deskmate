@@ -13,6 +13,7 @@ from plugin.plugins.agent_deskmate.waiting_view import (
     ApprovalRow,
     SessionCard,
     WaitingState,
+    _card_action_id,
     build_waiting_actions,
     build_waiting_html,
 )
@@ -110,7 +111,8 @@ def test_hub_keeps_allow_deny_explain_and_flags_uncertainty() -> None:
         agent="codex", session="s1", status="waiting", elapsed=1,
         summary="", approvals=(row,),
     ),), notices=())
-    assert set(build_waiting_actions(state)) == {"once_r1", "deny_r1", "explain_r1"}
+    assert set(build_waiting_actions(state)) == {
+        "once_r1", "deny_r1", "explain_r1", _card_action_id(state.cards[0], "toggle")}
     markup = build_waiting_html(state)
     assert "解析不确定" in markup
     assert "允许这一次" in markup

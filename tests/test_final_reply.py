@@ -265,7 +265,7 @@ def test_private_notice_is_blind_and_recent_history_keeps_only_headline() -> Non
                     voice_allowed=False, log_content=False)
     assert _deliver_notice(host, notice, voice_on=True, has_key=True) == "sent"
     assert calls[0]["ai_behavior"] == "blind"
-    assert host._recent_notices == ["解读标题"]
+    assert host._recent_notices == ["[Claude Code] 解读标题"]
 
 
 def test_missing_session_state_discards_finished_interpretation() -> None:

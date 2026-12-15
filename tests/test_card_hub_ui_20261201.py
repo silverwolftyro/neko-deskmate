@@ -110,8 +110,8 @@ def test_hub_expands_only_one_waiting_card() -> None:
         _waiting_card("claude-code", "s2", "notice"),
     ), notices=())
     html = build_waiting_html(state)
-    assert html.count('class="session expanded') == 1
-    assert html.count('class="session collapsed') == 1
+    assert html.count('class="session dmh expanded') == 1
+    assert html.count('class="session dmh collapsed') == 1
 
 
 def test_hub_sorts_the_highest_risk_first() -> None:
@@ -218,7 +218,7 @@ def test_hub_collapsed_row_has_no_workspace_or_resume_dump() -> None:
                        approvals=(), workspace=r"D:\very\long\workspace",
                        resume="claude --resume s1")
     html = build_waiting_html(WaitingState(cards=(card,), notices=()))
-    assert 'class="session collapsed' in html
+    assert 'class="session dmh collapsed' in html
     assert "在目录" not in html
     assert "claude --resume" not in html
 

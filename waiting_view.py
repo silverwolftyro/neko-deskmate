@@ -55,9 +55,11 @@ from __future__ import annotations
 import hashlib
 import html
 import math
+import re
 import time
 from dataclasses import dataclass
 
+from .agent_identity import agent_display
 from .approval import IRREVERSIBLE_CLASSES, compact_path
 from .background import (
     BACKGROUND_ACTIVE,
@@ -72,14 +74,28 @@ from .background import (
 from .broadcast import SEVERITY_LABEL
 from .commands import COMMAND_DISPLAY_MAX
 from .completion import activity_label
+from .events import is_transport_session
+from .hub_card_view import (
+    COMPACT_CARD_CSS,
+    SubagentSummary,
+    normalize_hub_card_mode,
+    render_compact_card,
+    subagent_summaries,
+)
 from .security_alert import summary_for as security_alert_summary
+from .session_policy import (
+    BLOCKING_WAITING_KINDS,
+    IDLE_AFTER_SECONDS,
+    INTERACTIVE_WAITING_KINDS,
+    RECENT_ACTION_TTL_SECONDS,
+)
+from .stage_policy import stage_from_lead, stage_from_tool, waiting_stage
 
 #: 面板标题。窗口内直接以视图标题显示页签，与「任务」并列。
 TITLE = "同桌猫 · 任务卡"
 
 #: 会话多久没动静就从面板上消失。与 ``tracker`` 的 ``unclosed_action_seconds``
 #: 默认值同义——"多久没动静算结束"只该有一个判据。
-IDLE_AFTER_SECONDS = 300.0
 
 #: 已关闭卡片的默认保留时长。用户可在设置面板逐项调整；0 表示立即隐藏。
 DEFAULT_STOPPED_RETENTION_SECONDS = {
@@ -91,14 +107,87 @@ STOPPED_RETENTION_MAX_SECONDS = 86400.0
 
 #: 「忽视」只隐藏 Hub 卡片 15 分钟；不抑制通知，不终止会话。
 HUB_SNOOZE_SECONDS = 15 * 60
+HUB_INTENT_MODES = ("stage", "expected", "compare")
+HUB_TOOL_NAME_MODES = ("original", "zh", "both")
+HUB_DETAIL_OPTIONS = ("natural", "stage", "concise")
+DEFAULT_HUB_DETAIL_OPTIONS = ("natural", "stage")
+RECENT_ACTION_DISPLAY_LIMIT = 3
+
+TOOL_LABELS_ZH = {
+    "Bash": "终端",
+    "PowerShell": "终端",
+    "Read": "读取文件",
+    "Edit": "编辑文件",
+    "Write": "写入文件",
+    "MultiEdit": "批量编辑",
+    "NotebookEdit": "编辑笔记本",
+    "Glob": "查找文件",
+    "Grep": "搜索内容",
+    "WebFetch": "抓取网页",
+    "WebSearch": "网页搜索",
+    "Task": "子任务",
+    "Agent": "子代理",
+    "TodoWrite": "更新任务清单",
+    "TaskCreate": "创建任务",
+    "TaskUpdate": "更新任务",
+    "TaskList": "查看任务列表",
+    "ExitPlanMode": "提交计划",
+    "AskUserQuestion": "询问用户",
+}
 HUB_RESTORE_ACTION = "hub_restore_cards"
 HUB_RESTORE_CARD_ENTRY = "hub_restore_card"
 HUB_DISMISS_ENTRY = "hub_dismiss_card"
 HUB_TOGGLE_ENTRY = "hub_toggle_card"
+HUB_TOGGLE_SUBS_ENTRY = "hub_toggle_subagents"
 HUB_CONFIRM_BACKGROUND_END_ENTRY = "hub_confirm_background_end"
 INPUT_GUARD_DECIDE_ENTRY = "input_guard_decide"
 INPUT_GUARD_REVOKE_ENTRY = "input_guard_revoke"
+INPUT_GUARD_ACK_ENTRY = "input_guard_ack"
 SECURITY_ALERT_ACK_ENTRY = "security_alert_ack"
+
+
+def normalize_hub_intent_mode(value: object) -> str:
+    """Normalize new stage modes and safely migrate legacy saved values."""
+    mode = str(value or "").strip().lower()
+    aliases = {"direction": "stage", "goal": "stage", "both": "compare"}
+    mode = aliases.get(mode, mode)
+    return mode if mode in HUB_INTENT_MODES else "stage"
+
+
+def normalize_hub_tool_name_mode(value: object) -> str:
+    """Display-only tool naming; never changes the underlying tool identifier."""
+    mode = str(value or "").strip().lower()
+    return mode if mode in HUB_TOOL_NAME_MODES else "original"
+
+
+def normalize_hub_detail_options(value: object) -> tuple[str, ...]:
+    """Normalize optional third-line enhancements without inventing defaults."""
+    if value is None:
+        return DEFAULT_HUB_DETAIL_OPTIONS
+    if isinstance(value, str):
+        items = re.split(r"[,，\s]+", value)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        items = list(value)
+    else:
+        return DEFAULT_HUB_DETAIL_OPTIONS
+    selected = {str(item).strip().lower() for item in items}
+    return tuple(item for item in HUB_DETAIL_OPTIONS if item in selected)
+
+
+def format_tool_names(value: str, mode: object = "original") -> str:
+    """Format direct tool names for Hub only; unknown tools stay unchanged."""
+    mode = normalize_hub_tool_name_mode(mode)
+    names = [name.strip() for name in str(value or "").split("、") if name.strip()]
+    formatted: list[str] = []
+    for name in names:
+        label = TOOL_LABELS_ZH.get(name)
+        if mode == "zh" and label:
+            formatted.append(label)
+        elif mode == "both" and label:
+            formatted.append(f"{name}（{label}）")
+        else:
+            formatted.append(name)
+    return "、".join(formatted)
 
 
 def normalize_stopped_retention(values: object) -> dict[str, float]:
@@ -134,7 +223,7 @@ MAX_NOTICES = 5
 WAITING_RETRY_SECONDS = 30.0
 
 WAITING_CSS = """
-html, body { overflow-y: auto; scrollbar-gutter: stable; }
+html, body { margin: 0; padding: 0; overflow-y: auto; scrollbar-gutter: auto; }
 section { padding: 8px; font-size: 13px; line-height: 1.4; max-width: 100%;
           width: 100%; box-sizing: border-box; overflow-x: hidden;
           overflow-y: visible;
@@ -154,17 +243,23 @@ section { padding: 8px; font-size: 13px; line-height: 1.4; max-width: 100%;
 .session.collapsed.manage-menu:not(details) { display: flex; align-items: center; gap: 8px; }
 .session.collapsed > .capsule { width: 100%; min-width: 0; }
 .session.collapsed .manage { display: none; }
-.capsule > .who, .session > .who { margin-bottom: 2px; }
+.capsule > .who, .session > .who { margin-bottom: 2px; min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+.identity { min-width: 0; overflow-wrap: anywhere; color: var(--neko-popup-text-sub, #71717a);
+            font-size: 11px; font-weight: 400; line-height: 1.35; }
+.detail-identity { margin: 0 0 4px; }
 .status-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
                min-width: 0; margin: 0 0 2px; }
 .status-line .activity { min-width: 0; overflow-wrap: anywhere;
                          color: var(--neko-popup-text, #333); font-size: 12px; }
+.status-line .tool { min-width: 0; overflow-wrap: anywhere;
+                     color: var(--neko-popup-text-sub, #666); font-size: 11px;
+                     padding-left: 6px; border-left: 1px solid var(--neko-popup-border-color, #e4e4e7); }
 .capsule > .meta, .session > .meta { margin: 0; min-width: 0;
                                      overflow: visible; text-overflow: clip;
                                      white-space: normal; overflow-wrap: anywhere;
                                      color: var(--neko-popup-text-sub, #666);
                                      font-size: 12px; }
-.manage-menu > .capsule { cursor: pointer; list-style: none; position: relative;
+.session > .capsule { cursor: pointer; list-style: none; position: relative;
                          display: flex; flex-direction: column; align-items: stretch;
                          gap: 0; padding-right: 14px; }
 .capsule-chevron { position: absolute; top: 1px; right: 3px; display: inline-block;
@@ -173,6 +268,14 @@ section { padding: 8px; font-size: 13px; line-height: 1.4; max-width: 100%;
 .capsule-toggle { position: absolute; inset: 0; width: 100%; height: 100%;
                   padding: 0; border: 0; background: transparent; cursor: pointer; }
 .manage-menu.expanded > .capsule { margin-bottom: 4px; }
+.session.run .badge.run { animation: deskmate-breathe 2.8s ease-in-out infinite; }
+@keyframes deskmate-breathe {
+  0%, 100% { opacity: .55; }
+  50% { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .session.run .badge.run { animation: none; }
+}
 .session.waiting { border-color: var(--neko-popup-accent, #2a7bc4); }
 .session.error { border-color: var(--neko-popup-error, #dc2626); }
 .session.complete { border-color: var(--neko-popup-success, #16a34a);
@@ -253,10 +356,8 @@ section { padding: 8px; font-size: 13px; line-height: 1.4; max-width: 100%;
                       color: var(--neko-popup-accent, #2a7bc4); }
 .manage button { border-radius: 999px; padding: 3px 9px; }
 .manage .pending { flex-basis: 100%; }
-.recovery { margin-top: 8px; border: 1px solid var(--neko-popup-border-color, #e4e4e7);
-            border-radius: 999px; padding: 4px 10px;
-            background: var(--neko-hud-subtle-bg, #f4f4f5);
-            color: var(--neko-popup-text-sub, #71717a); font-size: 12px; }
+.recovery { margin-top: 6px; color: var(--neko-popup-text-sub, #888);
+            font-size: 11px; }
 .recovery > summary { cursor: pointer; list-style: none; }
 .recovery > summary::-webkit-details-marker { display: none; }
 .recovery > summary::marker { content: ""; }
@@ -306,6 +407,8 @@ section { padding: 8px; font-size: 13px; line-height: 1.4; max-width: 100%;
 .log ul { margin: 4px 0 0; padding-left: 18px; }
 .log li { margin: 0 0 2px; }
 """
+
+WAITING_CSS += COMPACT_CARD_CSS
 
 #: 四态灯 → 徽标文案与 class。**给用户看的是人话，不是枚举名**。
 #:
@@ -427,6 +530,18 @@ class SessionCard:
     summary: str                # 普通视图的一句确定状态；不含工具统计
     approvals: tuple[ApprovalRow, ...]
     workspace: str = ""
+    session_title: str = ""
+    intent_user_task: str = ""
+    intent_agent_lead: str = ""
+    stage_task: str = ""
+    expected_task: str = ""
+    stage_kind: str = ""
+    current_tool: str = ""
+    recent_behavior: str = ""
+    continuous_seconds: int = 0
+    intent_mode: str = "direction"
+    tool_name_mode: str = "original"
+    detail_options: tuple[str, ...] = DEFAULT_HUB_DETAIL_OPTIONS
     #: **此刻正在执行什么**（``tracker.SessionState.open_actions`` 的类别）。
     #: 空 = 此刻没有未闭环的工具调用。这是"谁在跑什么"里"什么"的那一半——
     #: 只有 agent 名和一堆计数，用户看不出它是卡住了还是在干活。
@@ -442,6 +557,8 @@ class SessionCard:
     close_cause: str = "unknown"
     background_status: str = BACKGROUND_UNOBSERVED
     background_stale: bool = False
+    card_mode: str = "minimal"
+    subagents: tuple[SubagentSummary, ...] = ()
 
     @property
     def waiting(self) -> bool:
@@ -457,7 +574,15 @@ class SessionCard:
                       for a in self.approvals),
                 tuple(a.text for a in self.approvals),
                 self.summary, self.doing, self.resume, self.workspace,
-                self.waiting_kind, self.close_cause, self.background_status)
+                self.session_title, self.intent_user_task, self.intent_agent_lead,
+                self.stage_task, self.expected_task, self.stage_kind,
+                self.current_tool, self.recent_behavior,
+                _age_bucket(self.continuous_seconds),
+                self.intent_mode, self.tool_name_mode, self.detail_options,
+                self.waiting_kind, self.close_cause, self.background_status,
+                self.card_mode,
+                tuple((row.agent_id, row.last_kind, row.failed, row.last_seen)
+                      for row in self.subagents))
 
     def signature(self) -> tuple:
         # 年龄按分钟取整——每秒变的话就是每秒一次投递，而这个面板
@@ -482,7 +607,7 @@ def _has_high_risk(card: SessionCard) -> bool:
 
 @dataclass(frozen=True)
 class InputGuardRow:
-    """One persistent A2619 security banner; never dismissible by Hub actions."""
+    """One persistent security banner; acknowledgement preserves the audit trail."""
 
     incident_id: str
     agent: str
@@ -540,6 +665,8 @@ class WaitingState:
     security_alerts: tuple[SecurityAlertRow, ...] = ()
     # 用户显式展开 / 收起的卡片；刷新后保留，不重新折回。
     open_cards: tuple[tuple[str, str, bool], ...] = ()
+    open_subs: tuple[tuple[str, str, bool], ...] = ()
+    refreshed_at: float = 0.0
 
     @property
     def count(self) -> int:
@@ -569,7 +696,7 @@ class WaitingState:
                 tuple(card.signature() for card in self.ignored),
                 tuple(row.signature() for row in self.input_guard),
                 tuple(row.signature() for row in self.security_alerts),
-                self.open_cards)
+                self.open_cards, self.open_subs)
 
 
 @dataclass(frozen=True)
@@ -589,15 +716,13 @@ class IgnoredCard:
 
 
 def ignored_card(card: SessionCard, until: float, now: float) -> IgnoredCard:
-    project = _project_name(card.workspace)
-    title = f"{project} · {card.agent}" if project and card.agent else (
-        project or card.agent or "未知")
+    title = _card_title(card.agent, card.session, card.session_title)
     status = _STATUS.get(card.status, _STATUS["idle"])[0]
     if card.status == "waiting":
         status = {"input": "等你输入", "plan_review": "计划待审阅",
                   "question": "等你回答"}.get(card.waiting_kind, status)
     if (not card.approvals and card.status not in {"error", "stopped"}
-            and card.waiting_kind not in {"plan_review", "question", "approval"}):
+            and card.waiting_kind not in BLOCKING_WAITING_KINDS):
         status = {
             BACKGROUND_ACTIVE: "运行中",
             BACKGROUND_SCHEDULED: "定时唤醒中",
@@ -646,6 +771,11 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
                   stopped_retention: dict[str, float] | None = None,
                   dismissals: dict[tuple[str, str], HubDismissal] | None = None,
                   background_silence_seconds: float = DEFAULT_BACKGROUND_SILENCE_SECONDS,
+                  intent_mode: str = "direction",
+                  tool_name_mode: str = "original",
+                  detail_options: object = None,
+                  show_recent_behavior: bool = False,
+                  card_mode: str = "minimal",
 ) -> tuple[SessionCard, ...]:
     """审批快照 + tracker 会话状态 → 分组后的面板卡。
 
@@ -657,6 +787,10 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
     这个面板退化成了待办清单，而那正是我们第一版的问题。
     """
     retention = normalize_stopped_retention(stopped_retention)
+    intent_mode = normalize_hub_intent_mode(intent_mode)
+    tool_name_mode = normalize_hub_tool_name_mode(tool_name_mode)
+    detail_options = normalize_hub_detail_options(detail_options)
+    card_mode = normalize_hub_card_mode(card_mode)
     pending: dict[tuple[str, str], list[ApprovalRow]] = {}
     for row in approvals:
         if row.get("state") != "pending":
@@ -694,11 +828,17 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
         if state is None:
             # 只在快照里、tracker 没见过的会话：仍要显示（它在等），
             # 但状态只能猜——按"在等"算，不假装知道更多。
+            workspace = next((row.working_directory for row in rows
+                              if row.working_directory), "")
             cards.append(SessionCard(agent=key[0], session=key[1],
                                      status="waiting", elapsed=0.0,
                                      summary="", approvals=rows,
+                                     workspace=workspace,
                                      resume=_resume_command(key[0], key[1]),
-                                     waiting_kind="approval"))
+                                     stage_task=waiting_stage("approval", has_approval=True).text,
+                                     stage_kind="wait",
+                                     waiting_kind="approval",
+                                     card_mode=card_mode))
             continue
         background_status = str(
             getattr(state, "background_status", "") or BACKGROUND_UNOBSERVED)
@@ -760,16 +900,64 @@ def session_cards(*, approvals: list[dict], sessions: list, now: float,
             # 从没跑过的空闲会话不占版面；已停下来（done）保留到用户
             # 手动关闭，避免卡片在后端过期后宿主仍显示无法操作的旧视图。
             continue
+        current_tool, continuous_seconds = _current_tool(state, now)
+        session_title = str(getattr(state, "session_title", "") or "")
+        stage_task = str(getattr(state, "stage_task", "") or "")
+        expected_task = str(getattr(state, "expected_task", "") or "")
+        stage_kind = str(getattr(state, "stage_kind", "") or "")
+        if not stage_task:
+            if status == "waiting":
+                fallback_stage = waiting_stage(
+                    str(getattr(state, "waiting_kind", "") or ""),
+                    has_approval=bool(rows))
+            elif status == "running":
+                fallback_stage = stage_from_lead(
+                    str(getattr(state, "intent_agent_lead", "") or ""))
+                if fallback_stage is None:
+                    open_actions = list((getattr(state, "open_actions", None) or {}).values())
+                    recent_actions = list(getattr(state, "recent_actions", None) or ())
+                    if open_actions:
+                        for value in reversed(open_actions):
+                            try:
+                                tool_kind = value[0]
+                            except (TypeError, IndexError):
+                                continue
+                            fallback_stage = stage_from_tool(tool_kind)
+                            break
+                    elif recent_actions:
+                        fallback_stage = stage_from_tool(recent_actions[-1].kind)
+            else:
+                fallback_stage = None
+            if fallback_stage is not None:
+                stage_task = fallback_stage.text
+                expected_task = fallback_stage.expected or expected_task
+                stage_kind = fallback_stage.kind
         cards.append(SessionCard(
             agent=key[0], session=key[1], status=status, elapsed=elapsed,
             summary="", approvals=rows,
             workspace=str(getattr(state, "workspace", "") or ""),
+            session_title=session_title,
+            intent_user_task=str(getattr(state, "intent_user_task", "") or ""),
+            intent_agent_lead=str(getattr(state, "intent_agent_lead", "") or ""),
+            stage_task=stage_task,
+            expected_task=expected_task,
+            stage_kind=stage_kind,
+            current_tool=format_tool_names(current_tool, tool_name_mode),
+            recent_behavior=(_recent_behavior(state, now, tool_name_mode)
+                             if show_recent_behavior else ""),
+            continuous_seconds=continuous_seconds,
+            intent_mode=intent_mode,
+            tool_name_mode=tool_name_mode,
+            detail_options=detail_options,
             doing=_doing_now(state),
             resume=_resume_command(key[0], key[1]),
             waiting_kind=str(getattr(state, "waiting_kind", "") or ""),
             close_cause=close_cause,
             background_status=background_status,
             background_stale=background_stale,
+            card_mode=card_mode,
+            subagents=(subagent_summaries(state)
+                       if card_mode == "tree" else ()),
         ))
 
     hidden = 0
@@ -867,6 +1055,48 @@ def _doing_now(state: object) -> str:
     return ""
 
 
+def _current_tool(state: object, now: float) -> tuple[str, int]:
+    """Return direct tool names and the oldest still-open action's continuity."""
+    actions = getattr(state, "open_actions", None) or {}
+    names: list[str] = []
+    oldest_since = 0.0
+    for value in actions.values():
+        try:
+            kind, since = value
+        except (TypeError, ValueError):
+            continue
+        name = str(kind or "").strip()
+        if name and name not in names:
+            names.append(name)
+        try:
+            started = float(since)
+        except (TypeError, ValueError):
+            continue
+        if started > 0 and (not oldest_since or started < oldest_since):
+            oldest_since = started
+    if not names:
+        return "", 0
+    seconds = max(0, int(now - oldest_since)) if oldest_since else 0
+    return "、".join(names[:3]), seconds
+
+
+def _recent_behavior(state: object, now: float, tool_name_mode: str) -> str:
+    """最近 2 分钟的直接工具结果；只含类别与成功/失败，不含任何正文。"""
+    actions = getattr(state, "recent_actions", None) or ()
+    cutoff = now - RECENT_ACTION_TTL_SECONDS
+    completed = [item for item in actions
+                 if float(getattr(item, "ended_at", 0) or 0) >= cutoff]
+    parts: list[str] = []
+    for item in completed[-RECENT_ACTION_DISPLAY_LIMIT:]:
+        kind = str(getattr(item, "kind", "") or "").strip()
+        if not kind:
+            continue
+        result = getattr(item, "ok", None)
+        marker = " ✓" if result is True else " !" if result is False else ""
+        parts.append(format_tool_names(kind, tool_name_mode) + marker)
+    return _clip_detail("近期：" + " → ".join(parts), 80) if parts else ""
+
+
 def _resume_command(agent: str, session: str) -> str:
     """回到这个会话的命令。
 
@@ -878,7 +1108,7 @@ def _resume_command(agent: str, session: str) -> str:
     能力（11-27 树核过）。所以"点了跳前台"插件侧做不到，能做的是把命令
     摆出来让用户自己复制。
     """
-    if not session:
+    if not session or is_transport_session(session):
         return ""
     if "claude" not in (agent or "").lower():
         return ""
@@ -899,11 +1129,11 @@ def _elapsed(seconds: float) -> str:
 
 def _input_guard_html(row: InputGuardRow, now: float) -> str:
     labels = {
-        "pending": "等待你当场授权",
+        "pending": "等待授权（旧版状态）",
         "active": "正在接管你的键鼠",
         "revoked": "已收权 · 停止状态未确认",
-        "unconfirmed": "结束状态未确认",
-        "expired": "授权已超时 · 未执行",
+        "unconfirmed": "N.E.K.O 同桌猫 · 检测到键鼠相关调用（未阻断）",
+        "expired": "授权等待已结束 · 插件未阻断",
     }
     title = labels.get(row.state, "键鼠接管防护")
     if row.state == "revoked" and row.cancel_result == "not_started":
@@ -913,26 +1143,24 @@ def _input_guard_html(row: InputGuardRow, now: float) -> str:
     if row.target:
         meta.append(row.target)
     if row.state == "pending" and remaining:
-        meta.append(f"{remaining} 秒后拒绝")
+        meta.append(f"{remaining} 秒后转为持续告警")
     if row.state in {"revoked", "unconfirmed"}:
-        meta.append("未收到可信停止确认，不会宣称已停止")
+        meta.append("插件只告警，不自动阻止；请手动确认已知晓")
     incident = html.escape(row.incident_id)
     digest = html.escape(row.input_digest)
     actions = ""
-    if row.state == "pending":
-        allow_id = f"input_guard_allow_{incident}"
-        deny_id = f"input_guard_deny_{incident}"
+    if row.state == "unconfirmed":
+        ack_id = f"input_guard_ack_{incident}"
         actions = (
             '<div class="guard-actions">'
-            f'<button class="once" data-neko-action="{allow_id}">允许这一次</button>'
-            f'<button data-neko-action="{deny_id}">拒绝并停止本轮</button>'
+            f'<button data-neko-action="{ack_id}">已知晓，收起警示</button>'
             '</div>'
         )
-    elif row.state in {"active", "unconfirmed"}:
-        revoke_id = f"input_guard_revoke_{incident}"
+    elif row.state == "revoked" and row.cancel_result != "not_started":
+        ack_id = f"input_guard_ack_{incident}"
         actions = (
             '<div class="guard-actions">'
-            f'<button data-neko-action="{revoke_id}">撤销后续授权</button>'
+            f'<button data-neko-action="{ack_id}">已知晓，收起警示</button>'
             '</div>'
         )
     css = "input-guard unconfirmed" if row.state in {"revoked", "unconfirmed"} else "input-guard"
@@ -983,8 +1211,11 @@ def build_waiting_html(state: WaitingState) -> str:
     if state.count and state.oldest_age:
         head += f" · 最久的已等 {_elapsed(state.oldest_age)}"
     open_states = _card_open_states(state)
+    sub_states = _card_sub_states(state)
     body = "".join(
-        _session_html(card, expanded=open_states[(card.agent, card.session)])
+        _session_html(card, expanded=open_states[(card.agent, card.session)],
+                      subs_open=sub_states[(card.agent, card.session)],
+                      refreshed_at=state.refreshed_at)
         for card in state.cards
     )
     log = _log_html(state.notices)
@@ -1000,13 +1231,22 @@ def _card_open_states(state: WaitingState) -> dict[tuple[str, str], bool]:
     first = state.cards[0] if state.cards else None
     default_open = bool(first and (first.waiting or (
         first.status == "waiting"
-        and first.waiting_kind in {"plan_review", "question"})))
+        and first.waiting_kind in INTERACTIVE_WAITING_KINDS)))
     overrides = {(agent, session): opened
                  for agent, session, opened in state.open_cards}
     return {
         (card.agent, card.session): overrides.get(
             (card.agent, card.session), default_open and index == 0)
         for index, card in enumerate(state.cards)
+    }
+
+
+def _card_sub_states(state: WaitingState) -> dict[tuple[str, str], bool]:
+    overrides = {(agent, session): opened
+                 for agent, session, opened in state.open_subs}
+    return {
+        (card.agent, card.session): overrides.get((card.agent, card.session), False)
+        for card in state.cards
     }
 
 
@@ -1025,14 +1265,127 @@ def _cwd_html(path: str) -> str:
     )
 
 
-def _project_name(path: str) -> str:
-    """普通视图只显示项目短名；完整路径留在展开详情里。"""
-    text = str(path or "").strip().replace("\\", "/")
-    return text.rsplit("/", 1)[-1].strip() if text else ""
+def _workspace_name(path: str) -> str:
+    normalized = str(path or "").replace("\\", "/").rstrip("/")
+    return normalized.rsplit("/", 1)[-1] if normalized else ""
+
+
+def _card_title(agent: str, session: str, session_title: str = "",
+                workspace: str = "") -> str:
+    """官方标题优先；缺失时使用项目短名或 session 头。"""
+    who = agent_display(agent)
+    title = str(session_title or "").strip()
+    if title:
+        folded_who = who.casefold()
+        folded_title = title.casefold()
+        if folded_title == folded_who or folded_title.startswith(folded_who + " "):
+            return title
+        return f"{who} · {title}"
+    project = _workspace_name(workspace)
+    if project:
+        return f"{who} · {project}"
+    header = str(session or "").strip()
+    return f"{who} · {header[:8]}" if header else who
+
+
+def _title_html(card: SessionCard) -> str:
+    title = _card_title(card.agent, card.session, card.session_title,
+                        card.workspace)
+    return html.escape(title).replace(" · ", "&nbsp;·&nbsp;")
+
+
+def _identity_html(card: SessionCard) -> str:
+    """Stable identity shown only in expanded details, outside the capsule."""
+    session = str(card.session or "").strip()
+    session_label = session[:8] if session else "无 session"
+    return (f'<span class="identity">{html.escape(agent_display(card.agent))} · '
+            f'会话 {html.escape(session_label)}</span>')
+
+
+def _natural_intent(text: str) -> str:
+    """Small deterministic phrasing cleanup; never adds facts or calls a model."""
+    value = re.sub(r"\s+", " ", str(text or "")).strip().rstrip("。.!！")
+    for prefix in ("我会", "我将", "让我", "接下来", "先"):
+        if value.startswith(prefix):
+            value = value[len(prefix):].strip()
+            break
+    verbs = (
+        "定位", "检查", "读取", "修改", "写入", "编辑", "搜索", "运行",
+        "执行", "修复", "验证", "对比", "分析", "整理", "更新", "创建",
+        "删除", "测试", "编译", "打包", "安装", "配置", "排查", "确认",
+        "收集", "转换", "生成", "部署", "加载", "重启", "连接", "调用",
+        "等待", "准备", "继续",
+    )
+    if value and value.startswith(verbs) and not value.startswith("正在"):
+        value = "正在" + value
+    return _clip_detail(value, 80)
+
+
+def _clip_detail(text: str, limit: int) -> str:
+    value = str(text or "").strip()
+    return value if len(value) <= limit else value[:limit - 1] + "…"
+
+
+def _stage_detail(card: SessionCard) -> str:
+    """Only state facts already present in the card; no inferred progress."""
+    if card.status == "error":
+        return "阻碍：上次操作失败，尚未收到恢复信号"
+    if card.background_stale:
+        return "阻碍：后台状态超过确认时间；不会自动判定结束"
+    if card.background_status == BACKGROUND_ACTIVE:
+        return "阶段：后台任务仍在运行"
+    if card.background_status == BACKGROUND_SCHEDULED:
+        return "阶段：会话正在等待定时唤醒"
+    if card.background_status == BACKGROUND_UNKNOWN:
+        return f"阶段：{agent_display(card.agent)} 未提供可确认的结束状态"
+    if card.status == "waiting":
+        if card.approvals:
+            return "阶段：等待审批"
+        if card.waiting_kind == "plan_review":
+            return "阶段：计划待审阅"
+        if card.waiting_kind == "question":
+            return "阶段：等待你回答"
+        return "阶段：等待你输入"
+    return ""
+
+
+def _without_detail_label(text: str) -> str:
+    return text.split("：", 1)[1] if "：" in text else text
+
+
+def _stage_task_detail(card: SessionCard, options: set[str]) -> str:
+    """Render the selected stage axis; never fall back to the user prompt."""
+    if "stage" not in options or not card.stage_task:
+        return ""
+    current = (_natural_intent(card.stage_task)
+               if "natural" in options else card.stage_task)
+    expected = (_natural_intent(card.expected_task)
+                if "natural" in options and card.expected_task else card.expected_task)
+    if card.intent_mode == "expected":
+        return f"预期：{expected or '暂未明确'}"
+    if card.intent_mode == "compare":
+        line = f"当前：{current}"
+        return f"{line} · 预期：{expected}" if expected else line
+    return f"阶段：{current}"
 
 
 def _capsule_detail(card: SessionCard) -> str:
-    """第三行只放确定、可读的状态说明；宁可换行，不用省略号藏信息。"""
+    """Third line: current stage, with safety and waiting facts taking priority."""
+    options = set(normalize_hub_detail_options(card.detail_options))
+    status_stage = _stage_detail(card)
+    background_fact = card.background_stale or card.background_status in {
+        BACKGROUND_ACTIVE, BACKGROUND_SCHEDULED, BACKGROUND_UNKNOWN,
+    }
+    if status_stage and (card.status != "waiting" or background_fact
+                         or not card.stage_task):
+        stage = status_stage
+    else:
+        stage = _stage_task_detail(card, options)
+    if "concise" in options:
+        if stage:
+            return _clip_detail(_without_detail_label(stage), 72)
+    elif stage:
+        return stage
     if card.status == "done":
         return f"最近动静 {_elapsed(card.elapsed)}前" if card.elapsed else "刚刚结束"
     if card.summary:
@@ -1060,57 +1413,31 @@ def _capsule_detail(card: SessionCard) -> str:
     return ""
 
 
-def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
-    label, css = _STATUS.get(card.status, _STATUS["idle"])
-    if card.status == "waiting":
-        label = {"input": "等你输入", "plan_review": "计划待审阅",
-                 "question": "等你回答"}.get(card.waiting_kind, label)
-    if (not card.approvals and card.status not in {"error", "stopped"}
-            and card.waiting_kind not in {"plan_review", "question", "approval"}):
-        if card.background_stale:
-            label, css = "后台状态未确认", "wait"
-        elif card.background_status == BACKGROUND_ACTIVE:
-            label, css = "运行中", "run"
-        elif card.background_status == BACKGROUND_SCHEDULED:
-            label, css = "定时唤醒中", "wait"
-        elif card.background_status == BACKGROUND_UNKNOWN:
-            label, css = "结束状态未确认", "wait"
-    project = _project_name(card.workspace)
-    who = html.escape(project or card.agent or "未知")
-    if project and card.agent:
-        who += f" · {html.escape(card.agent)}"
-
-    pending = f"{len(card.approvals)} 个待审批" if card.approvals else ""
-    real_high_risk = _has_high_risk(card)
-    all_dry = bool(card.approvals) and all(row.dry_run for row in card.approvals)
-    all_missing = bool(card.approvals) and all(row.target_missing for row in card.approvals)
-    if real_high_risk:
-        risk_badge = '<span class="badge risk">建议拒绝</span>'
-    elif all_dry:
-        risk_badge = '<span class="badge done">只预览</span>'
-    elif all_missing:
-        risk_badge = '<span class="badge done">提交时不存在</span>'
+def _compact_risk_badge(card: SessionCard) -> str:
+    if not card.approvals:
+        return ""
+    if _has_high_risk(card):
+        text, tone = "建议拒绝", "danger"
+    elif all(row.dry_run for row in card.approvals):
+        text, tone = "只预览", "muted"
+    elif all(row.target_missing for row in card.approvals):
+        text, tone = "提交时不存在", "muted"
     elif any(row.opaque_target or row.uncertain for row in card.approvals):
-        risk_badge = '<span class="badge wait">先确认</span>'
-    elif any(not row.dry_run and not row.target_missing for row in card.approvals):
-        risk_badge = '<span class="badge wait">需确认</span>'
+        text, tone = "先确认", "warn"
     else:
-        risk_badge = ""
-    activity = f'<span class="activity">{html.escape(card.doing)}</span>' if card.doing else ""
-    pending_html = f'<span class="pending">{pending}</span>' if pending else ""
-    detail = _capsule_detail(card)
-    content = (
-        f'<p class="who">{who}</p>'
-        f'<p class="status-line"><span class="badge {css}">{label}</span>'
-        f'{risk_badge}{pending_html}{activity}</p>'
-        + (f'<p class="meta">{html.escape(detail)}</p>' if detail else "")
-    )
+        text, tone = "需确认", "warn"
+    return f'<span class="dmh-risk {tone}">{text}</span>'
 
+
+def _session_html(card: SessionCard, *, expanded: bool = False,
+                  subs_open: bool = False, refreshed_at: float = 0.0) -> str:
     if not expanded:
-        if card.manageable:
-            return (f'<div class="session collapsed manage-menu {css}">'
-                    f'{_card_summary(card, content, expanded=False)}{_manage_html(card)}</div>')
-        return f'<div class="session collapsed {css}">{content}</div>'
+        return render_compact_card(
+            card, expanded=False, subs_open=subs_open, mode=card.card_mode,
+            toggle_id=_card_action_id(card, "toggle"),
+            subs_toggle_id=_card_action_id(card, "toggle_subagents"),
+            now=time.time(), body_html="", manage_html="",
+            risk_badge=_compact_risk_badge(card))
 
     guidance_html = ""
     if card.status == "waiting" and card.waiting_kind == "plan_review":
@@ -1150,25 +1477,20 @@ def _session_html(card: SessionCard, *, expanded: bool = False) -> str:
         risk_html = '<div class="notice-banner">风险提示：请先确认。</div>'
     else:
         risk_html = ""
-    body = f"{risk_html}{guidance_html}{where_html}{diagnostics_html}{asks}"
-    if card.manageable:
-        return (f'<div class="session expanded manage-menu {css}">'
-                f'{_card_summary(card, content, expanded=True)}{body}{_manage_html(card)}</div>')
-    return f'<div class="session expanded {css}">{content}{body}</div>'
-
-
-def _card_summary(card: SessionCard, content: str, *,
-                   expanded: bool) -> str:
-    if not card.manageable:
-        return content
-    toggle_id = _card_action_id(card, "toggle")
-    chevron = "⌃" if expanded else "⌄"
-    return (
-        f'<div class="capsule">{content}'
-        f'<span class="capsule-chevron" aria-hidden="true">{chevron}</span>'
-        f'<button type="button" class="capsule-toggle" '
-        f'data-neko-action="{toggle_id}" aria-label="展开或收起任务卡"></button></div>'
-    )
+    identity_html = f'<p class="identity detail-identity">{_identity_html(card)}</p>'
+    goal_html = (
+        f'<p class="identity detail-identity">用户目标：'
+        f'{html.escape(card.intent_user_task)}</p>'
+        if card.intent_user_task else "")
+    body = f"{risk_html}{guidance_html}{identity_html}{goal_html}{where_html}{diagnostics_html}{asks}"
+    refresh_age = max(0, int(time.time() - refreshed_at)) if refreshed_at else 0
+    body += f'<p class="identity detail-identity">刷新于 {refresh_age} 秒前</p>'
+    return render_compact_card(
+        card, expanded=True, subs_open=subs_open, mode=card.card_mode,
+        toggle_id=_card_action_id(card, "toggle"),
+        subs_toggle_id=_card_action_id(card, "toggle_subagents"),
+        now=time.time(), body_html=body, manage_html=_manage_html(card),
+        risk_badge=_compact_risk_badge(card))
 
 
 def _manage_html(card: SessionCard) -> str:
@@ -1194,7 +1516,7 @@ def _manage_html(card: SessionCard) -> str:
 def _recovery_html(hidden_count: int) -> str:
     return (
         '<details class="recovery">'
-        f'<summary>已关闭或忽视 {hidden_count} 张卡片；会话与通知不受影响。</summary>'
+        f'<summary>已关闭或忽视 {hidden_count} 张卡片</summary>'
         f'<div class="row"><button data-neko-action="{HUB_RESTORE_ACTION}">'
         '撤销并恢复</button></div></details>'
     )
@@ -1208,7 +1530,7 @@ def _ignored_html(cards: tuple[IgnoredCard, ...]) -> str:
                   if card.detail else "")
         rows.append(
             '<div class="ignored-item">'
-            f'<p class="who">{html.escape(card.title)}'
+            f'<p class="who">{html.escape(card.title).replace(" · ", "&nbsp;·&nbsp;")}'
             f'<span class="badge idle">{html.escape(card.status)}</span>'
             f'<span class="pending">剩余 {card.remaining_minutes} 分钟</span></p>'
             f'{detail}<div class="row">'
@@ -1268,24 +1590,11 @@ def build_waiting_actions(state: WaitingState) -> dict[str, dict[str, object]]:
         }
     for row in state.input_guard:
         incident = row.incident_id
-        if row.state == "pending":
-            out[f"input_guard_allow_{incident}"] = {
-                "entry": INPUT_GUARD_DECIDE_ENTRY,
-                "args": {"incident_id": incident, "decision": "allow",
-                         "input_digest": row.input_digest},
-                "label": "允许这一次",
-            }
-            out[f"input_guard_deny_{incident}"] = {
-                "entry": INPUT_GUARD_DECIDE_ENTRY,
-                "args": {"incident_id": incident, "decision": "deny",
-                         "input_digest": row.input_digest},
-                "label": "拒绝并停止本轮",
-            }
-        elif row.state in {"active", "unconfirmed"}:
-            out[f"input_guard_revoke_{incident}"] = {
-                "entry": INPUT_GUARD_REVOKE_ENTRY,
+        if row.state in {"revoked", "unconfirmed"} and row.cancel_result != "not_started":
+            out[f"input_guard_ack_{incident}"] = {
+                "entry": INPUT_GUARD_ACK_ENTRY,
                 "args": {"incident_id": incident},
-                "label": "撤销后续授权",
+                "label": "已知晓，收起警示",
             }
     if state.hidden_count:
         out[HUB_RESTORE_ACTION] = {
@@ -1298,9 +1607,8 @@ def build_waiting_actions(state: WaitingState) -> dict[str, dict[str, object]]:
             "label": "恢复这张",
         }
     open_states = _card_open_states(state)
+    sub_states = _card_sub_states(state)
     for card in state.cards:
-        if not card.manageable:
-            continue
         toggle_id = _card_action_id(card, "toggle")
         out[toggle_id] = {
             "entry": HUB_TOGGLE_ENTRY,
@@ -1308,6 +1616,15 @@ def build_waiting_actions(state: WaitingState) -> dict[str, dict[str, object]]:
                      "expanded": open_states[(card.agent, card.session)]},
             "label": "展开或收起任务卡",
         }
+        if card.card_mode == "tree" and card.subagents:
+            out[_card_action_id(card, "toggle_subagents")] = {
+                "entry": HUB_TOGGLE_SUBS_ENTRY,
+                "args": {"agent": card.agent, "session": card.session,
+                         "expanded": sub_states[(card.agent, card.session)]},
+                "label": "展开或收起子代理",
+            }
+        if not card.manageable:
+            continue
         if card.background_stale:
             out[_card_action_id(card, "confirm_background_end")] = {
                 "entry": HUB_CONFIRM_BACKGROUND_END_ENTRY,

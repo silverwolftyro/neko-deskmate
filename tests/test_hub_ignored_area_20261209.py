@@ -20,18 +20,28 @@ from plugin.plugins.agent_deskmate.waiting_view import (
 from plugin.sdk.plugin import Ok
 
 
-def _card(*, session="s1", status="running", workspace=r"D:\work\proj"):
-    return SessionCard(agent="claude-code", session=session, status=status,
+def _card(*, agent="claude-code", session="s1", status="running",
+          workspace=r"D:\work\proj", session_title=""):
+    return SessionCard(agent=agent, session=session, status=status,
                        elapsed=10.0, summary="", approvals=(),
-                       workspace=workspace, doing="正在读取文件")
+                       workspace=workspace, session_title=session_title,
+                       doing="正在读取文件")
 
 
-def test_ignored_summary_has_project_status_and_remaining_minutes() -> None:
+def test_ignored_summary_has_session_status_and_remaining_minutes() -> None:
     item = ignored_card(_card(), 1900.0, 1000.0)
-    assert item.title == "proj · claude-code"
+    assert item.title == "Claude Code · s1"
     assert item.status == "运行中"
     assert item.detail == "正在读取文件"
     assert item.remaining_minutes == 15
+
+
+def test_ignored_summary_prefers_official_session_title() -> None:
+    item = ignored_card(_card(
+        agent="dsh", session="session-abc123",
+        session_title="DSH 评审任务卡片标题建议",
+    ), 1900.0, 1000.0)
+    assert item.title == "DSH 评审任务卡片标题建议"
 
 
 def test_grey_area_is_after_recent_events_and_closed_by_default() -> None:
@@ -141,7 +151,7 @@ def test_sync_lists_only_snoozed_active_cards() -> None:
     markup = host.ctx.created[-1]["html"]
     assert "已忽视但仍在运行 · 1 张" in markup
     assert "已关闭或忽视 2 张卡片" in markup
-    assert "claude-code" in markup
+    assert "Claude Code" in markup
 
 
 def test_restore_one_keeps_other_dismissals() -> None:

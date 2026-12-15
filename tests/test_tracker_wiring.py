@@ -34,6 +34,7 @@ from plugin.plugins.agent_deskmate import (
     _has_model_key,
     _tracker_config,
     _tracker_section,
+    observation_runtime,
 )
 from plugin.plugins.agent_deskmate.broadcast import (
     NOTICE_MERGE_SECONDS,
@@ -177,16 +178,11 @@ class _Host:
     _detail_card_for_hit = AgentDeskmatePlugin._detail_card_for_hit
     _poll_source = AgentDeskmatePlugin._poll_source
     _poll_once = AgentDeskmatePlugin._poll_once
-    _event_key = AgentDeskmatePlugin._event_key
-    _remember_event = AgentDeskmatePlugin._remember_event
-    _flush_event_outbox = AgentDeskmatePlugin._flush_event_outbox
     _job_sort_key = AgentDeskmatePlugin._job_sort_key
     _trim_pending_overflow = AgentDeskmatePlugin._trim_pending_overflow
 
     def _restore_pending_completions(self, config):
         return None
-    _drain_session_ends = AgentDeskmatePlugin._drain_session_ends
-    _drain_stop_events = AgentDeskmatePlugin._drain_stop_events
     _sync_tracker_config = AgentDeskmatePlugin._sync_tracker_config
     _sync_merge_window = AgentDeskmatePlugin._sync_merge_window
     _final_reply_capture_enabled = AgentDeskmatePlugin._final_reply_capture_enabled
@@ -233,6 +229,7 @@ class _Host:
         self._event_ledger = OrderedDict()
         self._event_outbox = {}
         self._session_end_queue = queue.SimpleQueue()
+        self._agent_event_queue = queue.SimpleQueue()
         self._stop_queue = queue.SimpleQueue()
         # 0.6.26 任务卡的"最近发生"流水。真插件 __init__ 建它，
         # 这里手搭一份——少一个属性就是 27 个测试一起红。
@@ -346,7 +343,7 @@ def test_a_notice_reaches_the_chat_as_exactly_two_lines() -> None:
                                _notice(Light.ERROR), source=SOURCE,
                                logger=_ListLogger())
     assert outcome == "sent"
-    assert calls[0]["parts"][0]["text"] == "项目 出事了\nBash 执行失败，它没自己恢复"
+    assert calls[0]["parts"][0]["text"] == "[Claude Code] 项目 出事了\nBash 执行失败，它没自己恢复"
     assert calls[0]["source"] == SOURCE
     assert calls[0]["ai_behavior"] == "blind"
 
@@ -495,7 +492,7 @@ def test_an_action_that_never_comes_back_is_reported() -> None:
     assert "没有回包" in text
     assert "卡住" in text
     # 指名：没有工作目录时就报 agent，不报 UUID
-    assert text.startswith("claude-code")
+    assert text.startswith("[Claude Code]")
 
 
 def test_a_round_that_ends_clears_the_orphans() -> None:
@@ -523,7 +520,7 @@ def test_a_round_that_ends_announces_itself() -> None:
     assert len(host.pushed) == 1
     text = host.pushed[0]["parts"][0]["text"]
     lines = text.splitlines()
-    assert lines[0] == "claude-code 停下来了，等你继续"
+    assert lines[0] == "[Claude Code] 停下来了，等你继续"
     assert lines[1].startswith("跑了 ")
     assert "Bash" not in text and "共" not in text and "会话 " not in text
 
@@ -707,7 +704,7 @@ def test_the_blocked_set_reaches_the_tracker_as_bucket_keys() -> None:
     assert len(host.pushed) == 1
     assert "没有回包" in host.pushed[0]["parts"][0]["text"]
     # 指名落到没被屏蔽的那个会话上
-    assert host.pushed[0]["parts"][0]["text"].startswith(AGENT)
+    assert host.pushed[0]["parts"][0]["text"].startswith("[Claude Code]")
 
 
 def test_pending_plan_review_never_reaches_chat_or_voice() -> None:
@@ -967,7 +964,7 @@ def test_three_sessions_in_one_directory_send_one_notice() -> None:
     assert len(host.pushed) == 1
     text = host.pushed[0]["parts"][0]["text"]
     assert "同目录另有 2 个会话" in text
-    assert text.startswith("proj ")
+    assert text.startswith("[Claude Code] proj ")
 
 
 def test_two_directories_stay_two_notices() -> None:
@@ -1054,7 +1051,7 @@ def test_two_sessions_failing_in_different_polls_send_one_notice(monkeypatch) ->
     host._poll_once(host.config())
     assert len(host.pushed) == 1, "跨批次没有合并——这正是真机测试 8 的根因"
     text = host.pushed[0]["parts"][0]["text"]
-    assert text.startswith("proj ")
+    assert text.startswith("[Claude Code] proj ")
     assert "（同目录另有 1 个会话）" in text
 
 
@@ -1171,7 +1168,7 @@ def test_a_finished_round_speaks_when_a_key_is_set() -> None:
     assert len(kept) == 1                          # 精确文字留底
     text = kept[0]["parts"][0]["text"]
     lines = text.splitlines()
-    assert lines[0] == "claude-code 停下来了，等你继续"
+    assert lines[0] == "[Claude Code] 停下来了，等你继续"
     assert lines[1].startswith("跑了 ")
     assert "自然语言" not in text and "Bash" not in text
     assert "会话 " not in text
@@ -1210,7 +1207,7 @@ def test_the_master_speak_switch_actually_stops_her() -> None:
     assert len(host.pushed) == 1
     assert host.pushed[0]["ai_behavior"] == "blind"
     text = host.pushed[0]["parts"][0]["text"]
-    assert text.startswith("claude-code 停下来了，等你继续")
+    assert text.startswith("[Claude Code] 停下来了，等你继续")
     assert "这一阶段" not in text and "这一轮跑完了" not in text
 
 
@@ -1409,7 +1406,7 @@ def test_finished_round_never_uses_a_model_summary() -> None:
     assert len(spoken) == 1 and len(kept) == 1
     assert "claude-code 停下来了，等你看看。" in spoken[0]["parts"][0]["text"]
     text = kept[0]["parts"][0]["text"]
-    assert text.startswith("proj · claude-code 停下来了，等你继续\n跑了 ")
+    assert text.startswith("[Claude Code] proj 停下来了，等你继续\n跑了 ")
     for banned in ("Bash", "共", "次", "轮", "会话 ", "自然语言", r"D:\work"):
         assert banned not in text
 
@@ -1434,7 +1431,7 @@ def test_the_spoken_line_and_the_record_are_different_texts() -> None:
     assert "claude-code 停下来了，等你看看。" in said
     assert "\\" not in said and r"D:\work" not in said
     assert "Bash" not in said and len(said) < 120
-    assert kept.startswith("proj · claude-code 停下来了，等你继续\n跑了 ")
+    assert kept.startswith("[Claude Code] proj 停下来了，等你继续\n跑了 ")
     for banned in (r"D:\work", "Bash", "共", "次", "会话 "):
         assert banned not in kept
     assert said != kept
@@ -1454,7 +1451,7 @@ def test_drain_session_ends_passes_reason_to_tracker() -> None:
     host = _Host()
     at = _now()
     host._session_end_queue.put(("claude-code", "s1", "logout", at))   # noqa: SLF001
-    host._drain_session_ends()                                         # noqa: SLF001
+    observation_runtime.drain_session_ends(host, plugin_module._event_order_buffer(host), max_items=plugin_module.EVENT_ORDER_MAX)
     order = plugin_module._event_order_buffer(host)
     for item in order.ready(at + 1, force=True):
         host._tracker.stop(item.payload[0], item.payload[1], item.payload[3],
@@ -1473,7 +1470,7 @@ def test_drain_session_ends_handles_unknown_reason() -> None:
     host._session_end_queue.put(("claude-code", "s1", "other", _now()))   # noqa: SLF001
     host._session_end_queue.put(("claude-code", "s2", "", _now()))        # noqa: SLF001
     host._session_end_queue.put(("claude-code", "s3", None, _now()))      # noqa: SLF001
-    host._drain_session_ends()                                            # noqa: SLF001
+    observation_runtime.drain_session_ends(host, plugin_module._event_order_buffer(host), max_items=plugin_module.EVENT_ORDER_MAX)
     order = plugin_module._event_order_buffer(host)
     for item in order.ready(time.time() + 1, force=True):
         host._tracker.stop(item.payload[0], item.payload[1], item.payload[3],
@@ -1490,7 +1487,7 @@ def test_drain_session_ends_handles_unknown_reason() -> None:
 def test_drain_session_ends_empty_queue_is_a_noop() -> None:
     """空队列直接返回，不建任何状态。"""
     host = _Host()
-    host._drain_session_ends()                                         # noqa: SLF001
+    observation_runtime.drain_session_ends(host, plugin_module._event_order_buffer(host), max_items=plugin_module.EVENT_ORDER_MAX)
     assert host._tracker.counts()["stopped"] == 0                      # noqa: SLF001
 
 

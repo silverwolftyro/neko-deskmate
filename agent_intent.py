@@ -30,6 +30,54 @@ def _clip(text: str, max_chars: int) -> str:
     return value[: max_chars - 1] + "…"
 
 
+_SECRET_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{12,}|"
+    r"(?:token|api[_-]?key|secret)\s*[=:]\s*[^\s]+)",
+    re.I,
+)
+
+
+def clean_intent_text(text: str, limit: int = 120) -> str:
+    """One-line, bounded display text; never emit control characters or obvious secrets."""
+    value = re.sub(r"[\x00-\x1f\x7f]", " ", str(text or ""))
+    value = re.sub(r"\s+", " ", value).strip()
+    value = _SECRET_RE.sub("[已隐藏]", value)
+    return _clip(value, max(1, limit))
+
+
+IntentCache = dict[tuple[str, str], dict[str, str]]
+
+
+def copy_intent_cache(cache: IntentCache | None) -> IntentCache:
+    """Copy bounded in-memory display metadata for transactional adapter polls."""
+    return {key: dict(value) for key, value in (cache or {}).items()}
+
+
+def update_intent_cache(cache: IntentCache, agent: str, session: str,
+                        user_task: str = "", agent_lead: str = "") -> None:
+    """Merge one bounded intent observation without retaining transcript records."""
+    if not session:
+        return
+    task = clean_intent_text(user_task)
+    lead = clean_intent_text(agent_lead)
+    if not task and not lead:
+        return
+    value = cache.setdefault((agent, session), {})
+    if task and value.get("user_task") != task:
+        value["user_task"] = task
+        # A new user goal starts a new intent window; do not carry an old
+        # assistant explanation across the boundary.
+        value.pop("agent_lead", None)
+    if lead:
+        value["agent_lead"] = lead
+
+
+def intent_from_cache(cache: IntentCache, agent: str,
+                      session: str) -> tuple[str, str]:
+    value = cache.get((agent, session)) or {}
+    return str(value.get("user_task") or ""), str(value.get("agent_lead") or "")
+
+
 def _validated_path(transcript_path: str, root: Path) -> Path | None:
     """只接受根目录内的绝对 ``.jsonl`` 普通文件；解析符号链接后仍须在根内。"""
     try:
@@ -82,6 +130,34 @@ def _content_blocks(content: Any) -> list[dict[str, Any]]:
     return []
 
 
+_SYNTHETIC_USER_BLOCK_RE = re.compile(
+    r"<(task-notification|system-reminder|local-command-caveat|local-command-name|"
+    r"local-command-stdout|command-name|command-message|command-args)\b[^>]*>.*?</\1\s*>",
+    re.S | re.I,
+)
+_IMAGE_PLACEHOLDER_RE = re.compile(
+    r"\[Image\s*#\d+\]|\[Image:\s*source:[^\]]*\]",
+    re.I,
+)
+_PLACEHOLDER_CONTENT_RE = re.compile(r"<placeholder_content\b[^>]*/>", re.I)
+
+
+def _clean_user_display_text(value: Any) -> str:
+    """Remove transport envelopes and image markers from display-only user text."""
+    text = str(value or "").strip()
+    text = _SYNTHETIC_USER_BLOCK_RE.sub("", text)
+    # Unclosed synthetic envelopes are still transport data, never a user goal.
+    text = re.sub(r"<task-notification\b[^>]*>.*$", "", text, flags=re.S | re.I)
+    text = _IMAGE_PLACEHOLDER_RE.sub("", text)
+    text = _PLACEHOLDER_CONTENT_RE.sub("", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def clean_user_display_text(value: Any) -> str:
+    """Public display-only cleaner shared by intent capture and Hub rendering."""
+    return _clean_user_display_text(value)
+
+
 def _user_text(line: dict[str, Any]) -> str:
     if line.get("isMeta") or line.get("isSidechain"):
         return ""
@@ -94,14 +170,11 @@ def _user_text(line: dict[str, Any]) -> str:
     for block in _content_blocks(message.get("content")):
         if block.get("type") != "text":
             continue
-        text = str(block.get("text") or "").strip()
-        if not text:
-            continue
-        lowered = text.lower()
-        if "<system-reminder" in lowered or lowered.startswith("system:"):
+        text = _clean_user_display_text(block.get("text"))
+        if not text or text.lower().startswith("system:"):
             continue
         parts.append(text)
-    return "\n".join(parts).strip()
+    return _clean_user_display_text("\n".join(parts))
 
 
 def _assistant_blocks(line: dict[str, Any]) -> list[dict[str, Any]]:
@@ -141,6 +214,21 @@ def _pre_tool_text(line: dict[str, Any], tool_index: int) -> str:
         if text and "<system-reminder" not in lowered and not lowered.startswith("system:"):
             parts.append(text)
     return "\n".join(parts).strip()
+
+
+def claude_record_intent(record: dict[str, Any], tool_use_id: str = "") -> tuple[str, str]:
+    """Extract only user task text or the target tool call's assistant preamble."""
+    if record.get("type") == "user":
+        return clean_intent_text(_user_text(record)), ""
+    if record.get("type") != "assistant":
+        return "", ""
+    for index, block in enumerate(_assistant_blocks(record)):
+        if block.get("type") != "tool_use":
+            continue
+        if tool_use_id and str(block.get("id") or "") != tool_use_id:
+            continue
+        return "", clean_intent_text(_pre_tool_text(record, index))
+    return "", ""
 
 
 def _latest_user_task(lines: list[dict[str, Any]]) -> str:
@@ -227,11 +315,12 @@ def _codex_user_text(value: Any) -> str:
         return ""
     wrapped = re.search(r"<user_message>(.*?)</user_message>", text, re.S | re.I)
     if wrapped:
-        return wrapped.group(1).strip()
+        return _clean_user_display_text(wrapped.group(1))
     text = re.sub(
         r"<(environment_context|system_reminder|developer_instructions)>.*?</\1>",
         "", text, flags=re.S | re.I,
     ).strip()
+    text = _clean_user_display_text(text)
     if not text or text.lower().startswith("system:"):
         return ""
     return text
@@ -312,6 +401,18 @@ def _codex_events(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
         elif outer == "event_msg" and kind in ("task_complete", "turn_aborted"):
             events.append({"kind": "turn_end", "turn_id": str(payload.get("turn_id") or "")})
     return events
+
+
+def codex_record_intent(record: dict[str, Any]) -> tuple[str, str]:
+    """Extract only real user text or visible assistant text from one rollout record."""
+    user = ""
+    assistant = ""
+    for event in _codex_events([record]):
+        if event["kind"] == "user" and not user:
+            user = event["text"]
+        elif event["kind"] == "assistant" and not assistant:
+            assistant = event["text"]
+    return clean_intent_text(user), clean_intent_text(assistant)
 
 
 def _normalise_command(command: str) -> str:
